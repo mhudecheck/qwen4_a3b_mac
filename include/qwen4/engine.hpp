@@ -1,0 +1,151 @@
+#pragma once
+
+#include "qwen4/config.hpp"
+#include "qwen4/engram_streamer.hpp"
+#include "qwen4/metal4_runtime.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace qwen4 {
+
+using TokenId = engram::TokenId;
+
+struct EngineOptions {
+    metal4::RuntimeOptions runtime;
+    metal4::ShaderCompileOptions shaders;
+    engram::StreamerOptions engram;
+    std::uint32_t max_context_tokens = 4096; // Allocation limit, <= config::max_position_embeddings.
+    std::uint32_t prefill_chunk_tokens = 256;
+    bool q4_kv_cache = true; // Q4_0 quantized QSA KV cache (6.40 KB/tok) vs legacy FP16 (21.1 KB/tok).
+};
+
+struct CheckpointFiles {
+    std::filesystem::path q4m5;
+    std::filesystem::path engram;
+    std::filesystem::path mtp_q4m5{}; // Optional 4-bit MTP checkpoint (.q4m5); empty disables MTP.
+};
+
+enum class SyntheticMode {
+    dram_benchmark, // ~4 GiB touched working set: alias weight slabs as needed, not one hot expert/layer tile.
+    full_footprint,  // ~16 GiB class: distinct quantized weights for every layer/expert; not a byte cap.
+};
+struct SyntheticOptions {
+    SyntheticMode mode = SyntheticMode::dram_benchmark;
+    std::uint64_t seed = 0;
+    // None: deterministic procedural PLE rows (no I/O). Set to a pre-generated
+    // synthetic .engram to benchmark the real I/O and staging path.
+    std::optional<std::filesystem::path> engram_file;
+};
+
+struct DecodeResult {
+    std::vector<float> logits; // Exactly vocab_size, for the next token after the last committed token.
+    TokenId greedy_token;
+    std::uint32_t context_tokens;
+    double wall_ms;
+    std::optional<double> gpu_ms;
+};
+
+struct MtpStepResult {
+    DecodeResult base;
+    TokenId draft_token;
+    bool draft_accepted; // True iff draft_token was also committed to the sequence.
+};
+
+enum class SpeculativeMode : std::uint32_t { none = 0, ngram = 1, mtp = 2 };
+struct SpeculativeOptions {
+    SpeculativeMode mode = SpeculativeMode::none;
+    std::uint32_t draft_tokens = 2;        // K in 1..4 (verify batch M = K + 1 <= 5)
+    std::uint32_t shortlist_size = 32768;  // Draft-only vocab shortlist for MTP (0 = full 248K)
+};
+struct SpeculativeStepResult {
+    std::vector<TokenId> tokens; // 1..K+1 newly emitted verified tokens
+    std::uint32_t draft_count = 0;
+    std::uint32_t accepted_count = 0; // 0..draft_count
+    double wall_ms = 0.0;
+    double gpu_ms = 0.0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double engram_stall_ms = 0.0;
+};
+
+enum class VerifyStatus { passed, failed, skipped };
+struct VerifyCase {
+    std::string name;
+    VerifyStatus status;
+    float max_abs_error;
+    float max_rel_error;
+    std::string detail;
+};
+struct VerifyOptions {
+    std::uint64_t seed = 0;
+    float abs_tolerance = 1e-4f;
+    float rel_tolerance = 1e-3f;
+};
+struct VerifyReport {
+    std::vector<VerifyCase> cases;
+    [[nodiscard]] bool ok() const noexcept {
+        if (cases.empty()) return false;
+        bool ran = false;
+        for (const auto& test : cases) {
+            if (test.status == VerifyStatus::failed) return false;
+            ran |= test.status == VerifyStatus::passed;
+        }
+        return ran;
+    }
+};
+
+// Synchronous, single-sequence, text-token inference. Internal state includes
+// DeltaNet conv/recurrent caches, full-attention KV and QSA compression caches,
+// PLE convolution/token history and a separate draft cache when MTP is available.
+// Failures are reported as exceptions. No Objective-C objects in the API.
+class Qwen4Engine {
+public:
+    explicit Qwen4Engine(const EngineOptions& options = {});
+    ~Qwen4Engine();
+    Qwen4Engine(const Qwen4Engine&) = delete;
+    Qwen4Engine& operator=(const Qwen4Engine&) = delete;
+
+    // Load text tensors by exact HF name/shape, validate both wire formats, and
+    // clear sequence state. Vision tensors may be omitted. MTP tensors alone
+    // are insufficient to enable MTP without a reference forward contract.
+    void load_checkpoint(const CheckpointFiles& files);
+    void load_synthetic(const SyntheticOptions& options = {});
+    [[nodiscard]] bool mtp_available() const noexcept;
+    void reset_sequence();
+
+    // Replace sequence state with a nonempty prompt. Only compute/return the
+    // final prompt row's logits. prefill_continue appends to live caches without
+    // resetting sequence state. decode_step consumes one supplied token.
+    [[nodiscard]] DecodeResult prefill(std::span<const TokenId> tokens);
+    [[nodiscard]] DecodeResult prefill_continue(std::span<const TokenId> tokens);
+    // Snapshot/restore active DeltaNet/QSA-ring/PLE state in plain host RAM (~65 MB,
+    // zero extra GPU residency) for instant prefix reuse across multi-turn chats.
+    void save_prefix_checkpoint(std::uint32_t slot = 0);
+    [[nodiscard]] std::size_t restore_prefix_checkpoint(std::span<const TokenId> tokens, std::uint32_t slot = 0);
+    [[nodiscard]] DecodeResult decode_step(TokenId token);
+    // Greedy draft and verify: consume token, accept at most one additional
+    // draft token against base logits. Roll back all caches for rejected tokens.
+    // If unavailable, report unsupported without mutating sequence state.
+    [[nodiscard]] MtpStepResult decode_mtp_step(TokenId token);
+    // Multi-token speculative decode step (n-gram self-speculation or 1-layer MTP).
+    // Consumes current_token, drafts up to spec.draft_tokens, verifies in one
+    // batched pass, rolls back rejected state, and returns 1..K+1 verified tokens.
+    [[nodiscard]] SpeculativeStepResult decode_speculative_step(
+        TokenId current_token, const SpeculativeOptions& spec);
+
+    // Compare GPU stages to FP32 on bounded deterministic cases without changing
+    // loaded weights or the live sequence. Explicitly report unsupported cases.
+    [[nodiscard]] VerifyReport verify_all(const VerifyOptions& options = {});
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace qwen4

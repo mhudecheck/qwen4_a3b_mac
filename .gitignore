@@ -1,0 +1,22 @@
+# Build outputs
+build/
+*.o
+*.d
+*.dylib
+*.so
+*.a
+
+# Model weights & packed checkpoints (multi-GB)
+models/
+*.q4m5
+*.engram
+*.safetensors
+*.gguf
+*.bin
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log
+*.tmp
