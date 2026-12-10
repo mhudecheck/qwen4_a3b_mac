@@ -1,3 +1,10 @@
+#include "verify/indexer_lm.hpp"
+#include "engram_lease.hpp"
+#include "bench/bench_internal.hpp"
+#include "verify/matmul.hpp"
+#include "verify/matmul_names.hpp"
+#include "verify/dflash_reference.hpp"
+#include "verify/moe_reference.hpp"
 #include "qwen4/engine.hpp"
 #include "qwen4/cpu_ref.hpp"
 #include "qwen4/shader_types.h"
@@ -31,6 +38,7 @@
 namespace qwen4 {
 namespace {
 using namespace config;
+using namespace gpu_detail;
 using namespace metal4;
 using namespace shader;
 using namespace std::string_view_literals;
@@ -51,22 +59,22 @@ constexpr auto rms_kernel = "rmsnorm_kernel"sv;
 constexpr auto hc_mix = "hyper_connection_mix_kernel"sv;
 constexpr auto hc_inject = "hyper_connection_inject_kernel"sv;
 constexpr auto rope_kernel = "partial_rope_kernel"sv;
-constexpr auto lm_kernel = "lm_head_kernel"sv, lm_q4 = "lm_head_q4_kernel"sv;
+constexpr auto lm_kernel = "lm_head_kernel"sv;
+using verify_detail::lm_q4;
 constexpr auto router_kernel = "moe_router_topk_kernel"sv;
 constexpr auto moe_decode = "moe_decode_fused_kernel"sv, moe_q3 = "moe_decode_fused_q3_kernel"sv;
 constexpr auto lm_q3 = "lm_head_q3_kernel"sv, linear_q3 = "linear_q3_kernel"sv;
 constexpr auto moe_prefill = "moe_prefill_gemm_kernel"sv;
-constexpr auto mm_half = "mpp_matmul2d_half_kernel"sv;
-constexpr auto mm_int4 = "mpp_matmul2d_int4_kernel"sv;
+using verify_detail::mm_half, verify_detail::mm_int4;
 constexpr auto dn_decode = "deltanet_decode_step_kernel"sv;
 constexpr auto dn_prefill = "deltanet_prefill_chunk_kernel"sv;
 constexpr auto dn_out = "deltanet_out_proj_kernel"sv;
 constexpr auto qkv_kernel = "qsa_qkv_proj_norm_rope_kernel"sv;
-constexpr auto index_kernel = "qsa_indexer_topk_kernel"sv;
+using verify_detail::index_kernel;
 constexpr auto idx_proj = "qsa_indexer_qk_proj_kernel"sv;
 constexpr auto idx_compress = "qsa_indexer_compress_kernel"sv;
-constexpr auto idx_bounds = "qsa_indexer_query_bounds_kernel"sv;
-constexpr auto idx_score = "qsa_indexer_score_kernel"sv;
+using verify_detail::idx_bounds;
+using verify_detail::idx_score;
 constexpr auto sparse_kernel = "qsa_sparse_attn_kernel"sv;
 constexpr auto qsa_out = "qsa_gate_o_proj_kernel"sv;
 constexpr auto ple_kernel = "ple_engram_inject_kernel"sv;
@@ -202,22 +210,10 @@ constexpr std::array mpp_prefill_kernels{
     moe_prefill_q3_gu, moe_prefill_q4_gu, moe_prefill_q3_dn, moe_prefill_q4_dn,
     dn_prefill_wy_factor, dn_prefill_wy_rec, qsa_dense_prefill_q4kv_mpp, qsa_idx_score_fast,
     df2_lin_q4, df2_prefill_q4, df2_prefill_f16, df2_mlp_q4};
-constexpr std::array mpp_kernels{mm_half, mm_int4};
+
 
 // DFlash2 architecture constants & POD constant-buffer mirrors (shaders/dflash2_kernels.metal).
-constexpr std::uint32_t dflash2_num_layers = 5;
-constexpr std::uint32_t dflash2_intermediate_size = 6144;
-constexpr std::uint32_t dflash2_num_q_heads = 16;
-constexpr std::uint32_t dflash2_num_kv_heads = 2;
-constexpr std::uint32_t dflash2_head_dim = 128;
-constexpr std::uint32_t dflash2_sliding_window = 2048;
-constexpr std::uint32_t dflash2_block_size = 8;
-constexpr std::uint32_t dflash2_mask_token_id = 248077;
-constexpr std::uint32_t dflash2_selector_rank = 256;
-constexpr std::uint32_t dflash2_selector_top_k = 16;
-constexpr std::uint32_t dflash2_conv_group_size = 16;
-constexpr std::uint32_t dflash2_conv_proj_out = 512;
-constexpr std::uint32_t dflash2_fc_in_dim = 5 * H;
+using namespace dflash_shape;
 // Official DFlash2 target_layer_ids = [19, 23, 27, 31, 35] (HF hidden_states[l + 1] = output of layer l).
 // In Qwen4's 4-stream Hyper-Connection architecture, layer l's output streams [M, 4, 2048] are collapsed to
 // [M, 2048] by layer[l + 1].attn_mix (layers 20, 24, 28, 32, 36).
@@ -287,20 +283,6 @@ void dflash2_cpu_candidate_select(const Half* pred_cb, const Half* succ_cb,
         pred = cand_ids[pos * Top + best_k];
         out_path[pos] = pred;
     }
-}
-
-constexpr std::uint32_t ceil_div(std::uint32_t n, std::uint32_t d) { return n / d + (n % d != 0); }
-double ms_since(Clock::time_point start) {
-    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-}
-std::uint64_t mul(std::uint64_t a, std::uint64_t b) {
-    if (b && a > std::numeric_limits<std::uint64_t>::max() / b)
-        throw std::runtime_error("tensor size overflow");
-    return a * b;
-}
-std::uint64_t blocks(std::uint64_t n) { return n / 32 + (n % 32 != 0); }
-constexpr std::uint64_t q3_blocks(std::uint64_t n) {
-    return n / format::q3_block_elements + (n % format::q3_block_elements != 0);
 }
 
 std::uint64_t product(std::span<const std::uint64_t> dims) {
@@ -676,76 +658,7 @@ std::vector<MappedChunk> plan_mapped_chunks(const Q4M5File& file, const std::vec
     return chunks;
 }
 
-class Arena {
-public:
-    explicit Arena(Metal4Runtime& runtime, bool decode_scratch = false,
-                   ResidencyGroup residency = ResidencyGroup::base)
-        : rt(runtime), decode_scratch(decode_scratch), group(residency) {}
-    Arena(const Arena&) = delete;
-    Arena& operator=(const Arena&) = delete;
-    ~Arena() { clear(); }
-    void clear() noexcept {
-        for (auto slot : slots) { try { rt.release_buffer(slot.buffer); } catch (...) {} }
-        slots.clear();
-        bytes = next = 0;
-    }
-    // For synchronous decode scratch only: all previous GPU uses are retired.
-    void rewind() noexcept { next = 0; }
-    BufferSlice take(std::uint64_t size, std::string_view label = {}, bool zero = false) {
-        // 16-byte minimum for optional arguments and addressable scratch sentinels.
-        size = std::max<std::uint64_t>(size, 16);
-        // Decode's QSA mask and selected-index arrays grow a few bytes per
-        // token. Keep spare backing capacity to avoid Metal allocation and
-        // residency changes on virtually every step; bind only the live extent.
-        const auto capacity = decode_scratch ? (size + 4095) / 4096 * 4096 : size;
-        const BufferOptions opts{Storage::shared, false, group};
-        if (next == slots.size()) {
-            auto h = rt.allocate_buffer(capacity, opts, label);
-            try { slots.push_back({h, 0, capacity}); } catch (...) { rt.release_buffer(h); throw; }
-            bytes += capacity;
-        } else if (slots[next].size_bytes < size) {
-            auto h = rt.allocate_buffer(capacity, opts, label);
-            try { rt.release_buffer(slots[next].buffer); } catch (...) { rt.release_buffer(h); throw; }
-            bytes += capacity - slots[next].size_bytes;
-            slots[next] = {h, 0, capacity};
-        }
-        BufferSlice s{slots[next++].buffer, 0, size};
-        if (zero) std::ranges::fill(rt.map_shared(s), std::byte{});
-        return s;
-    }
-    template<class T = float> BufferSlice elements(std::uint64_t count, bool zero = false) {
-        return take(mul(count, sizeof(T)), {}, zero);
-    }
-    template<class T> BufferSlice put(std::span<const T> data) {
-        auto s = elements<T>(data.size());
-        std::memcpy(rt.map_shared(s).data(), data.data(), data.size_bytes());
-        return s;
-    }
-    Metal4Runtime& rt;
-    std::uint64_t bytes = 0;
-private:
-    std::vector<BufferSlice> slots;
-    const bool decode_scratch;
-    const ResidencyGroup group;
-    std::size_t next = 0;
-};
-
-// Runtime owns staging until submission retirement. This guard must outlive the batch.
-struct TicketLease {
-    engram::EngramStreamer* streamer;
-    engram::PrefetchTicket ticket{};
-    ~TicketLease() { if (ticket.id) { try { streamer->release(ticket); } catch (...) {} } }
-};
-struct Batch {
-    Metal4Runtime& rt;
-    explicit Batch(Metal4Runtime& runtime, std::string_view label,
-                   ResidencyGroup residency = ResidencyGroup::base) : rt(runtime) {
-        rt.begin_batch(label, residency);
-    }
-    ~Batch() { rt.cancel_batch(); }
-    Timing finish() { return rt.wait(rt.submit()); }
-};
-
+using gpu_detail::TicketLease;
 enum class Stage { hc, delta_proj, delta_scan, delta_out, qsa, router, moe_gate, moe_down, ple, final_hc, lm, count };
 constexpr std::array stage_names{"HC mix", "DeltaNet proj", "DeltaNet scan", "DeltaNet out", "QSA proj+attn+out",
                                  "Router", "MoE gate_up", "MoE down+inject", "PLE/Engram", "Final HC mix", "LM Head + argmax"};
@@ -776,19 +689,6 @@ BufferSlice sub_slice(BufferSlice b, std::uint64_t offset, std::uint64_t size) {
     if (offset > b.size_bytes || size > b.size_bytes - offset) throw std::logic_error("invalid scratch slice");
     return {b.buffer, b.offset_bytes + offset, size};
 }
-
-template<class T> T* mapped(Metal4Runtime& rt, BufferSlice s) {
-    return reinterpret_cast<T*>(rt.map_shared(s).data());
-}
-
-struct Random {
-    std::uint64_t state;
-    std::uint64_t next() {
-        state += engram::splitmix_gamma;
-        return engram::splitmix64(state);
-    }
-    float symmetric() { return static_cast<float>(next() >> 40) * 0x1p-23f - 1.0f; }
-};
 
 void fill_weight(std::span<std::byte> data, const WeightSpec& w, Random& rng) {
     if (w.expert) {
@@ -1276,42 +1176,12 @@ Grid simd_group(const PipelineInfo& p, std::uint32_t count = 8) {
     return {p.thread_execution_width * std::min(count, p.max_threads_per_threadgroup / p.thread_execution_width)};
 }
 
-template<class T> BufferSlice constant(Metal4Runtime& rt, const T& value) {
-    return rt.upload_constants(std::as_bytes(std::span(&value, 1)));
-}
-
-void launch(Metal4Runtime& rt, const PipelineInfo& pipe, BufferSlice params, Grid grid, Grid tg, DispatchMode mode,
-            std::initializer_list<BufferSlice> args, bool barrier_after = true) {
-    std::array<BufferBinding, 31> slots;
-    if (args.size() >= slots.size()) throw std::logic_error("too many kernel arguments");
-    slots[0] = {0, params};
-    std::uint32_t i = 1;
-    for (const auto& s : args) { slots[i] = {i, s}; ++i; }
-    rt.dispatch({pipe.handle, grid, tg, mode, std::span(slots).first(i)});
-    if (barrier_after) rt.barrier();
-}
-
-template<class Params>
-void launch(Metal4Runtime& rt, const PipelineInfo& pipe, const Params& p, Grid grid, Grid tg, DispatchMode mode,
-            std::initializer_list<BufferSlice> args, bool barrier_after = true) {
-    launch(rt, pipe, constant(rt, p), grid, tg, mode, args, barrier_after);
-}
-
-// Named dispatch is retained for standalone verification and microbenchmarks.
-template<class Params>
-void launch(Metal4Runtime& rt, std::string_view name, const Params& p, Grid grid, Grid tg, DispatchMode mode,
-            std::initializer_list<BufferSlice> args, bool barrier_after = true) {
-    launch(rt, rt.pipeline(name), p, grid, tg, mode, args, barrier_after);
-}
-
 void cast(Metal4Runtime& rt, const PipelineCache& pipes, bool half, BufferSlice x, BufferSlice y,
           std::uint32_t n, bool barrier_after = true) {
     const auto& pipe = half ? pipes.get<to_half>() : pipes.get<to_float>();
     launch(rt, pipe, n, {n}, simd_group(pipe, 4), DispatchMode::threads, {x, y}, barrier_after);
 }
 
-constexpr auto groups = DispatchMode::threadgroups, threads = DispatchMode::threads;
-constexpr Grid tg256{256}, tg128{128};
 constexpr std::uint32_t TopK = num_experts_per_tok;
 
 std::uint32_t simds_per_group(const PipelineInfo& pipe, Grid tg) { return tg.x / pipe.thread_execution_width; }
@@ -5565,78 +5435,6 @@ VerifyReport Qwen4Engine::verify_all(const VerifyOptions& options) { return impl
 
 namespace {
 
-struct TensorViews {
-    Metal4Runtime& rt;
-    TensorHandle a{}, b{};
-    ~TensorViews() {
-        for (auto h : {b, a}) if (h.id) { try { rt.release_tensor(h); } catch (...) {} }
-    }
-};
-
-struct MatmulWork {
-    Arena mem;
-    TensorViews views;
-    const std::uint32_t m, n, k, b_stride;
-    const bool int4;
-    BufferSlice a, b, scales{}, c;
-    std::vector<float> reference_a, reference_b;
-
-    MatmulWork(Metal4Runtime& rt, std::uint32_t m_, std::uint32_t n_, std::uint32_t k_,
-               bool quantized, std::uint64_t seed, bool reference)
-        : mem(rt), views{rt}, m(m_), n(n_), k(k_), b_stride(quantized ? 256 * ceil_div(k, 256) : k), int4(quantized) {
-        if (k % 32 || !m || !n) throw std::invalid_argument("matmul benchmark requires positive dims and K % 32 == 0");
-        Random rng{seed};
-        a = mem.elements<Half>(std::uint64_t{m} * k);
-        b = int4 ? mem.take(std::uint64_t{n} * b_stride / 2, "MPP int4 tensor data", true)
-                 : mem.elements<Half>(std::uint64_t{n} * k);
-        c = mem.elements(std::uint64_t{m} * n);
-        auto* xa = mapped<Half>(rt, a);
-        for (std::uint64_t i = 0; i < std::uint64_t{m} * k; ++i) xa[i] = static_cast<Half>(rng.symmetric() * 0.25f);
-        if (reference) {
-            reference_a.assign(xa, xa + std::uint64_t{m} * k);
-            reference_b.resize(std::uint64_t{n} * k);
-        }
-        if (!int4) {
-            auto* xb = mapped<Half>(rt, b);
-            for (std::uint64_t i = 0; i < std::uint64_t{n} * k; ++i) xb[i] = static_cast<Half>(rng.symmetric() * 0.25f);
-            if (reference) reference_b.assign(xb, xb + std::uint64_t{n} * k);
-        } else {
-            scales = mem.elements<Half>(std::uint64_t{n} * (k / 32));
-            auto* qs = mapped<Half>(rt, scales);
-            auto* packed = mapped<std::uint8_t>(rt, b);
-            for (std::uint32_t j = 0; j < n; ++j) {
-                for (std::uint32_t l = 0; l < k; l += 2) {
-                    const std::uint64_t si = std::uint64_t{j} * (k / 32) + l / 32;
-                    if (!(l % 32)) qs[si] = static_cast<Half>(0.015625f * (1 + rng.next() % 3));
-                    const auto nibble = static_cast<std::uint8_t>(rng.next());
-                    packed[(std::uint64_t{j} * b_stride + l) / 2] = nibble;
-                    if (reference) {
-                        const auto dequant = [&](int q) { return float((q ^ 8) - 8) * float(qs[si]); };
-                        reference_b[std::uint64_t{j} * k + l] = dequant(nibble & 15);
-                        reference_b[std::uint64_t{j} * k + l + 1] = dequant(nibble >> 4);
-                    }
-                }
-            }
-            views.a = rt.make_tensor_view(a, {TensorElement::fp16, {k, m}, {1, k}});
-            views.b = rt.make_tensor_view(b, {TensorElement::int4, {k, n}, {1, b_stride}});
-        }
-    }
-    void encode(bool accumulate = false) {
-        auto& rt = mem.rt;
-        const MatMul2dParams params{m, n, k, matmul_transpose_b | (accumulate ? matmul_accumulate : 0u),
-                                    k, b_stride, n, 0};
-        const Grid grid{ceil_div(n, 32), ceil_div(m, 32)};
-        if (!int4) {
-            launch(rt, mm_half, params, grid, tg128, groups, {a, b, c});
-        } else {
-            const std::array buffers{BufferBinding{0, constant(rt, params)}, BufferBinding{3, scales}, BufferBinding{4, c}};
-            const std::array tensors{TensorBinding{1, views.a}, TensorBinding{2, views.b}};
-            rt.dispatch({rt.pipeline(mm_int4).handle, grid, tg128, groups, buffers, tensors});
-            rt.barrier();
-        }
-    }
-};
-
 std::uint64_t bytes_for_weights(SyntheticMode mode) {
     std::map<std::string, std::uint64_t> sizes;
     for (const auto& w : weight_specs())
@@ -5665,48 +5463,6 @@ void memory_stats(std::string_view label) {
     std::cout << label;
     memory_stats(std::cout);
     std::cout << '\n';
-}
-
-struct TempEngram {
-    std::filesystem::path dir, file;
-    TempEngram() {
-        auto s = (std::filesystem::temp_directory_path() / "qwen4-engram-XXXXXX").string();
-        if (!mkdtemp(s.data())) throw std::runtime_error("cannot create Engram benchmark directory");
-        dir = s;
-        file = dir / "bench.engram";
-    }
-    ~TempEngram() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
-};
-
-std::vector<engram::HeadRows> hash_tokens(std::span<const TokenId> ids, std::uint64_t seed) {
-    const auto primes = engram::build_prime_vocab_table().prime_sizes;
-    const auto multipliers = engram::build_layer_multipliers(seed);
-    std::vector<engram::HeadRows> result;
-    for (std::size_t i = 0; i < ids.size(); ++i)
-        result.push_back(engram::ngram_rows(engram::shift_ignore_eos(ids[i], ids.first(i)), primes, multipliers));
-    return result;
-}
-
-void bench_matmul(Metal4Runtime& rt, MatmulWork& w, std::string_view label) {
-    constexpr unsigned warmups = 2, repeats = 4;
-    double gpu = 0, wall = 0;
-    unsigned gpu_samples = 0;
-    for (unsigned i = 0; i < warmups + repeats; ++i) {
-        const auto start = Clock::now();
-        Batch batch(rt, label);
-        w.encode();
-        const auto timing = batch.finish();
-        if (i < warmups) continue;
-        wall += ms_since(start);
-        if (timing.gpu_ms && *timing.gpu_ms > 0) { gpu += *timing.gpu_ms; ++gpu_samples; }
-    }
-    const auto dt = gpu_samples == repeats ? gpu / repeats : wall / repeats;
-    const auto flops = 2.0 * w.m * w.n * w.k;
-    const auto bytes = static_cast<double>(w.a.size_bytes + w.c.size_bytes +
-        (w.int4 ? std::uint64_t{w.n} * w.k / 2 + w.scales.size_bytes : w.b.size_bytes));
-    std::cout << label << ' ' << w.m << 'x' << w.n << 'x' << w.k << " ms=" << dt
-              << (gpu_samples == repeats ? " (GPU)" : " (wall)") << " TFLOP/s=" << flops / dt / 1e9
-              << " effective_GB/s=" << bytes / dt / 1e6 << " FLOP/byte=" << flops / bytes << '\n';
 }
 
 void bench_q4_bandwidth(Metal4Runtime& rt) {
@@ -5785,107 +5541,9 @@ void bench_moe(Metal4Runtime& rt) {
     }
 }
 
-void bench_overlap(Metal4Runtime& rt, MatmulWork& w, const std::filesystem::path& file,
-                   std::span<const engram::HeadRows> rows, const engram::StreamerOptions& opts) {
-    engram::EngramStreamer streamer(rt, file, opts);
-    auto prefetch = [&](std::span<const engram::HeadRows> request) {
-        auto ticket = streamer.prefetch(request);
-        if (!ticket) throw std::runtime_error("no Engram slot for benchmark");
-        return *ticket;
-    };
-    constexpr std::size_t sample = 16;
-    const auto start = Clock::now();
-    {
-        TicketLease serial{&streamer, prefetch(rows.first(sample))};
-        (void)streamer.wait(serial.ticket);
-    }
-    const auto serial_ms = ms_since(start);
-    Batch batch(rt, "overlap independent MPP workload");
-    w.encode();
-    const auto dual = Clock::now();
-    TicketLease lease{&streamer, prefetch(rows.subspan(sample, sample))};
-    const auto gpu = batch.finish();
-    const auto before_wait = Clock::now();
-    (void)streamer.wait(lease.ticket);
-    const auto stall = ms_since(before_wait);
-    std::cout << "Engram " << (opts.no_cache ? "F_NOCACHE" : "buffered")
-              << " pread_bytes=" << sample * page_bytes_per_token << " serial_ms=" << serial_ms
-              << " overlap_wall_ms=" << ms_since(dual) << " residual_wait_ms=" << stall;
-    if (gpu.gpu_ms) std::cout << " independent_gpu_ms=" << *gpu.gpu_ms;
-    std::cout << '\n';
-}
-
-struct Comparison {
-    VerifyCase& result;
-    const VerifyOptions& options;
-
-    template<class T>
-    void compare(std::span<const float> expected, const T* actual, float factor = 1) {
-        for (std::size_t i = 0; i < expected.size(); ++i) {
-            const auto got = static_cast<float>(actual[i]);
-            if (!std::isfinite(got) || !std::isfinite(expected[i])) {
-                result.status = VerifyStatus::failed;
-                result.max_abs_error = result.max_rel_error = std::numeric_limits<float>::infinity();
-                if (result.detail.empty()) result.detail = "non-finite at element " + std::to_string(i);
-                continue;
-            }
-            const auto error = std::abs(got - expected[i]);
-            const auto scale = std::max(std::abs(expected[i]), 1e-6f);
-            result.max_abs_error = std::max(result.max_abs_error, error);
-            result.max_rel_error = std::max(result.max_rel_error, error / scale);
-            if (error > factor * (options.abs_tolerance + options.rel_tolerance * std::abs(expected[i]))) {
-                result.status = VerifyStatus::failed;
-                if (result.detail.empty())
-                    result.detail = "element " + std::to_string(i) + " expected=" + std::to_string(expected[i]) +
-                                    " actual=" + std::to_string(got);
-            }
-        }
-    }
-    void require(bool condition, std::string message) {
-        if (!condition) {
-            result.status = VerifyStatus::failed;
-            if (result.detail.empty()) result.detail = std::move(message);
-        }
-    }
-};
-
-struct VerifyRun {
-    VerifyReport report;
-    const VerifyOptions& options;
-    template<class F> void test(std::string_view name, F function) {
-        VerifyCase result{std::string(name), VerifyStatus::passed, 0, 0, {}};
-        Comparison cmp{result, options};
-        try { function(cmp); }
-        catch (const std::exception& e) { result.status = VerifyStatus::failed; result.detail = e.what(); }
-        report.cases.push_back(std::move(result));
-    }
-    void skip(std::string_view name, std::string detail) {
-        report.cases.push_back({std::string(name), VerifyStatus::skipped, 0, 0, std::move(detail)});
-    }
-};
-
-std::vector<float> floats(Random& rng, std::size_t n, float amplitude) {
-    std::vector<float> v(n);
-    for (auto& x : v) x = amplitude * rng.symmetric();
-    return v;
-}
-
-struct HalfData {
-    BufferSlice buffer;
-    std::vector<float> ref;
-};
-
-HalfData half_random(Arena& arena, Random& rng, std::size_t count, float amplitude, float mean = 0.0f) {
-    HalfData r{arena.elements<Half>(count), std::vector<float>(count)};
-    auto* data = mapped<Half>(arena.rt, r.buffer);
-    for (std::size_t i = 0; i < count; ++i) {
-        data[i] = static_cast<Half>(mean + amplitude * rng.symmetric());
-        r.ref[i] = static_cast<float>(data[i]);
-    }
-    return r;
-}
-
-BufferSlice upload(Arena& mem, const std::vector<float>& v) { return mem.put(std::span(v)); }
+using namespace verify_detail;
+using verify_detail::Comparison;
+using verify_detail::VerifyRun;
 
 void verify_common(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng) {
     vr.test(rms_kernel, [&](Comparison& check) {
@@ -5976,98 +5634,6 @@ void verify_common(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
     });
 }
 
-struct QuantData { BufferSlice buffer; std::vector<float> ref; };
-QuantData small_q4(Arena& mem, Random& rng, std::uint32_t rows, std::uint32_t k) {
-    QuantData data{mem.elements<format::Q4Block32>(rows * blocks(k)), std::vector<float>(rows * k)};
-    auto* w = mapped<format::Q4Block32>(mem.rt, data.buffer);
-    for (std::uint32_t r = 0; r < rows; ++r) {
-        for (std::uint32_t j = 0; j < k; ++j) {
-            const auto b = r * blocks(k) + j / 32;
-            if (!(j % 32)) w[b] = {std::bit_cast<std::uint16_t>(static_cast<Half>(0.00390625f * (1 + rng.next() % 4))), {}};
-            const int nibble = static_cast<int>(rng.next() & 15);
-            w[b].packed[(j % 32) / 2] |= static_cast<std::uint8_t>(nibble << (4 * (j % 2)));
-            data.ref[r * k + j] = float((nibble ^ 8) - 8) * float(std::bit_cast<Half>(w[b].scale_fp16));
-        }
-    }
-    return data;
-}
-
-QuantData small_q3(Arena& mem, Random& rng, std::uint32_t rows, std::uint32_t k, float unit = 0x1p-9f) {
-    const auto stride = q3_blocks(k);
-    QuantData data{mem.elements<format::Q3Block64>(rows * stride), std::vector<float>(rows * k)};
-    auto* dst = mapped<format::Q3Block64>(mem.rt, data.buffer);
-    for (std::uint32_t r = 0; r < rows; ++r) {
-        for (std::uint32_t j = 0; j < stride; ++j) {
-            auto& b = dst[r * stride + j];
-            const auto scale = static_cast<Half>(unit * (1 + rng.next() % 4));
-            const auto bias = static_cast<Half>(unit * (static_cast<int>(rng.next() % 41) - 32));
-            b = {std::bit_cast<std::uint16_t>(scale), std::bit_cast<std::uint16_t>(bias), {}};
-            for (unsigned i = 0; i < 64; ++i) {
-                const auto q = static_cast<unsigned>(rng.next() & 7u);
-                const auto bit = 3 * i, word = bit / 32, shift = bit % 32;
-                b.packed[word] |= q << shift;
-                if (shift > 29) b.packed[word + 1] |= q >> (32 - shift);
-                // Form the oracle from the unpacked code, independent of the row decoder.
-                if (j * 64 + i < k) data.ref[r * k + j * 64 + i] = float(q) * float(scale) + float(bias);
-            }
-        }
-    }
-    return data;
-}
-
-QuantData affine_q4(Arena& mem, Random& rng, std::uint32_t rows, std::uint32_t k,
-                    std::uint32_t group = 64, float unit = 0x1p-11f) {
-    const auto stride = group == 64 ? format::q4_g64_row_bytes(k) : format::q4_g128_row_bytes(k);
-    QuantData data{mem.take(rows * stride), std::vector<float>(std::size_t{rows} * k)};
-    auto* bytes = mapped<std::uint8_t>(mem.rt, data.buffer);
-    for (std::uint32_t r = 0; r < rows; ++r) {
-        auto* row = bytes + r * stride;
-        for (std::uint32_t j = 0; j < k / group; ++j) {
-            const Half scale = unit * (1 + rng.next() % 4);
-            const Half bias = unit * (static_cast<int>(rng.next() % 29) - 29);
-            const Half affine[]{scale, bias};
-            std::memcpy(row + k / 2 + j * sizeof(affine), affine, sizeof(affine));
-            for (std::uint32_t i = j * group; i < (j + 1) * group; i += 2) {
-                const auto q = static_cast<std::uint8_t>(rng.next());
-                row[i / 2] = q;
-                const auto offset = std::size_t{r} * k + i;
-                data.ref[offset] = (q & 15) * float(scale) + float(bias);
-                data.ref[offset + 1] = (q >> 4) * float(scale) + float(bias);
-            }
-        }
-    }
-    return data;
-}
-
-QuantData affine_q2(Arena& mem, Random& rng, std::uint32_t rows, std::uint32_t k,
-                    float unit = 0x1p-11f) {
-    const auto stride = format::q2_g64_row_bytes(k);
-    QuantData data{mem.take(std::uint64_t{rows} * stride), std::vector<float>(std::size_t{rows} * k)};
-    auto* bytes = mapped<std::uint8_t>(mem.rt, data.buffer);
-    for (std::uint32_t r = 0; r < rows; ++r) {
-        auto* row = bytes + std::size_t{r} * stride;
-        for (std::uint32_t g = 0; g < k / format::q2_g64_elements; ++g) {
-            const Half scale = unit * (1 + rng.next() % 4);
-            const Half bias = unit * (static_cast<int>(rng.next() % 7) - 5);
-            const Half affine[]{scale, bias};
-            std::memcpy(row + k / 4 + g * sizeof(affine), affine, sizeof(affine));
-            std::uint32_t words[4]{};
-            for (std::uint32_t w = 0; w < 4; ++w) {
-                std::uint32_t word = 0;
-                for (std::uint32_t lane = 0; lane < 16; ++lane) {
-                    const std::uint32_t q = static_cast<std::uint32_t>(rng.next() & 3u);
-                    word |= q << (2 * lane);
-                    const std::size_t idx = std::size_t{r} * k + g * format::q2_g64_elements + w * 16 + lane;
-                    data.ref[idx] = static_cast<float>(q) * static_cast<float>(scale) + static_cast<float>(bias);
-                }
-                words[w] = word;
-            }
-            std::memcpy(row + g * 16, words, sizeof(words));
-        }
-    }
-    return data;
-}
-
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 void verify_q4_common(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng) {
@@ -6129,68 +5695,6 @@ void verify_q4_common(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& 
                 check.require(*mapped<TokenId>(rt, argmax.token) == expected, "wrong argmax index");
             }
         }
-    });
-}
-
-void verify_idx_ranking(Metal4Runtime& rt, VerifyRun& vr, Random& rng) {
-    constexpr std::uint32_t t = 2, kv = 17, groups_count = 4, gs = 4, budget = 8;
-    constexpr std::uint32_t heads = indexer_n_heads, d = indexer_head_dim, width = budget + gs - 1;
-    Arena mem(rt);
-    const auto q = half_random(mem, rng, t * heads * d, 0.5f), k = half_random(mem, rng, groups_count * d, 0.6f);
-    const auto bounds = mem.elements<std::uint32_t>(t * 4);
-    const auto scores = mem.elements(t * groups_count), selected = mem.elements<std::int32_t>(t * width);
-    std::array<std::int32_t, kv + 1> counts{};
-    std::iota(counts.begin(), counts.end(), 0);
-    const auto mask = mem.put(std::span<const std::int32_t>(counts));
-    const float scale = 1.0f / std::sqrt(float(d));
-    const QSAIndexerParams p{1, t, kv, H, heads, 1, d, rotary_dim, gs, budget, groups_count,
-                             groups_count, 1, 1, rms_norm_eps, scale};
-    vr.test(idx_score, [&](Comparison& check) {
-        Batch batch(rt, "QSA ranking with a reduced group budget");
-        const auto count = constant(rt, kv + 1), win = constant(rt, std::array{0u, t});
-        launch(rt, idx_bounds, p, {1}, {1}, threads, {mask, count, bounds});
-        launch(rt, idx_score, p, {1, t, 1}, tg256, groups, {q.buffer, k.buffer, bounds, scores, win});
-        launch(rt, index_kernel, p, {t, 1}, tg256, groups, {scores, bounds, mask, count, selected, win});
-        (void)batch.finish();
-        std::vector<float> dots(t * heads * groups_count), ref(t * groups_count);
-        cpu_ref::matmul2d(q.ref, k.ref, dots, t * heads, groups_count, d, d, d, groups_count, false, true);
-        for (std::uint32_t i = 0; i < t; ++i)
-            for (std::uint32_t g = 0; g < groups_count; ++g)
-                for (std::uint32_t h = 0; h < heads; ++h)
-                    ref[i * groups_count + g] += scale * std::max(0.f, dots[(i * heads + h) * groups_count + g]);
-        check.compare(ref, mapped<float>(rt, scores));
-        const auto* out = mapped<std::int32_t>(rt, selected);
-        for (std::uint32_t i = 0; i < t; ++i) {
-            std::array<std::int32_t, groups_count> order{0, 1, 2, 3};
-            std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
-                return ref[i * groups_count + a] > ref[i * groups_count + b];
-            });
-            for (std::uint32_t j = 0; j < budget; ++j)
-                check.require(out[i * width + j] == order[j / gs] * int(gs) + int(j % gs), "ranked groups differ");
-            check.require(out[i * width + budget] == (i == 1 ? 16 : -1) &&
-                out[i * width + budget + 1] == -1 && out[i * width + budget + 2] == -1, "ranked tail differs");
-        }
-    });
-    vr.test(idx_bounds, [&](Comparison& check) {
-        const std::array<unsigned, 8> ref{0, 4, 16, 0, 0, 4, 17, 0};
-        check.require(std::equal(ref.begin(), ref.end(), mapped<std::uint32_t>(rt, bounds)), "incorrect causal group bounds");
-    });
-}
-
-void verify_lm_q4(Metal4Runtime& rt, VerifyRun& vr, Random& rng) {
-    vr.test(lm_q4, [&](Comparison& check) {
-        Arena mem(rt);
-        constexpr std::uint32_t w = 97, n = 23;
-        const auto x = floats(rng, w, 0.4f);
-        const auto weight = small_q4(mem, rng, n, w);
-        const auto y = mem.elements(n);
-        Batch batch(rt, lm_q4);
-        launch(rt, lm_q4, LmHeadParams{1, w, n, 0}, {ceil_div(n, 8), 1}, tg256, groups,
-               {upload(mem, x), weight.buffer, y});
-        (void)batch.finish();
-        std::vector<float> expected(n);
-        cpu_ref::matmul2d(x, weight.ref, expected, 1, n, w, w, w, n, false, true);
-        check.compare(expected, mapped<float>(rt, y));
     });
 }
 
@@ -6450,32 +5954,6 @@ void verify_moe_q4(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         check.compare(expected, mapped<float>(rt, out));
         check.compare(residual, mapped<float>(rt, streams));
     });
-}
-
-void verify_matmul(Metal4Runtime& rt, VerifyRun& vr, const ShaderCompileOptions& sh) {
-    const bool int4 = rt.device_info().supports_int4_tensor_views;
-    if (!int4) vr.skip(mm_int4, "device/runtime has no int4 tensor views");
-    try { rt.compile_shaders(std::span(mpp_kernels).first(int4 ? 2 : 1), sh); }
-    catch (const std::exception& err) {
-        vr.test(mm_half, [&](Comparison&) { throw std::runtime_error(err.what()); });
-        if (int4) vr.test(mm_int4, [&](Comparison&) { throw std::runtime_error(err.what()); });
-        return;
-    }
-    for (const auto quant : {false, true}) {
-        if (quant && !int4) continue;
-        vr.test(quant ? mm_int4 : mm_half, [&](Comparison& check) {
-            constexpr std::uint32_t m = 37, n = 43, k = 256;
-            MatmulWork w(rt, m, n, k, quant, vr.options.seed, true);
-            Batch batch(rt, "MPP parity");
-            w.encode();
-            w.encode(true);
-            (void)batch.finish();
-            std::vector<float> expected(m * n);
-            cpu_ref::matmul2d(w.reference_a, w.reference_b, expected, m, n, k, k, k, n, false, true);
-            for (auto& v : expected) v *= 2;
-            check.compare(expected, mapped<float>(rt, w.c));
-        });
-    }
 }
 
 void verify_delta(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng, bool fast_only = false) {
@@ -8818,43 +8296,7 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const auto sw = affine_q4(mem, rng, 1, H, 64, 0x1p-12f);
         const auto r_w = half_random(mem, rng, ne * H, 0.08f);
 
-        auto eval_ref_row = [&](std::span<const float> x_row, std::span<const float> rlogits,
-                                std::vector<float>& y_out) {
-            std::array<std::int32_t, ne> order{};
-            std::iota(order.begin(), order.end(), 0);
-            std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return rlogits[a] > rlogits[b]; });
-            const float max_l = rlogits[order[0]];
-            float denom = 0.0f;
-            for (std::uint32_t i = 0; i < TopK; ++i) denom += std::exp(rlogits[order[i]] - max_l);
-            y_out.assign(H, 0.0f);
-            std::vector<float> inter(I), tmp(H);
-            for (std::uint32_t slot = 0; slot <= TopK; ++slot) {
-                const bool is_sh = slot == TopK;
-                if (is_sh) {
-                    std::vector<float> gv(SI), uv(SI);
-                    cpu_ref::matmul2d(x_row, sg.ref, gv, 1, SI, H, H, H, SI, false, true);
-                    cpu_ref::matmul2d(x_row, su.ref, uv, 1, SI, H, H, H, SI, false, true);
-                    for (std::uint32_t j = 0; j < SI; ++j) inter[j] = static_cast<Half>(gv[j] * sigmoid(gv[j]) * uv[j]);
-                    const float sh_c = sigmoid(std::inner_product(x_row.begin(), x_row.end(), sw.ref.begin(), 0.0f));
-                    cpu_ref::matmul2d(inter, sd.ref, tmp, 1, H, SI, SI, SI, H, false, true);
-                    for (std::uint32_t j = 0; j < H; ++j) y_out[j] += sh_c * tmp[j];
-                } else {
-                    const std::size_t e = static_cast<std::size_t>(order[slot]);
-                    for (std::uint32_t j = 0; j < I; ++j) {
-                        const auto gw = std::span(gu.ref).subspan((e * 2 * I + 2 * j) * H, H);
-                        const auto uw = std::span(gu.ref).subspan((e * 2 * I + 2 * j + 1) * H, H);
-                        const float g = std::inner_product(x_row.begin(), x_row.end(), gw.begin(), 0.0f);
-                        const float u = std::inner_product(x_row.begin(), x_row.end(), uw.begin(), 0.0f);
-                        inter[j] = static_cast<Half>(g * sigmoid(g) * u);
-                    }
-                    const float c = std::exp(rlogits[order[slot]] - max_l) / denom;
-                    const auto dw = std::span(down.ref).subspan(e * H * I, H * I);
-                    cpu_ref::matmul2d(inter, dw, tmp, 1, H, I, I, I, H, false, true);
-                    for (std::uint32_t j = 0; j < H; ++j) y_out[j] += c * tmp[j];
-                }
-            }
-        };
-
+        const verify_detail::MoeReferenceWeights weights{gu.ref, down.ref, sg.ref, su.ref, sd.ref, sw.ref};
         // 2a: M=1 Q3_G64 MoE v2 (interleaved + fused router + HC inject + stream_sq).
         {
             const auto x_ref = floats(rng, H, 0.35f);
@@ -8875,7 +8317,7 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 (void)batch.finish();
             }
             std::vector<float> y_ref;
-            eval_ref_row(x_ref, rlogits_ref, y_ref);
+            verify_detail::moe_reference_row(x_ref, rlogits_ref, weights, false, y_ref);
             auto s_ref = streams_init;
             cpu_ref::hyper_connection_inject(s_ref, y_ref, inject_ref, 1);
             std::array<float, S> sq_ref{};
@@ -8923,7 +8365,7 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             std::vector<float> y_all(M * H);
             for (std::uint32_t m = 0; m < M; ++m) {
                 std::vector<float> ym;
-                eval_ref_row(std::span(x_ref).subspan(m * H, H), std::span(rlogits_ref).subspan(m * ne, ne), ym);
+                verify_detail::moe_reference_row(std::span(x_ref).subspan(m * H, H), std::span(rlogits_ref).subspan(m * ne, ne), weights, false, ym);
                 std::copy(ym.begin(), ym.end(), y_all.begin() + m * H);
             }
             auto s_ref = streams_init;
@@ -9360,36 +8802,12 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                               "expected U > 40 for M=8 dedup MoE, got " + std::to_string(u_got));
                 const auto& gu_ref = use_q3 ? gu_q3.ref : gu_q4.ref;
                 const auto& dn_ref = use_q3 ? dn_q3.ref : dn_q4.ref;
-                std::vector<float> y_all(M * H, 0.0f), inter_f(I), tmp(H);
+                std::vector<float> y_all(M * H), row;
+                const verify_detail::MoeReferenceWeights weights{gu_ref, dn_ref, sg.ref, su.ref, sd.ref, sw.ref};
                 for (std::uint32_t m = 0; m < M; ++m) {
-                    const auto x_row = std::span(x_ref).subspan(m * H, H);
-                    const auto rl = std::span(rlogits_ref).subspan(m * ne, ne);
-                    std::array<std::int32_t, ne> order{};
-                    std::iota(order.begin(), order.end(), 0);
-                    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return rl[a] > rl[b]; });
-                    const float max_l = rl[order[0]];
-                    float denom = 0.0f;
-                    for (std::uint32_t k = 0; k < TopK; ++k) denom += std::exp(rl[order[k]] - max_l);
-                    std::vector<float> gv(SI), uv(SI);
-                    cpu_ref::matmul2d(x_row, sg.ref, gv, 1, SI, H, H, H, SI, false, true);
-                    cpu_ref::matmul2d(x_row, su.ref, uv, 1, SI, H, H, H, SI, false, true);
-                    for (std::uint32_t j = 0; j < SI; ++j) inter_f[j] = static_cast<Half>(gv[j] * sigmoid(gv[j]) * uv[j]);
-                    const float sh_c = sigmoid(std::inner_product(x_row.begin(), x_row.end(), sw.ref.begin(), 0.0f));
-                    cpu_ref::matmul2d(inter_f, sd.ref, tmp, 1, H, SI, SI, SI, H, false, true);
-                    for (std::uint32_t j = 0; j < H; ++j) y_all[m * H + j] = sh_c * tmp[j];
-                    for (std::uint32_t k = 0; k < TopK; ++k) {
-                        const std::size_t e = static_cast<std::size_t>(order[k]);
-                        for (std::uint32_t j = 0; j < I; ++j) {
-                            const auto gw = std::span(gu_ref).subspan((e * 2 * I + 2 * j) * H, H);
-                            const auto uw = std::span(gu_ref).subspan((e * 2 * I + 2 * j + 1) * H, H);
-                            const float g = std::inner_product(x_row.begin(), x_row.end(), gw.begin(), 0.0f);
-                            const float u = std::inner_product(x_row.begin(), x_row.end(), uw.begin(), 0.0f);
-                            inter_f[j] = static_cast<Half>(g * sigmoid(g) * u);
-                        }
-                        const float pw = std::exp(rl[order[k]] - max_l) / denom;
-                        cpu_ref::matmul2d(inter_f, std::span(dn_ref).subspan(e * H * I, H * I), tmp, 1, H, I, I, I, H, false, true);
-                        for (std::uint32_t j = 0; j < H; ++j) y_all[m * H + j] += pw * tmp[j];
-                    }
+                    verify_detail::moe_reference_row(std::span(x_ref).subspan(m * H, H),
+                        std::span(rlogits_ref).subspan(m * ne, ne), weights, true, row);
+                    std::copy(row.begin(), row.end(), y_all.begin() + m * H);
                 }
                 auto s_ref = streams_init;
                 cpu_ref::hyper_connection_inject(s_ref, y_all, inject_ref, M);
@@ -9658,51 +9076,11 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             check.compare(taps_ref, mapped<float>(rt, taps_gpu), 1);
         }
 
+        // Multipliers on the per-element absolute + relative verification bound.
+        constexpr float dflash_q4_forward_factor = 12, dflash_fp16_forward_factor = 4;
         // 3b: DFlash2 5-layer forward parity (BOTH Q4_G64 and FP16 modes; prefill C=10, Split-KV wrap-around at pos=2048,
         //     and short-context C=0 single-dispatch!).
         constexpr std::uint32_t kv_dim = dflash2_num_kv_heads * dflash2_head_dim; // 256
-        auto cpu_qwen3_rmsnorm = [](const float* x, const std::vector<float>& w, float* out,
-                                    std::uint32_t rows, std::uint32_t width) {
-            for (std::uint32_t r = 0; r < rows; ++r) {
-                const float* xr = x + std::size_t{r} * width;
-                float* yr = out + std::size_t{r} * width;
-                double sq = 0.0;
-                for (std::uint32_t i = 0; i < width; ++i) sq += double(xr[i]) * double(xr[i]);
-                const float inv = 1.0f / std::sqrt(static_cast<float>(sq / double(width)) + 1e-6f);
-                for (std::uint32_t i = 0; i < width; ++i) yr[i] = (xr[i] * inv) * w[i];
-            }
-        };
-        auto cpu_neox_rope_head = [](float* v, std::uint32_t pos) {
-            constexpr std::uint32_t d = dflash2_head_dim, half_d = d / 2u;
-            for (std::uint32_t i = 0; i < half_d; ++i) {
-                const double freq = 1.0 / std::pow(1e7, double(2u * i) / double(d));
-                const double ang = double(pos) * freq;
-                const float c = static_cast<float>(std::cos(ang));
-                const float s = static_cast<float>(std::sin(ang));
-                const float a = v[i], b = v[i + half_d];
-                v[i] = a * c - b * s;
-                v[i + half_d] = b * c + a * s;
-            }
-        };
-        auto cpu_dynconv = [](const std::vector<float>& x, const std::vector<float>& dyn,
-                              const std::vector<float>& base, const std::vector<float>* res,
-                              std::vector<float>& out, std::uint32_t Llen, std::uint32_t stage) {
-            constexpr std::uint32_t gs = dflash2_conv_group_size, ng = H / gs;
-            out.resize(std::size_t{Llen} * H);
-            for (std::uint32_t t = 0; t < Llen; ++t) {
-                const float* d0 = dyn.data() + (t * 4u + stage * 2u) * ng;
-                const float* d1 = d0 + ng;
-                const float* b0 = base.data() + (stage * 2u) * H;
-                const float* b1 = b0 + H;
-                for (std::uint32_t c = 0; c < H; ++c) {
-                    const std::uint32_t g = c / gs;
-                    float acc = (b0[c] + d0[g]) * x[t * H + c];
-                    if (t > 0u) acc += (b1[c] + d1[g]) * x[(t - 1u) * H + c];
-                    if (res) acc += (*res)[t * H + c];
-                    out[t * H + c] = acc;
-                }
-            }
-        };
 
         // Shared non-linear FP16 weights for 1 synthetic layer (bound across all 5 layers so verify stays snappy).
         const auto hidden_norm = half_random(mem, rng, H, 0.08f, 1.0f);
@@ -9804,132 +9182,12 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             plan.topk_out_ids = plan.arena.elements<std::uint32_t>(7u * 16u);
             plan.dummy = plan.arena.take(16, "df2 verify dummy", true);
 
-            // CPU mirror of 5-layer sliding ring KV cache
-            std::array<std::vector<float>, dflash2_num_layers> cpu_kc, cpu_vc;
+            verify_detail::DFlashReference ref{
+                fc_w.ref, hidden_norm.ref, k_w.ref, v_w.ref, k_norm.ref, in_norm.ref, attn_kp.ref, attn_base.ref, q_w.ref, q_norm.ref, o_w.ref, post_norm.ref, mlp_kp.ref, mlp_base.ref, gate_w.ref, up_w.ref, dn_w.ref, out_norm_w.ref, hid_proj.ref};
             for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
-                cpu_kc[l].assign(kv_elems, 0.0f);
-                cpu_vc[l].assign(kv_elems, 0.0f);
+                ref.cpu_kc[l].assign(kv_elems, 0.0f);
+                ref.cpu_vc[l].assign(kv_elems, 0.0f);
             }
-            auto cpu_project_ctx = [&](const std::vector<float>& taps, std::uint32_t C_cnt, std::uint32_t start_pos) {
-                if (!C_cnt) return;
-                std::vector<float> tproj(std::size_t{C_cnt} * H);
-                cpu_ref::matmul2d(taps, fc_w.ref, tproj, C_cnt, H, dflash2_fc_in_dim, dflash2_fc_in_dim, dflash2_fc_in_dim, H, false, true);
-                cpu_qwen3_rmsnorm(tproj.data(), hidden_norm.ref, tproj.data(), C_cnt, H);
-                std::vector<float> kc(std::size_t{C_cnt} * kv_dim), vc(std::size_t{C_cnt} * kv_dim);
-                cpu_ref::matmul2d(tproj, k_w.ref, kc, C_cnt, kv_dim, H, H, H, kv_dim, false, true);
-                cpu_ref::matmul2d(tproj, v_w.ref, vc, C_cnt, kv_dim, H, H, H, kv_dim, false, true);
-                for (std::uint32_t i = 0; i < C_cnt; ++i) {
-                    const std::uint32_t p_abs = start_pos + i;
-                    const std::uint32_t slot = p_abs % dflash2_sliding_window;
-                    for (std::uint32_t h = 0; h < dflash2_num_kv_heads; ++h) {
-                        float* k_ptr = kc.data() + (i * dflash2_num_kv_heads + h) * dflash2_head_dim;
-                        cpu_qwen3_rmsnorm(k_ptr, k_norm.ref, k_ptr, 1u, dflash2_head_dim);
-                        cpu_neox_rope_head(k_ptr, p_abs);
-                        for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
-                            std::copy_n(k_ptr, dflash2_head_dim,
-                                        cpu_kc[l].data() + (slot * dflash2_num_kv_heads + h) * dflash2_head_dim);
-                            std::copy_n(vc.data() + (i * dflash2_num_kv_heads + h) * dflash2_head_dim, dflash2_head_dim,
-                                        cpu_vc[l].data() + (slot * dflash2_num_kv_heads + h) * dflash2_head_dim);
-                        }
-                    }
-                }
-            };
-            auto cpu_forward_5l = [&](const std::vector<float>& taps, std::uint32_t C_cnt, std::uint32_t ctx_start,
-                                      const std::vector<float>& noise_in, std::uint32_t Llen,
-                                      std::vector<float>& out_h, std::vector<float>& out_proj) {
-                cpu_project_ctx(taps, C_cnt, ctx_start);
-                const std::uint32_t noise_start = ctx_start + C_cnt;
-                std::vector<float> h = noise_in, hn(Llen * H), dyn(Llen * dflash2_conv_proj_out), hc;
-                std::vector<float> q(Llen * H), kn(Llen * kv_dim), vn(Llen * kv_dim), att(Llen * H), o(Llen * H);
-                std::vector<float> mg(Llen * dflash2_intermediate_size), mu(Llen * dflash2_intermediate_size), md(Llen * H);
-                const float inv_sqrt_d = 1.0f / std::sqrt(float(dflash2_head_dim));
-                for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
-                    cpu_qwen3_rmsnorm(h.data(), in_norm.ref, hn.data(), Llen, H);
-                    cpu_ref::matmul2d(hn, attn_kp.ref, dyn, Llen, dflash2_conv_proj_out, H, H, H, dflash2_conv_proj_out, false, true);
-                    cpu_dynconv(hn, dyn, attn_base.ref, nullptr, hc, Llen, 0u);
-                    cpu_ref::matmul2d(hc, q_w.ref, q, Llen, H, H, H, H, H, false, true);
-                    cpu_ref::matmul2d(hc, k_w.ref, kn, Llen, kv_dim, H, H, H, kv_dim, false, true);
-                    cpu_ref::matmul2d(hc, v_w.ref, vn, Llen, kv_dim, H, H, H, kv_dim, false, true);
-                    for (std::uint32_t t = 0; t < Llen; ++t) {
-                        for (std::uint32_t qh = 0; qh < dflash2_num_q_heads; ++qh) {
-                            float* qp = q.data() + (t * dflash2_num_q_heads + qh) * dflash2_head_dim;
-                            cpu_qwen3_rmsnorm(qp, q_norm.ref, qp, 1u, dflash2_head_dim);
-                            cpu_neox_rope_head(qp, noise_start + t);
-                        }
-                        for (std::uint32_t kh = 0; kh < dflash2_num_kv_heads; ++kh) {
-                            float* kp = kn.data() + (t * dflash2_num_kv_heads + kh) * dflash2_head_dim;
-                            cpu_qwen3_rmsnorm(kp, k_norm.ref, kp, 1u, dflash2_head_dim);
-                            cpu_neox_rope_head(kp, noise_start + t);
-                        }
-                    }
-                    // Sliding-window causal GQA attention
-                    constexpr std::uint32_t gqa = dflash2_num_q_heads / dflash2_num_kv_heads;
-                    for (std::uint32_t t = 0; t < Llen; ++t) {
-                        const std::uint32_t pq = noise_start + t;
-                        const std::uint32_t p_min = pq >= dflash2_sliding_window ? (pq - dflash2_sliding_window + 1u) : 0u;
-                        for (std::uint32_t qh = 0; qh < dflash2_num_q_heads; ++qh) {
-                            const std::uint32_t kh = qh / gqa;
-                            const float* qp = q.data() + (t * dflash2_num_q_heads + qh) * dflash2_head_dim;
-                            float m_acc = -std::numeric_limits<float>::infinity();
-                            std::vector<float> scores;
-                            scores.reserve((noise_start > p_min ? noise_start - p_min : 0u) + t + 1u);
-                            for (std::uint32_t pk = p_min; pk < noise_start; ++pk) {
-                                const std::uint32_t sl = pk % dflash2_sliding_window;
-                                const float* kp = cpu_kc[l].data() + (sl * dflash2_num_kv_heads + kh) * dflash2_head_dim;
-                                float d = 0.0f;
-                                for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) d += qp[i] * kp[i];
-                                d *= inv_sqrt_d;
-                                m_acc = std::max(m_acc, d);
-                                scores.push_back(d);
-                            }
-                            for (std::uint32_t nt = 0; nt <= t; ++nt) {
-                                const float* kp = kn.data() + (nt * dflash2_num_kv_heads + kh) * dflash2_head_dim;
-                                float d = 0.0f;
-                                for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) d += qp[i] * kp[i];
-                                d *= inv_sqrt_d;
-                                m_acc = std::max(m_acc, d);
-                                scores.push_back(d);
-                            }
-                            float denom = 0.0f;
-                            float* ap = att.data() + (t * dflash2_num_q_heads + qh) * dflash2_head_dim;
-                            std::fill_n(ap, dflash2_head_dim, 0.0f);
-                            std::size_t idx = 0;
-                            for (std::uint32_t pk = p_min; pk < noise_start; ++pk) {
-                                const float w = std::exp(scores[idx++] - m_acc);
-                                denom += w;
-                                const std::uint32_t sl = pk % dflash2_sliding_window;
-                                const float* vp = cpu_vc[l].data() + (sl * dflash2_num_kv_heads + kh) * dflash2_head_dim;
-                                for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) ap[i] += w * vp[i];
-                            }
-                            for (std::uint32_t nt = 0; nt <= t; ++nt) {
-                                const float w = std::exp(scores[idx++] - m_acc);
-                                denom += w;
-                                const float* vp = vn.data() + (nt * dflash2_num_kv_heads + kh) * dflash2_head_dim;
-                                for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) ap[i] += w * vp[i];
-                            }
-                            const float inv_l = denom > 0.0f ? (1.0f / denom) : 0.0f;
-                            for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) ap[i] *= inv_l;
-                        }
-                    }
-                    cpu_ref::matmul2d(att, o_w.ref, o, Llen, H, H, H, H, H, false, true);
-                    cpu_dynconv(o, dyn, attn_base.ref, &h, hn, Llen, 1u);
-                    h.swap(hn);
-                    cpu_qwen3_rmsnorm(h.data(), post_norm.ref, hn.data(), Llen, H);
-                    cpu_ref::matmul2d(hn, mlp_kp.ref, dyn, Llen, dflash2_conv_proj_out, H, H, H, dflash2_conv_proj_out, false, true);
-                    cpu_dynconv(hn, dyn, mlp_base.ref, nullptr, hc, Llen, 0u);
-                    cpu_ref::matmul2d(hc, gate_w.ref, mg, Llen, dflash2_intermediate_size, H, H, H, dflash2_intermediate_size, false, true);
-                    cpu_ref::matmul2d(hc, up_w.ref, mu, Llen, dflash2_intermediate_size, H, H, H, dflash2_intermediate_size, false, true);
-                    for (std::size_t i = 0; i < mg.size(); ++i) mg[i] = mg[i] * sigmoid(mg[i]) * mu[i];
-                    cpu_ref::matmul2d(mg, dn_w.ref, md, Llen, H, dflash2_intermediate_size, dflash2_intermediate_size, dflash2_intermediate_size, H, false, true);
-                    cpu_dynconv(md, dyn, mlp_base.ref, &h, hn, Llen, 1u);
-                    h.swap(hn);
-                }
-                out_h.resize(std::size_t{Llen} * H);
-                cpu_qwen3_rmsnorm(h.data(), out_norm_w.ref, out_h.data(), Llen, H);
-                out_proj.resize(std::size_t{Llen - 1u} * dflash2_selector_rank);
-                cpu_ref::matmul2d(std::span(out_h).subspan(H), hid_proj.ref, out_proj,
-                                  Llen - 1u, dflash2_selector_rank, H, H, H, dflash2_selector_rank, false, true);
-            };
 
             // Populate shortlist_ids with 512 valid IDs inside [0, V_test) so encode_dflash2_draft_step
             // exercises the FULL 1-CB pipeline (5 layers + sel_proj + lm_head top-16) without needing 248K weights!
@@ -9953,11 +9211,11 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                     encode_dflash2_draft_step(rt, mc_fake, df2, seq, plan, plan.dummy, 0u, 6u, 10u, sl_test);
                     (void)batch.finish();
                 }
-                cpu_project_ctx(taps_pre, 10u, 0u);
+                ref.cpu_project_ctx(taps_pre, 10u, 0u);
                 std::vector<float> ref_h, ref_proj;
-                cpu_forward_5l({}, 0u, 10u, noise_v, 6u, ref_h, ref_proj);
-                check.compare(ref_h, mapped<float>(rt, plan.out_norm), is_q4 ? 12.0f : 4.0f);
-                check.compare(ref_proj, mapped<float>(rt, plan.proj_h), is_q4 ? 12.0f : 4.0f);
+                ref.cpu_forward_5l({}, 0u, 10u, noise_v, 6u, ref_h, ref_proj);
+                check.compare(ref_h, mapped<float>(rt, plan.out_norm), is_q4 ? dflash_q4_forward_factor : dflash_fp16_forward_factor);
+                check.compare(ref_proj, mapped<float>(rt, plan.proj_h), is_q4 ? dflash_q4_forward_factor : dflash_fp16_forward_factor);
             }
 
             // Case 2: Ring wrap-around + Split-KV (ctx_start_pos=2045, C=3 -> noise_start_pos=2048 >= 128, L=8)!
@@ -9971,8 +9229,8 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                             const float vk = 0.20f * rng.symmetric();
                             const float vv = 0.20f * rng.symmetric();
                             const std::size_t idx = std::size_t{p} * kv_dim + j;
-                            gk[idx] = vk; cpu_kc[l][idx] = vk;
-                            gv[idx] = vv; cpu_vc[l][idx] = vv;
+                            gk[idx] = vk; ref.cpu_kc[l][idx] = vk;
+                            gv[idx] = vv; ref.cpu_vc[l][idx] = vv;
                         }
                     }
                 }
@@ -9986,9 +9244,9 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                     (void)batch.finish();
                 }
                 std::vector<float> ref_h, ref_proj;
-                cpu_forward_5l(taps_step, 3u, 2045u, noise_v, 8u, ref_h, ref_proj);
-                check.compare(ref_h, mapped<float>(rt, plan.out_norm), is_q4 ? 12.0f : 4.0f);
-                check.compare(ref_proj, mapped<float>(rt, plan.proj_h), is_q4 ? 12.0f : 4.0f);
+                ref.cpu_forward_5l(taps_step, 3u, 2045u, noise_v, 8u, ref_h, ref_proj);
+                check.compare(ref_h, mapped<float>(rt, plan.out_norm), is_q4 ? dflash_q4_forward_factor : dflash_fp16_forward_factor);
+                check.compare(ref_proj, mapped<float>(rt, plan.proj_h), is_q4 ? dflash_q4_forward_factor : dflash_fp16_forward_factor);
 
                 // 3c: Verify BOTH full-vocab (V_test=4096) AND shortlist (512) LM Head Top-16 bit-exact!
                 if (is_q4) {
@@ -10179,66 +9437,14 @@ void run_profile(Qwen4Engine& engine, TokenId token, const DecodeResult& single_
         throw std::runtime_error("profile replay disagreed with single-batch decode");
 }
 
-void run_benchmarks(bool full_footprint, bool engram_nocache) {
-    EngineOptions opts;
-    opts.max_context_tokens = 64;
-    opts.prefill_chunk_tokens = 8;
-    opts.engram.tokens_per_slot = 16;
-    opts.engram.no_cache = engram_nocache;
-    const SyntheticMode mode = full_footprint ? SyntheticMode::full_footprint : SyntheticMode::dram_benchmark;
-    const auto weight_bytes = bytes_for_weights(mode);
-    std::cout << std::fixed << std::setprecision(3);
-    TempEngram temp;
-    std::vector<TokenId> ids(46);
-    for (std::uint32_t i = 0; i < ids.size(); ++i) ids[i] = (i * 1931u + 1723u) % V;
-    const auto rows = hash_tokens(ids, 0);
-    // The second prefill starts with an empty history; materialize that working set too.
-    auto materialized = rows;
-    auto second = hash_tokens(std::span(ids).subspan(38, 8), 0);
-    materialized.insert(materialized.end(), second.begin(), second.end());
-    engram::generate_synthetic_engram(temp.file, 0, materialized);
-    {
-        Metal4Runtime rt(opts.runtime);
-        std::cout << "Metal device: " << rt.device_info().name << " recommended_working_set_bytes="
-                  << rt.device_info().recommended_working_set_bytes << '\n';
-        check_weight_budget(rt, weight_bytes, opts, format::engram_page_bytes);
-        const std::array entries{mm_half, router_kernel, moe_decode, q4_bw, mm_int4};
-        rt.compile_shaders(std::span(entries).first(rt.device_info().supports_int4_tensor_views ? 5 : 4), opts.shaders);
-        bench_q4_bandwidth(rt);
-        MatmulWork half(rt, 1024, 1024, 1024, false, 91, false);
-        bench_matmul(rt, half, "MPP FP16");
-        {
-            MatmulWork larger(rt, 2048, 2048, 2048, false, 91, false);
-            bench_matmul(rt, larger, "MPP FP16");
-        }
-        if (rt.device_info().supports_int4_tensor_views) {
-            for (const auto size : {1024u, 2048u}) {
-                MatmulWork quant(rt, size, size, size, true, 91, false);
-                bench_matmul(rt, quant, "MPP FP16 x INT4");
-            }
-        } else {
-            std::cout << "SKIP MPP INT4: SDK/device doesn't expose usable int4 tensor views\n";
-        }
-        bench_moe(rt);
-        bench_overlap(rt, half, temp.file, std::span(rows).subspan(6), opts.engram);
-        memory_stats("microbench");
-    }
-    Qwen4Engine engine(opts);
-    std::cout << "Loading " << weight_bytes << " synthetic weight bytes\n" << std::flush;
-    engine.load_synthetic({mode, 0, temp.file});
-    memory_stats("full stack loaded");
-    const auto report = [](std::string_view label, const DecodeResult& r, std::uint32_t count) {
-        std::cout << label << " new_tokens=" << count << " wall_ms=" << r.wall_ms
-                  << " tokens/s=" << 1000 * count / r.wall_ms << " engram_encode_stall_ms=" << eng_wait_ms;
-        if (r.gpu_ms) std::cout << " gpu_ms=" << *r.gpu_ms;
-        std::cout << '\n' << std::flush;
-    };
-    report("40-layer prefill M=4 (base, not MTP)", engine.prefill(std::span(ids).first(4)), 4);
-    (void)engine.decode_step(ids[4]); // Warm caches; still use materialized pages.
-    report("40-layer decode M=1", engine.decode_step(ids[5]), 1);
-    std::cout << "SKIP MTP speculative verification: draft forward contract unavailable\n";
-    report("40-layer prefill M=8", engine.prefill(std::span(ids).subspan(38, 8)), 8);
-    memory_stats("full stack benchmark");
+std::uint64_t bench_detail::weight_bytes(SyntheticMode mode) { return bytes_for_weights(mode); }
+void bench_detail::print_memory(std::string_view label) { memory_stats(label); }
+void bench_detail::prepare_micro(metal4::Metal4Runtime& rt, const EngineOptions& opts, std::uint64_t weight_bytes) {
+    check_weight_budget(rt, weight_bytes, opts, format::engram_page_bytes);
+    const std::array entries{mm_half, router_kernel, moe_decode, q4_bw, mm_int4};
+    rt.compile_shaders(std::span(entries).first(rt.device_info().supports_int4_tensor_views ? 5 : 4), opts.shaders);
 }
+void bench_detail::bench_bandwidth(metal4::Metal4Runtime& rt) { bench_q4_bandwidth(rt); }
+void bench_detail::bench_expert_splits(metal4::Metal4Runtime& rt) { bench_moe(rt); }
 
 } // namespace qwen4

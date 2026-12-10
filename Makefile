@@ -4,7 +4,7 @@ MACOSX_DEPLOYMENT_TARGET ?= 26.0
 SDKROOT ?= /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
 
 TARGET := build/qwen4_m5
-SOURCES := $(sort $(wildcard src/*.cpp src/*.mm))
+SOURCES := $(sort $(shell find src -type f \( -name '*.cpp' -o -name '*.mm' \)))
 OBJECTS := $(addsuffix .o,$(patsubst src/%,build/%,$(SOURCES)))
 HEADERS := $(sort $(wildcard include/qwen4/*.hpp include/qwen4/*.h))
 
@@ -21,9 +21,11 @@ $(TARGET): $(OBJECTS) Makefile | build
 	$(CXX) $(PLATFORM_FLAGS) $(LDFLAGS) -o $@ $(OBJECTS) $(FRAMEWORKS) $(LDLIBS)
 
 build/%.cpp.o: src/%.cpp Makefile | build
+	@mkdir -p $(@D)
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 build/%.mm.o: src/%.mm Makefile | build
+	@mkdir -p $(@D)
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 build/pack_mlx_qwen4: tools/pack_mlx_qwen4.cpp $(HEADERS) Makefile | build
@@ -46,13 +48,20 @@ check-headers:
 	        -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c++ -; \
 	done
 
-test: $(TARGET)
+.PHONY: test-bounds
+test-bounds: build/test-bounds
+	./build/test-bounds
+
+build/test-bounds: tests/comparison.cpp src/verify/comparison.hpp $(HEADERS) Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $< -o $@
+
+test: $(TARGET) test-bounds
 	./$(TARGET) verify
 
 bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 build/*.cpp.o build/*.mm.o build/*.cpp.d build/*.mm.d
+	rm -f $(TARGET) build/test-bounds build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include $(OBJECTS:.o=.d)

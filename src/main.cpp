@@ -21,7 +21,7 @@ namespace {
 using namespace std::string_view_literals;
 
 void usage(std::ostream& out) {
-    out << "Usage: qwen4_m5 verify\n"
+    out << "Usage: qwen4_m5 verify [--seed N]\n"
            "       qwen4_m5 bench [--full-footprint] [--engram-nocache]\n"
            "       qwen4_m5 ane-probe\n"
            "       qwen4_m5 run|generate --weights FILE.q4m5 --engram FILE.engram --tokens ID[,ID...]\n"
@@ -57,9 +57,9 @@ std::vector<qwen4::TokenId> token_list(std::string_view text) {
     }
 }
 
-int verify() {
+int verify(std::uint32_t seed = 0) {
     qwen4::Qwen4Engine engine;
-    const auto report = engine.verify_all();
+    const auto report = engine.verify_all({.seed = seed});
     for (const auto& test : report.cases) {
         using enum qwen4::VerifyStatus;
         const auto status = test.status == passed ? "PASS" : test.status == failed ? "FAIL" : "SKIP";
@@ -559,6 +559,8 @@ int main(int argc, char** argv) {
     try {
         if ((command == "--help" || command == "-h") && args.size() == 1) { usage(std::cout); return 0; }
         if (command == "verify" && args.size() == 1) return verify();
+        if (command == "verify" && args.size() == 3 && std::string_view(args[1]) == "--seed")
+            return verify(uint_arg(args[2], "verification seed"));
         if (command == "ane-probe" && args.size() == 1) { qwen4::run_ane_probe(); return 0; }
         if (command == "run" || command == "generate") return run(args.subspan(1));
         if (command == "serve") return serve(args.subspan(1));
