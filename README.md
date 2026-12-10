@@ -6,20 +6,18 @@ A custom bare-metal C++20 / Objective-C++ / Metal 4 inference engine for **Qwen4
 
 ## Benchmarks on Apple M5 Pro (307 GB/s)
 
-### Comparison vs. Reported M5 Pro Engines
+### Reported engine results (128K configured capacity, not measured prompt length)
 
 | Workload / Setup | Engine & Optimization | RAM | Generation Speed | Prompt Processing (Prefill) |
 |---|---|---:|---:|---:|
-| **Structured Reasoning / Math (128K ctx)** | **This engine (`hybrid_q3e` + DFlash2 Q4 `K=5..7` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **189.6 wall / 196.0 GPU tok/s** *(7.08 tok/c)* | **829–921 wall / 1,002–1,127 GPU tok/s** |
-| **Coding (Speculative, 128K ctx)** | **This engine (`hybrid_q3e` + DFlash2 Q4 / 4-bit MTP + `Q4_0` KV)** | **24 GB** | **145.9–158.7 wall / 155.2–166.4 GPU tok/s** | **829–921 wall / 1,002–1,127 GPU tok/s** |
-| **General / Prose (Speculative, 128K ctx)** | **This engine (`hybrid_q3e` + 4-bit MTP `K=2` / DFlash2 `K=3` + `Q4_0` KV)** | **24 GB** | **123.3 wall / 131.4 GPU tok/s** *(MTP)* / **98.5 wall** *(DFlash2)* | **829–921 wall / 1,002–1,127 GPU tok/s** |
-| **No Speculation (`M=1`, 128K ctx)** | **This engine (`hybrid_q3e` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **97.0 wall / 99.5 GPU tok/s** | **829–921 wall / 1,002–1,127 GPU tok/s** |
-| Standard GGUF (No Drafting, SSD Engram) | `llama.cpp` + UD-IQ4_XS | 24 GB | ~51 tok/s | 400–480 tok/s |
-| Standard MLX (Speculative) | oMLX + DFlash2 + 4-bit | 48 GB | 77–89 tok/s | 1,200–1,834 tok/s |
-| Coding (Speculative) | Inco Splash + DFlash2 + NVFP4 / UD-Q4_K_M | 48–64 GB | 194–230+ tok/s *(160 @ 130K)* | ~1,900–2,050 tok/s |
-| General / Prose (Speculative) | Inco Splash + DFlash2 | 48–64 GB | 98–114 tok/s | ~1,900–2,050 tok/s |
+| **Structured Reasoning / Math (128K capacity)** | **This engine (`hybrid_q3e` + DFlash2 Q4 `K=5..7` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **189.6 wall / 196.0 GPU tok/s** *(7.08 tok/c)* | **829–921 wall / 1,002–1,127 GPU tok/s** |
+| **Coding (Speculative, 128K capacity)** | **This engine (`hybrid_q3e` + DFlash2 Q4 / 4-bit MTP + `Q4_0` KV)** | **24 GB** | **145.9–158.7 wall / 155.2–166.4 GPU tok/s** | **829–921 wall / 1,002–1,127 GPU tok/s** |
+| **General / Prose (Speculative, 128K capacity)** | **This engine (`hybrid_q3e` + 4-bit MTP `K=2` / DFlash2 `K=3` + `Q4_0` KV)** | **24 GB** | **123.3 wall / 131.4 GPU tok/s** *(MTP)* / **98.5 wall** *(DFlash2)* | **829–921 wall / 1,002–1,127 GPU tok/s** |
+| **No Speculation (`M=1`, 128K capacity)** | **This engine (`hybrid_q3e` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **97.0 wall / 99.5 GPU tok/s** | **829–921 wall / 1,002–1,127 GPU tok/s** |
 
 > **24 GiB RAM + NVMe Engram:** Async `pread` Engram prefetching overlaps Layer-2 table reads with GPU execution, adding only **`~0.47–2.2 ms` total stall across 255 generated tokens (`< 0.1%` overhead)** while keeping peak Metal allocation at **`16.52 GB` (`DFlash2 Q4`) / `16.89 GB` (`4-bit MTP`) at 128K context** (`unified_residency=1`, zero macOS wired-memory spikes).
+
+For exact workload definitions, repeatable commands, and the limits of the historical numbers, see [Benchmark methodology](docs/BENCHMARKS.md). For validation and known baseline failures, see [release checks](docs/RELEASE_CHECKS.md).
 
 ---
 
@@ -38,7 +36,7 @@ Measured on Apple M5 Pro (16-core GPU, 24 GiB unified memory, macOS 26.6.2) with
 
 *(Standalone kernel speedups vs. naive prefill: 30L WY Parallel DeltaNet **11.2×** `108.1 ms -> 9.63 ms` @ `T=256`; 10L QSA Q4KV **33.9–44.6×** dense `MPP32` and **10.1–10.3×** sparse `GQA8`; Fast MPP Indexer **11.0–13.1×**.)*
 
-#### 2. Decode (255 tokens @ `131,072` Context, `Q4_0` KV Cache)
+#### 2. Decode (255 tokens, `131,072` configured capacity, `Q4_0` KV Cache)
 | Workload | Mode | Accept Rate | Avg Toks/Cycle | Wall TPS | GPU TPS | Engram Stall | Metal Alloc |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `math_exact` *(EXACT 256/256 vs M=1)* | `dflash2_q4 K=7 SL=0` | 87.95% | **7.08** | **189.62** | **195.11** | 0.47 ms | 16.52 GB |
