@@ -79,9 +79,9 @@ struct ThinkLoopGuard {
     static constexpr qwen4::TokenId im_start_token_id = 248045;
     static constexpr qwen4::TokenId think_start_token_id = 248068;
     static constexpr qwen4::TokenId think_end_token_id = 248069;
-    static constexpr std::size_t ngram_len = 16;
+    static constexpr std::size_t ngram_len = 12;
     static constexpr std::size_t min_repeats = 3;
-    static constexpr std::size_t window_len = 512;
+    static constexpr std::size_t window_len = 768;
 
     bool enabled = false;
     std::uint32_t max_think_tokens = 0;

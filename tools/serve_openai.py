@@ -2,8 +2,12 @@
 """OpenAI-compatible HTTP server wrapping the native Metal 4 Qwen4-35B-A3B engine."""
 
 import argparse
+import codecs
+from contextlib import closing
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import queue
 import re
@@ -28,7 +32,7 @@ def assistant_fingerprint(content, reasoning, tool_calls):
     tc_key = []
     for tc in tool_calls or []:
         fn = tc.get("function") or {}
-        tc_key.append((str(fn.get("name", "")), str(fn.get("arguments", ""))))
+        tc_key.append((tc.get("id"), str(fn.get("name", "")), str(fn.get("arguments", ""))))
     return ((content or "").strip(), (reasoning or "").strip(), tuple(tc_key))
 
 
@@ -51,7 +55,8 @@ def extract_text(content):
     return str(content)
 
 
-def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assistant_cache=None):
+def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assistant_cache=None,
+                       with_cache_key=False):
     """Format OpenAI messages + optional tools into Qwen4 ChatML."""
     sys_parts = []
     conv = []
@@ -80,8 +85,14 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
         sys_parts.append(tool_block)
 
     out = []
+    prefix = hashlib.sha256()
+
+    def append_turn(text):
+        out.append(text)
+        prefix.update(text.encode("utf-8"))
+
     if sys_parts:
-        out.append("<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n")
+        append_turn("<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n")
 
     i = 0
     while i < len(conv):
@@ -94,7 +105,7 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
                 t_text = extract_text(conv[i].get("content"))
                 tool_chunks.append(f"<tool_response>\n{t_text}\n</tool_response>")
                 i += 1
-            out.append("<|im_start|>user\n" + "\n".join(tool_chunks) + "<|im_end|>\n")
+            append_turn("<|im_start|>user\n" + "\n".join(tool_chunks) + "<|im_end|>\n")
             continue
 
         if role == "assistant":
@@ -102,8 +113,9 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
             reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
             tcs = msg.get("tool_calls") or []
             fp = assistant_fingerprint(text, reasoning, tcs)
-            if raw_assistant_cache and fp in raw_assistant_cache:
-                out.append("<|im_start|>assistant\n" + raw_assistant_cache[fp] + "<|im_end|>\n")
+            cached = raw_assistant_cache.get((prefix.digest(), fp)) if raw_assistant_cache else None
+            if cached is not None:
+                append_turn("<|im_start|>assistant\n" + cached + "<|im_end|>\n")
                 i += 1
                 continue
             body_parts = []
@@ -134,17 +146,18 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
                 else:
                     call_json = json.dumps({"name": fn_name, "arguments": parsed_args}, ensure_ascii=False)
                     body_parts.append(f"<tool_call>\n{call_json}\n</tool_call>")
-            out.append("<|im_start|>assistant\n" + "\n".join(body_parts) + "<|im_end|>\n")
+            append_turn("<|im_start|>assistant\n" + "\n".join(body_parts) + "<|im_end|>\n")
         else:
             text = extract_text(msg.get("content"))
-            out.append(f"<|im_start|>user\n{text}<|im_end|>\n")
+            append_turn(f"<|im_start|>user\n{text}<|im_end|>\n")
         i += 1
 
     if disable_thinking:
         out.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
     else:
         out.append("<|im_start|>assistant\n")
-    return "".join(out)
+    prompt = "".join(out)
+    return (prompt, prefix.digest()) if with_cache_key else prompt
 
 
 def _coerce_param_value(raw_val, prop_schema=None):
@@ -198,6 +211,8 @@ def parse_tool_calls(text, tools=None):
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
             continue
         name = obj.get("name")
         if not name:
@@ -302,20 +317,21 @@ class EngineBackend:
                 except Exception:
                     self.proc.kill()
 
-    def remember_assistant(self, content, reasoning, tool_calls, raw_text):
+    def remember_assistant(self, prefix, content, reasoning, tool_calls, raw_text):
         fp = assistant_fingerprint(content, reasoning, tool_calls)
         if len(self.raw_assistant_cache) > 64:
             self.raw_assistant_cache.clear()
-        self.raw_assistant_cache[fp] = raw_text
+        self.raw_assistant_cache[prefix, fp] = raw_text
 
-    def encode_messages(self, messages, tools=None, disable_thinking=False, reserve_gen=1024):
-        prompt = format_qwen_prompt(messages, tools=tools, disable_thinking=disable_thinking,
-                                    raw_assistant_cache=self.raw_assistant_cache)
+    def encode_messages(self, messages, tools=None, disable_thinking=False, reserve_gen=1024,
+                        with_cache_key=False):
+        prompt, prefix = format_qwen_prompt(messages, tools=tools, disable_thinking=disable_thinking,
+                                            raw_assistant_cache=self.raw_assistant_cache, with_cache_key=True)
         ids = self.tokenizer.encode(prompt)
         reserve = min(max(int(reserve_gen), 512), min(4096, self.max_context // 4))
-        limit = max(256, self.max_context - reserve)
+        limit = max(1, self.max_context - reserve)
         if len(ids) <= limit:
-            return ids
+            return (ids, prefix) if with_cache_key else ids
 
         # Step 1: Truncate oversized tool/user message bodies (preserving system+tools prefix for KV cache hits!).
         work = [dict(m) for m in messages]
@@ -353,36 +369,225 @@ class EngineBackend:
             keep_head = min(limit // 2, 2048)
             keep_tail = limit - keep_head
             ids = ids[:keep_head] + ids[-keep_tail:]
-        return ids
+        return (ids, prefix) if with_cache_key else ids
 
     def generate_stream(self, prompt_ids, max_tokens, sampling=None):
         """Yields ('tok', [ids]) chunks, then ('stats', stats_str)."""
         with self.lock:
             if self.proc.poll() is not None:
                 self.proc = self._start_engine()
-            avail = self.max_context - len(prompt_ids)
-            n = max(1, min(int(max_tokens), avail))
-            if sampling is not None:
-                self.proc.stdin.write(
-                    f"SAMPLE {sampling['temp']} {sampling['top_k']} {sampling['top_p']} "
-                    f"{sampling['presence_penalty']} {sampling['repeat_penalty']} {sampling['seed']}\n"
-                )
-            self.proc.stdin.write(f"{n} {','.join(map(str, prompt_ids))}\n")
-            self.proc.stdin.flush()
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    raise RuntimeError("qwen4_m5 serve exited unexpectedly")
-                line = line.strip()
-                if line.startswith("TOK "):
-                    batch = [int(x) for x in line[4:].split(",") if x]
-                    yield ("tok", batch)
-                elif line == "DONE":
-                    stats = self.proc.stdout.readline().strip()
-                    yield ("stats", stats)
-                    return
-                elif line.startswith("ERROR "):
-                    raise ValueError(line[6:])
+            avail = self.max_context - len(prompt_ids) + 1
+            n = min(int(max_tokens), avail)
+            if not prompt_ids or n < 1:
+                raise ValueError("prompt and token limit must fit the model context")
+            complete = False
+            try:
+                if sampling is not None:
+                    self.proc.stdin.write(
+                        f"SAMPLE {sampling['temp']} {sampling['top_k']} {sampling['top_p']} "
+                        f"{sampling['presence_penalty']} {sampling['repeat_penalty']} {sampling['seed']}\n"
+                    )
+                self.proc.stdin.write(f"{n} {','.join(map(str, prompt_ids))}\n")
+                self.proc.stdin.flush()
+                while True:
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        raise RuntimeError("qwen4_m5 serve exited unexpectedly")
+                    line = line.strip()
+                    if line.startswith("TOK "):
+                        batch = [int(x) for x in line[4:].split(",") if x]
+                        yield ("tok", batch)
+                    elif line == "DONE":
+                        stats = self.proc.stdout.readline().strip()
+                        if not stats.startswith("STATS "):
+                            raise RuntimeError("missing native generation statistics")
+                        complete = True
+                        yield ("stats", stats)
+                        return
+                    elif line.startswith("ERROR "):
+                        raise ValueError(line[6:])
+                    else:
+                        raise RuntimeError(f"unexpected native response: {line!r}")
+            finally:
+                # A failed SAMPLE can leave a whole queued generation in the pipe.
+                # Abandon this process before another request can read its output.
+                if not complete:
+                    self.proc.kill()
+                    self.proc.wait()
+                    self.proc.stdin.close()
+                    self.proc.stdout.close()
+
+
+
+class Completion:
+    """Decode each generated token once and keep the same stop rules for both response formats."""
+
+    def __init__(self, backend, tools, stops):
+        self.backend = backend
+        self.tools = tools
+        self.stops = stops
+        self.ids = []
+        self.tool_ids = []
+        self.content = []
+        self.reasoning = []
+        self.calls = []
+        self.hit_eos = False
+        self.hit_text_stop = False
+        self.channel = "content"
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.pending = ""
+        self.stats = []
+
+    def _text(self, text, final=False):
+        if self.channel == "reasoning_content":
+            if text:
+                self.reasoning.append(text)
+                yield self.channel, text
+            return
+        if self.hit_text_stop:
+            return
+        text = self.pending + text
+        self.pending = ""
+        match = min((pos for stop in self.stops if (pos := text.find(stop)) >= 0), default=None)
+        if match is not None:
+            text = text[:match]
+            self.hit_text_stop = True
+        elif not final and self.stops:
+            # Hold only suffixes that could become a complete stop string in the next token.
+            cut = len(text)
+            for stop in self.stops:
+                start = max(0, len(text) - len(stop) + 1)
+                for i in range(start, cut):
+                    if text[i] == stop[0] and stop.startswith(text[i:]):
+                        cut = i
+                        break
+            self.pending = text[cut:]
+            text = text[:cut]
+        if text:
+            self.content.append(text)
+            yield "content", text
+
+    def _flush(self):
+        if self.channel != "tool":
+            yield from self._text(self.decoder.decode(b"", final=True), final=True)
+        self.decoder.reset()
+
+    def consume(self, ids):
+        for tid in ids:
+            if self.hit_eos or self.hit_text_stop:
+                break
+            if tid in self.backend.stop_ids:
+                self.hit_eos = True
+                break
+            self.ids.append(tid)
+            if self.channel == "tool":
+                self.tool_ids.append(tid)
+            elif tid == self.backend.think_start_id or tid == self.backend.think_end_id:
+                yield from self._flush()
+                self.channel = "reasoning_content" if tid == self.backend.think_start_id else "content"
+            elif self.tools and self.channel == "content" and tid == self.backend.tool_start_id:
+                yield from self._flush()
+                self.channel = "tool"
+                self.tool_ids.append(tid)
+            else:
+                text = self.decoder.decode(self.backend.tokenizer.token_bytes(tid))
+                yield from self._text(text)
+
+    def generate(self, prompt, max_tokens, sampling):
+        input_ids = prompt
+        for pass_index in range(2):
+            stats = ""
+            updates = with_keepalives(self.backend.generate_stream, input_ids, max_tokens - len(self.ids), sampling)
+            with closing(updates):
+                for kind, payload in updates:
+                    if kind == "tok":
+                        yield from self.consume(payload)
+                        if self.hit_text_stop:
+                            # The native worker drains through STATS while the client finishes immediately.
+                            break
+                    elif kind == "stats":
+                        stats = payload
+                    else:
+                        yield kind, payload
+            self.stats.append(stats)
+            if (pass_index or "loop_break=1" not in stats or self.channel != "reasoning_content"
+                    or self.hit_eos or self.hit_text_stop):
+                break
+            close_ids = self.backend.tokenizer.encode("</think>\n")
+            if len(self.ids) + len(close_ids) >= max_tokens:
+                break
+            yield from self._flush()
+            self.channel = "content"
+            yield "guard_notice", "\n[closing thinking to respond]"
+            self.ids.extend(close_ids)
+            input_ids = prompt + self.ids
+            sampling = dict(sampling)
+            if sampling["seed"]:
+                sampling["seed"] = (sampling["seed"] + 1) & 0xFFFFFFFFFFFFFFFF
+
+        yield from self._flush()
+        if self.tool_ids:
+            tool_text = self.backend.tokenizer.decode(self.tool_ids)
+            self.calls, leftover = parse_tool_calls(tool_text, self.tools)
+            if leftover:
+                self.channel = "content"
+                yield from self._text(leftover, final=True)
+            if self.calls:
+                yield "tool_calls", self.calls
+
+    def finish_reason(self, max_tokens):
+        if self.calls:
+            return "tool_calls"
+        if self.hit_eos or self.hit_text_stop or len(self.ids) < max_tokens:
+            return "stop"
+        return "length"
+
+    def usage(self, prompt):
+        return {"prompt_tokens": len(prompt), "completion_tokens": len(self.ids),
+                "total_tokens": len(prompt) + len(self.ids)}
+
+    def remember(self, prefix, disable_thinking):
+        if self.hit_text_stop:
+            return  # The final native token may contain hidden text after the user's stop.
+        raw = self.backend.tokenizer.decode(self.ids)
+        if disable_thinking:
+            raw = "<think>\n\n</think>\n\n" + raw
+        content = "".join(self.content)
+        self.backend.remember_assistant(prefix, content, "".join(self.reasoning), self.calls, raw)
+        if self.calls:
+            self.backend.remember_assistant(prefix, content, "", self.calls, raw)
+
+
+def with_keepalives(generate, prompt, max_tokens, sampling):
+    events = queue.Queue()
+    listening = threading.Event()
+    listening.set()
+
+    def produce():
+        try:
+            for item in generate(prompt, max_tokens, sampling=sampling):
+                if listening.is_set():
+                    events.put(item)
+        except Exception as exc:
+            events.put(("error", exc))
+        finally:
+            events.put(("eof", None))
+
+    threading.Thread(target=produce, daemon=True).start()
+    try:
+        while True:
+            try:
+                kind, payload = events.get(timeout=3.0)
+            except queue.Empty:
+                yield "keepalive", None
+                continue
+            if kind == "eof":
+                return
+            if kind == "error":
+                raise payload
+            yield kind, payload
+    finally:
+        listening.clear()
 
 
 def make_handler(backend):
@@ -445,87 +650,124 @@ def make_handler(backend):
             else:
                 self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
 
+        def _read_request(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if length < 1:
+                self.close_connection = True
+                raise ValueError("a positive Content-Length is required")
+            req = json.loads(self.rfile.read(length))
+            if not isinstance(req, dict):
+                raise ValueError("expected a JSON request object")
+            messages = req.get("messages")
+            if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+                raise ValueError("messages must be a nonempty list of message objects")
+            tools = req.get("tools") or None
+            if tools is not None and (not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools)):
+                raise ValueError("tools must be a list of tool objects")
+            stream_options = req.get("stream_options") or {}
+            if not isinstance(stream_options, dict):
+                raise ValueError("stream_options must be an object")
+            max_tokens = req.get("max_completion_tokens")
+            if max_tokens is None:
+                max_tokens = req.get("max_tokens")
+            if max_tokens is None:
+                max_tokens = backend.args.default_max_tokens
+            if type(max_tokens) is not int or max_tokens < 1:
+                raise ValueError("max_tokens must be a positive integer")
+            stops = req.get("stop")
+            if stops is None:
+                stops = []
+            if isinstance(stops, str):
+                stops = [stops]
+            if not isinstance(stops, list) or not all(isinstance(s, str) and s for s in stops):
+                raise ValueError("stop must contain nonempty strings")
+
+            def option(key, default):
+                return default if req.get(key) is None else req[key]
+
+            sampling = {
+                "temp": float(option("temperature", backend.args.temp)),
+                "top_k": option("top_k", backend.args.top_k),
+                "top_p": float(option("top_p", backend.args.top_p)),
+                "presence_penalty": float(option("presence_penalty", backend.args.presence_penalty)),
+                "repeat_penalty": float(option("repetition_penalty", option("repeat_penalty", backend.args.repeat_penalty))),
+                "seed": option("seed", backend.args.seed),
+            }
+            if (type(sampling["top_k"]) is not int or not 0 <= sampling["top_k"] <= 0xFFFFFFFF
+                    or type(sampling["seed"]) is not int):
+                raise ValueError("top_k must be an unsigned 32-bit integer and seed must be an integer")
+            sampling["seed"] &= 0xFFFFFFFFFFFFFFFF
+            if (not all(math.isfinite(sampling[k]) and abs(sampling[k]) <= 3.4028234663852886e38
+                        for k in ("temp", "top_p", "presence_penalty", "repeat_penalty"))
+                    or sampling["temp"] < 0 or not 0 < sampling["top_p"] <= 1 or sampling["repeat_penalty"] <= 0):
+                raise ValueError("invalid temperature, top_p or penalty")
+            effort = str(req.get("reasoning_effort") or "").lower()
+            disable_thinking = effort in ("none", "off", "disable")
+            if not disable_thinking and not tools:
+                sys_text = " ".join(extract_text(m.get("content")) for m in messages
+                                    if m.get("role") in ("system", "developer")).lower()
+                disable_thinking = "summariz" in sys_text and any(
+                    word in sys_text for word in ("conversation", "compaction", "checkpoint"))
+            prompt, prefix = backend.encode_messages(messages, tools=tools, disable_thinking=disable_thinking,
+                                                     reserve_gen=max_tokens, with_cache_key=True)
+            max_tokens = min(max_tokens, backend.max_context - len(prompt) + 1)
+            return (prompt, max_tokens, sampling, Completion(backend, tools, stops), prefix, disable_thinking,
+                    req.get("model") or backend.model_id, bool(req.get("stream")),
+                    bool(stream_options.get("include_usage", True)))
+
         def do_POST(self):
             path = self.path.split("?", 1)[0]
             if path not in ("/v1/chat/completions", "/chat/completions"):
                 self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
                 return
-
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
             try:
-                req = json.loads(raw.decode("utf-8"))
-            except Exception as exc:
-                self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}", "type": "invalid_request_error"}})
+                (prompt, max_tokens, sampling, completion, prefix, disable_thinking,
+                 model, stream, include_usage) = self._read_request()
+            except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                 return
 
-            messages = req.get("messages") or []
-            tools = req.get("tools") or None
-            stream = bool(req.get("stream", False))
-            stream_options = req.get("stream_options") or {}
-            include_usage = bool(stream_options.get("include_usage", True))
-            max_tokens = req.get("max_completion_tokens") or req.get("max_tokens") or backend.args.default_max_tokens
-            max_tokens = int(max_tokens)
-            stop_seqs = req.get("stop")
-            if isinstance(stop_seqs, str):
-                stop_seqs = [stop_seqs]
-            elif not isinstance(stop_seqs, list):
-                stop_seqs = []
-            effort = str(req.get("reasoning_effort") or "").lower()
-            disable_thinking = (effort in ("none", "off", "disable"))
-            # Pi's internal auto-compaction summarization calls have no tools and can exhaust max_tokens inside <think>.
-            if not disable_thinking and not tools:
-                sys_text = " ".join(extract_text(m.get("content")) for m in messages if m.get("role") in ("system", "developer")).lower()
-                if "summariz" in sys_text and ("conversation" in sys_text or "compaction" in sys_text or "checkpoint" in sys_text):
-                    disable_thinking = True
-
-            prompt_ids = backend.encode_messages(messages, tools=tools, disable_thinking=disable_thinking,
-                                                 reserve_gen=max_tokens)
-            avail = max(1, backend.max_context - len(prompt_ids))
-            if max_tokens <= 4 and avail >= 32:
-                # Guard against client char-based token estimators clamping max_tokens=1 on dense Qwen4 BPE prompts.
-                max_tokens = min(backend.args.default_max_tokens, avail)
-            cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
-            created = int(time.time())
-            req_model = req.get("model") or backend.model_id
-
-            req_temp = req.get("temperature")
-            req_top_k = req.get("top_k")
-            req_top_p = req.get("top_p")
-            req_pres = req.get("presence_penalty")
-            req_rep = req.get("repetition_penalty")
-            if req_rep is None:
-                req_rep = req.get("repeat_penalty")
-            req_seed = req.get("seed")
-            sampling = {
-                "temp": max(0.0, float(backend.args.temp if req_temp is None else req_temp)),
-                "top_k": max(0, int(backend.args.top_k if req_top_k is None else req_top_k)),
-                "top_p": min(1.0, max(1e-6, float(backend.args.top_p if req_top_p is None else req_top_p))),
-                "presence_penalty": float(backend.args.presence_penalty if req_pres is None else req_pres),
-                "repeat_penalty": max(1e-4, float(backend.args.repeat_penalty if req_rep is None else req_rep)),
-                "seed": int(backend.args.seed if req_seed is None else req_seed) & 0xFFFFFFFFFFFFFFFF,
-            }
-
+            header = {"id": f"chatcmpl-{uuid.uuid4().hex[:16]}", "created": int(time.time()), "model": model}
             try:
                 if stream:
-                    self._handle_stream(cid, created, req_model, prompt_ids, int(max_tokens),
-                                        tools, stop_seqs, include_usage, sampling)
+                    self._handle_stream(header, prompt, max_tokens, sampling, completion, include_usage)
                 else:
-                    self._handle_non_stream(cid, created, req_model, prompt_ids, int(max_tokens),
-                                            tools, stop_seqs, sampling)
-            except BrokenPipeError:
+                    for _ in completion.generate(prompt, max_tokens, sampling):
+                        pass
+                    content = "".join(completion.content)
+                    message = {"role": "assistant", "content": content or (None if completion.calls else "")}
+                    if completion.reasoning:
+                        message["reasoning_content"] = "".join(completion.reasoning).strip()
+                    if completion.calls:
+                        message["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in completion.calls]
+                    self._send_json(200, {
+                        **header, "object": "chat.completion",
+                        "choices": [{"index": 0, "message": message, "finish_reason": completion.finish_reason(max_tokens)}],
+                        "usage": completion.usage(prompt),
+                    })
+                completion.remember(prefix, disable_thinking)
+                print(f"[serve_openai] prompt={len(prompt)} gen={len(completion.ids)} {' '.join(completion.stats)}",
+                      file=sys.stderr, flush=True)
+            except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as exc:
                 print(f"[serve_openai] error: {exc}", file=sys.stderr, flush=True)
-                if not stream:
-                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                error = {"error": {"message": str(exc), "type": "server_error"}}
+                if stream:
+                    self._write_sse(error)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                else:
+                    self._send_json(500, error)
 
         def _write_sse(self, obj):
-            data = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
-            self.wfile.write(data)
+            self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
             self.wfile.flush()
 
-        def _handle_stream(self, cid, created, model, prompt_ids, max_tokens, tools, stop_seqs, include_usage, sampling):
+        def _handle_stream(self, header, prompt, max_tokens, sampling, completion, include_usage):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -533,296 +775,25 @@ def make_handler(backend):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
-            # Initial role delta
-            self._write_sse({
-                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
-            })
+            def chunk(delta, finish_reason=None):
+                return {**header, "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
 
-            all_ids = []
-            in_think = False
-            in_tool_call = False
-            think_ids = []
-            content_ids = []
-            tool_ids = []
-            emitted_think_len = 0
-            emitted_content_len = 0
-            hit_stop = False
-            stats_parts = []
+            self._write_sse(chunk({"role": "assistant"}))
 
-            def run_stream_pass(pass_prompt_ids, pass_max_tokens, pass_sampling):
-                nonlocal in_think, in_tool_call, emitted_think_len, emitted_content_len, hit_stop
-                ev_q = queue.Queue()
-                pass_stats = ""
-
-                def producer():
-                    try:
-                        for item in backend.generate_stream(pass_prompt_ids, pass_max_tokens, sampling=pass_sampling):
-                            ev_q.put(item)
-                        ev_q.put(("eof", None))
-                    except Exception as exc:
-                        ev_q.put(("err", str(exc)))
-
-                threading.Thread(target=producer, daemon=True).start()
-
-                while True:
-                    try:
-                        kind, payload = ev_q.get(timeout=3.0)
-                    except queue.Empty:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-                        continue
-                    if kind == "eof":
-                        break
-                    if kind == "err":
-                        self._write_sse({
-                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                            "choices": [{"index": 0, "delta": {"content": f"\n[engine error: {payload}]"}, "finish_reason": None}],
-                        })
-                        self._write_sse({
-                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        })
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
-                        return None
-                    if kind == "stats":
-                        pass_stats = payload
-                        continue
-                    for tid in payload:
-                        if tid in backend.stop_ids:
-                            hit_stop = True
-                            break
-                        all_ids.append(tid)
-                        if tid == backend.think_start_id:
-                            in_think = True
-                            continue
-                        if tid == backend.think_end_id:
-                            if think_ids:
-                                full_t = backend.tokenizer.decode(think_ids)
-                                delta_t = full_t[emitted_think_len:]
-                                if delta_t:
-                                    self._write_sse({
-                                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                                        "choices": [{"index": 0, "delta": {"reasoning_content": delta_t}, "finish_reason": None}],
-                                    })
-                                    emitted_think_len = len(full_t)
-                            in_think = False
-                            continue
-                        if tools and tid == backend.tool_start_id:
-                            in_tool_call = True
-                            tool_ids.append(tid)
-                            continue
-                        if in_tool_call:
-                            tool_ids.append(tid)
-                            continue
-                        if in_think:
-                            think_ids.append(tid)
-                        else:
-                            content_ids.append(tid)
-
-                    if in_think and think_ids:
-                        full_t = backend.tokenizer.decode(think_ids)
-                        safe_t = full_t[:-1] if full_t.endswith("\ufffd") else full_t
-                        delta_t = safe_t[emitted_think_len:]
-                        if delta_t:
-                            self._write_sse({
-                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                                "choices": [{"index": 0, "delta": {"reasoning_content": delta_t}, "finish_reason": None}],
-                            })
-                            emitted_think_len = len(safe_t)
-                    elif not in_tool_call and content_ids:
-                        full_c = backend.tokenizer.decode(content_ids)
-                        safe_c = full_c[:-1] if full_c.endswith("\ufffd") else full_c
-                        for s in stop_seqs:
-                            pos = safe_c.find(s)
-                            if pos != -1:
-                                safe_c = safe_c[:pos]
-                                hit_stop = True
-                                break
-                        delta_c = safe_c[emitted_content_len:]
-                        if delta_c:
-                            self._write_sse({
-                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                                "choices": [{"index": 0, "delta": {"content": delta_c}, "finish_reason": None}],
-                            })
-                            emitted_content_len = len(safe_c)
-                return pass_stats
-
-            stats_p1 = run_stream_pass(prompt_ids, max_tokens, sampling)
-            if stats_p1 is None:
-                return
-            stats_parts.append(stats_p1)
-
-            # Seamless <think> repetition-loop breaker -> close </think>\n + instant prefill_continue!
-            if "loop_break=1" in stats_p1 and in_think and not hit_stop:
-                if think_ids:
-                    full_t = backend.tokenizer.decode(think_ids)
-                    delta_t = full_t[emitted_think_len:]
-                    if delta_t:
-                        self._write_sse({
-                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                            "choices": [{"index": 0, "delta": {"reasoning_content": delta_t}, "finish_reason": None}],
-                        })
-                        emitted_think_len = len(full_t)
-                self._write_sse({
-                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                    "choices": [{"index": 0, "delta": {"reasoning_content": "\n[stopped repetitive thinking]"}, "finish_reason": None}],
-                })
-                in_think = False
-                close_ids = backend.tokenizer.encode("</think>\n")
-                all_ids.extend(close_ids)
-                rem_tokens = max_tokens - len(all_ids)
-                if rem_tokens > 0:
-                    cont_sampling = dict(sampling)
-                    if cont_sampling["seed"]:
-                        cont_sampling["seed"] = (cont_sampling["seed"] + 1) & 0xFFFFFFFFFFFFFFFF
-                    stats_p2 = run_stream_pass(prompt_ids + all_ids, rem_tokens, cont_sampling)
-                    if stats_p2 is None:
-                        return
-                    stats_parts.append(f"cont[{stats_p2}]")
-
-            stats_str = " ".join(p for p in stats_parts if p)
-
-            # Final flush of any held-back bytes or parsed tool calls
-            if not in_tool_call and content_ids:
-                full_c = backend.tokenizer.decode(content_ids)
-                for s in stop_seqs:
-                    pos = full_c.find(s)
-                    if pos != -1:
-                        full_c = full_c[:pos]
-                        hit_stop = True
-                        break
-                delta_c = full_c[emitted_content_len:]
-                if delta_c:
-                    self._write_sse({
-                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                        "choices": [{"index": 0, "delta": {"content": delta_c}, "finish_reason": None}],
-                    })
-                    emitted_content_len = len(full_c)
-
-            finish_reason = "stop" if (hit_stop or len(all_ids) < max_tokens) else "length"
-            emitted_calls = []
-            if tool_ids:
-                tool_text = backend.tokenizer.decode(tool_ids)
-                calls, leftover = parse_tool_calls(tool_text, tools=tools)
-                if calls:
-                    emitted_calls = calls
-                    finish_reason = "tool_calls"
-                    self._write_sse({
-                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                        "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": None}],
-                    })
-                elif leftover:
-                    self._write_sse({
-                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                        "choices": [{"index": 0, "delta": {"content": leftover}, "finish_reason": None}],
-                    })
-            # Cache verbatim generated assistant text so Turn 2+ replayed prefixes hit prefill_continue bit-exactly!
-            full_raw = backend.tokenizer.decode(all_ids)
-            full_think = backend.tokenizer.decode(think_ids) if think_ids else ""
-            full_content = backend.tokenizer.decode(content_ids) if content_ids else ""
-            backend.remember_assistant(full_content, full_think, emitted_calls, full_raw)
-            if emitted_calls:
-                backend.remember_assistant(full_content, "", emitted_calls, full_raw)
-
-            final_chunk = {
-                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            }
+            for kind, payload in completion.generate(prompt, max_tokens, sampling):
+                if kind == "keepalive":
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                else:
+                    field = "reasoning_content" if kind == "guard_notice" else kind
+                    self._write_sse(chunk({field: payload}))
+            final = chunk({}, completion.finish_reason(max_tokens))
             if include_usage:
-                final_chunk["usage"] = {
-                    "prompt_tokens": len(prompt_ids),
-                    "completion_tokens": len(all_ids),
-                    "total_tokens": len(prompt_ids) + len(all_ids),
-                }
-            self._write_sse(final_chunk)
+                final["usage"] = completion.usage(prompt)
+            self._write_sse(final)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
-            print(f"[serve_openai] stream prompt={len(prompt_ids)} max_tok={max_tokens} gen={len(all_ids)} finish={finish_reason} {stats_str}",
-                  file=sys.stderr, flush=True)
-
-        def _handle_non_stream(self, cid, created, model, prompt_ids, max_tokens, tools, stop_seqs, sampling):
-            all_ids = []
-            hit_stop = False
-            stats_parts = []
-            stats_p1 = ""
-            for kind, payload in backend.generate_stream(prompt_ids, max_tokens, sampling=sampling):
-                if kind == "stats":
-                    stats_p1 = payload
-                    continue
-                for tid in payload:
-                    if tid in backend.stop_ids:
-                        hit_stop = True
-                        break
-                    all_ids.append(tid)
-            stats_parts.append(stats_p1)
-
-            if ("loop_break=1" in stats_p1 and not hit_stop and
-                    backend.think_end_id is not None and backend.think_end_id not in all_ids):
-                all_ids.extend(backend.tokenizer.encode("</think>\n"))
-                rem_tokens = max_tokens - len(all_ids)
-                if rem_tokens > 0:
-                    cont_sampling = dict(sampling)
-                    if cont_sampling["seed"]:
-                        cont_sampling["seed"] = (cont_sampling["seed"] + 1) & 0xFFFFFFFFFFFFFFFF
-                    stats_p2 = ""
-                    for kind, payload in backend.generate_stream(prompt_ids + all_ids, rem_tokens, sampling=cont_sampling):
-                        if kind == "stats":
-                            stats_p2 = payload
-                            continue
-                        for tid in payload:
-                            if tid in backend.stop_ids:
-                                hit_stop = True
-                                break
-                            all_ids.append(tid)
-                    stats_parts.append(f"cont[{stats_p2}]")
-
-            stats_str = " ".join(p for p in stats_parts if p)
-
-            raw_text = backend.tokenizer.decode(all_ids)
-            reasoning = ""
-            content = raw_text
-            m_think = re.search(r"<think>(.*?)</think>", raw_text, re.DOTALL)
-            if m_think:
-                reasoning = m_think.group(1).strip()
-                content = (raw_text[:m_think.start()] + raw_text[m_think.end():]).strip()
-            elif "<think>" in raw_text:
-                reasoning = raw_text.split("<think>", 1)[1].strip()
-                content = ""
-
-            for s in stop_seqs:
-                pos = content.find(s)
-                if pos != -1:
-                    content = content[:pos]
-                    hit_stop = True
-                    break
-
-            tool_calls = []
-            if tools and "<tool_call>" in content:
-                tool_calls, content = parse_tool_calls(content, tools=tools)
-
-            finish_reason = "tool_calls" if tool_calls else ("stop" if (hit_stop or len(all_ids) < max_tokens) else "length")
-            msg = {"role": "assistant", "content": content or None if tool_calls else content}
-            if reasoning:
-                msg["reasoning_content"] = reasoning
-            if tool_calls:
-                msg["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
-
-            self._send_json(200, {
-                "id": cid,
-                "object": "chat.completion",
-                "created": created,
-                "model": model,
-                "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
-                "usage": {
-                    "prompt_tokens": len(prompt_ids),
-                    "completion_tokens": len(all_ids),
-                    "total_tokens": len(prompt_ids) + len(all_ids),
-                },
-            })
-            print(f"[serve_openai] req prompt={len(prompt_ids)} gen={len(all_ids)} {stats_str}",
-                  file=sys.stderr, flush=True)
 
     return Handler
 
@@ -877,7 +848,7 @@ def main():
     parser.add_argument("--repeat-penalty", type=float, default=1.05)
     parser.add_argument("--repeat-last-n", type=int, default=256)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--max-think-tokens", type=int, default=0)
+    parser.add_argument("--max-think-tokens", type=int, default=3072)
     parser.add_argument("--think-loop-guard", action="store_true", default=True)
     parser.add_argument("--no-think-loop-guard", dest="think_loop_guard", action="store_false")
     args = parser.parse_args()
