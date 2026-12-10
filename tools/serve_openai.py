@@ -238,6 +238,7 @@ class EngineBackend:
         self.think_end_id = self.tokenizer.added.get("</think>")
         self.tool_start_id = self.tokenizer.added.get("<tool_call>")
         self.max_context = args.max_context
+        self.model_id = args.model_id
         self.raw_assistant_cache = {}
         self.proc = self._start_engine()
 
@@ -270,7 +271,7 @@ class EngineBackend:
             proc.kill()
             raise RuntimeError(f"qwen4_m5 serve failed to start (got {ready!r})")
         print(f"[serve_openai] engine READY on http://{self.args.host}:{self.args.port}/v1 "
-              f"(model={MODEL_ID}, ctx={self.args.max_context}, kv={self.args.kv_cache}, "
+              f"(model={self.model_id}, ctx={self.args.max_context}, kv={self.args.kv_cache}, "
               f"chunk={self.args.prefill_chunk}, spec={self.args.spec})",
               file=sys.stderr, flush=True)
         return proc
@@ -394,7 +395,7 @@ def make_handler(backend):
                 self._send_json(200, {
                     "object": "list",
                     "data": [{
-                        "id": MODEL_ID,
+                        "id": backend.model_id,
                         "object": "model",
                         "created": int(time.time()),
                         "owned_by": "local-qwen4",
@@ -403,7 +404,7 @@ def make_handler(backend):
             elif path in ("/health", "/v1/health"):
                 self._send_json(200, {
                     "status": "ok",
-                    "model": MODEL_ID,
+                    "model": backend.model_id,
                     "max_context": backend.max_context,
                     "kv_cache": backend.args.kv_cache,
                     "prefill_chunk": backend.args.prefill_chunk,
@@ -454,7 +455,7 @@ def make_handler(backend):
                 max_tokens = min(backend.args.default_max_tokens, avail)
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
-            req_model = req.get("model") or MODEL_ID
+            req_model = req.get("model") or backend.model_id
 
             try:
                 if stream:
@@ -730,6 +731,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--model-id", default=None)
     parser.add_argument("--weights", type=Path, default=default_serve_weights())
     parser.add_argument("--engram", type=Path, default=run_a3b.default_engram_path())
     parser.add_argument("--mtp", type=Path, default=None)
@@ -746,6 +748,8 @@ def main():
     parser.add_argument("--default-max-tokens", type=int, default=4096)
     args = parser.parse_args()
 
+    if args.model_id is None:
+        args.model_id = "qwen4-35b-a3b-obliterated" if "obliterated" in args.weights.name.lower() else MODEL_ID
     if args.dflash2 is None:
         args.dflash2 = default_serve_dflash2()
     if args.mtp is None:

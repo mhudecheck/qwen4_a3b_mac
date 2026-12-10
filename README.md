@@ -56,7 +56,19 @@ For exact workload definitions, SHA-256 artifact hashes, repeatable commands, an
 | `general` (`35` tok) | `none (M=1)` | — | 1.00 | **92.81** | **95.60** | 5.19 ms | 16.35 GB |
 | `general` (`35` tok) | `dflash2_q4 K=3 SL=32k` (`greedy`, exact `M=1`) | 33.07% | 1.98 | **81.67** | **86.44** | 4.54 ms | 16.52 GB |
 
-#### 3. End-to-End Coding Agent (Pi CLI, `--thinking high`, 7.7K system+tools prompt, `--parallel-verify`)
+#### 3. `OBLITERATUS/Qwen4-35B-A3B-OBLITERATED` (`262,144` / `256K` capacity, `--requant-q3-experts`, `Q4_0` KV, `chunk=512`, `unified_residency=1`)
+Packed directly from `alexcovo/Qwen4-35B-A3B-OBLITERATED-MLX-4bit-text` via `./build/pack_mlx_qwen4 --requant-q3-experts --norm-topk-prob` (`15.43 GB` GPU + `11.52 GB` NVMe Engram):
+
+| Workload / Prompt Len | Mode & Verifier | Accept Rate | Tok/Cycle | Prefill / Decode Wall TPS | GPU TPS | Metal Alloc |
+|---|---|---:|---:|---:|---:|---:|
+| Prefill `1,024` / `4,096` / `7,712` tok | `dflash2_q4` (`chunk=512`) | — | — | **415 / 903 / 884 tok/s** | **1,146 / 1,040 / 953 tok/s** | 17.36 GB |
+| `math` (`55` tok, 255 decoded) | `dflash2_q4 K=5 SL=32k` (`--parallel-verify`) | 76.81% | **4.81** | **167.08 tok/s** | **173.32 tok/s** | 17.36 GB |
+| `code_edit` (`107` tok, 255 decoded) | `dflash2_q4 K=3 SL=32k` (`--parallel-verify`) | 65.50% | **2.97** | **132.80 tok/s** | **138.75 tok/s** | 17.36 GB |
+| `code_edit` (`107` tok, 255 decoded) | `mtp K=2 SL=32k` (`--parallel-verify`) | 71.77% | 2.43 | **132.34 tok/s** | **140.75 tok/s** | 17.81 GB |
+| `general` (`35` tok, 255 decoded) | `mtp K=2 SL=32k` (`--parallel-verify`) | 45.87% | 1.92 | **104.21 tok/s** | **111.17 tok/s** | 17.81 GB |
+| `general` / `math` (`M=1`) | `none (M=1)` | — | 1.00 | **94.55–94.58 tok/s** | **96.78–97.03 tok/s** | 17.19 GB |
+
+#### 4. End-to-End Coding Agent (Pi CLI, `--thinking high`, 7.7K system+tools prompt, `--parallel-verify`)
 - **4-hour live Pi session (up to `113,597` live context tokens):** Sustained `478–830 tok/s` prefill and `85–134 tok/s` decode with zero OOMs, including a `27,830`-token prefill at `762.1 tok/s` followed by a `5,656`-token generation at `123.2 tok/s` wall / `128.2 tok/s` GPU (`40.96 ms` total Engram stall).
 - **Follow-up Pi turn (2-slot host-RAM DFlash2-aware prefix checkpoint):** `7,686/7,710` tokens restored instantaneously — **`0.97s` total end-to-end latency**.
 
@@ -132,6 +144,13 @@ python3 tools/download_pack_mtp.py
   --hybrid-q3-experts models/Qwen4-35B-A3B-3bit-text \
   --norm-topk-prob --skip-engram \
   --weights models/qwen4_a3b_hybrid_q3e.q4m5
+
+# 2b) Or pack any single 4-bit MLX fine-tune (e.g. OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) directly to hybrid Q3_G64 experts + Q4_G64 dense + NVMe Engram:
+hf download alexcovo/Qwen4-35B-A3B-OBLITERATED-MLX-4bit-text --local-dir models/Qwen4-35B-A3B-OBLITERATED-4bit-text
+./build/pack_mlx_qwen4 --requant-q3-experts --norm-topk-prob \
+  models/Qwen4-35B-A3B-OBLITERATED-4bit-text \
+  models/qwen4_a3b_obliterated_hybrid_q3e.q4m5 \
+  models/qwen4_a3b_obliterated_4bit.engram
 
 # 3) Pack DFlash2 drafter (Q4_G64: 152 MB GPU + 0 MB GPU codebooks; or --mode f16: 536 MB GPU)
 ./build/pack_dflash2_qwen4 models/Qwen4-35B-A3B-DFlash2 \

@@ -359,9 +359,13 @@ ModelConfig read_config(const fs::path& path) {
     const auto& ple = std::get<Json::Array>(cfg.at("ple_layer_ids").value);
     if (layers.size() != layer_types.size() || ple.size() != 1 || ple[0].uint() != ple_layer_ids[0])
         fail("unexpected layer layout");
-    for (std::size_t i = 0; i < layers.size(); ++i)
-        if (layers[i].str() != (layer_types[i] == LayerType::linear_attention ? "linear_attention" : "full_attention"))
-            fail("unexpected attention kind at layer " + std::to_string(i));
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto& kind = layers[i].str();
+        const bool ok = layer_types[i] == LayerType::linear_attention
+            ? (kind == "linear_attention")
+            : (kind == "full_attention" || kind == "indexed_attention");
+        if (!ok) fail("unexpected attention kind at layer " + std::to_string(i));
+    }
 
     ModelConfig out{};
     out.bits = static_cast<unsigned>(bits);
@@ -534,12 +538,14 @@ private:
 // Keep this inventory in lockstep with src/engine.mm weight_specs(). Source names
 // and layout are MLX, but every directory key and logical shape is HF.
 std::vector<Job> weight_jobs(const Catalog& catalog, unsigned bits,
-                             const Catalog* hybrid_q3_catalog = nullptr) {
+                             const Catalog* hybrid_q3_catalog = nullptr,
+                             bool requant_q3_experts = false) {
     std::vector<Job> jobs;
     const auto dense = bits == 4 ? DType::Q4_G64 : DType::FP16;
     const auto& expert_cat = hybrid_q3_catalog ? *hybrid_q3_catalog : catalog;
     const unsigned expert_bits = hybrid_q3_catalog ? 3u : bits;
-    const auto expert = expert_bits == 4 ? DType::Q4_G128 : DType::Q3_G64;
+    const auto expert = (hybrid_q3_catalog || requant_q3_experts || expert_bits == 3u)
+        ? DType::Q3_G64 : DType::Q4_G128;
     const bool from_expert_cat = hybrid_q3_catalog != nullptr;
     auto quant = [&](std::string name, const std::string& key, Shape dims, DType dtype3 = DType::FP16) {
         const auto src = affine(catalog, key, dims, bits);
@@ -890,8 +896,60 @@ Q3Block64 encode_q3_block(const AffineCursor& src) {
     return block;
 }
 
+struct Affine4Cursor {
+    const char* packed;
+    const char* scale;
+    const char* bias;
+    Affine4Cursor(SourceView src, U64 first)
+        : packed(src.weight + first * 32), scale(src.scale + first * 2), bias(src.bias + first * 2) {}
+    void advance() { packed += 32; scale += 2; bias += 2; }
+};
+
+Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src) {
+#pragma clang fp contract(off)
+    const PackedGroup4 g(src.packed, src.scale, src.bias);
+    if (!std::isfinite(g.scale) || !std::isfinite(g.bias)) fail("nonfinite Q4 expert affine group");
+    const auto [min_w, max_w] = g.range();
+    const float raw_scale = (max_w - min_w) / 7.0f;
+    if (!std::isfinite(min_w) || !std::isfinite(max_w) || !std::isfinite(raw_scale))
+        fail("nonfinite Q4->Q3 expert range");
+    const Half scale_h = to_finite_half(raw_scale, "Q3 scale");
+    const Half bias_h = to_finite_half(min_w, "Q3 bias");
+    const float scale_f = static_cast<float>(scale_h);
+    const float bias_f = static_cast<float>(bias_h);
+    Q3Block64 block{};
+    block.scale_fp16 = std::bit_cast<std::uint16_t>(scale_h);
+    block.bias_fp16 = std::bit_cast<std::uint16_t>(bias_h);
+    if (scale_f == 0.0f) return block;
+    // Map each of the 16 possible 4-bit source codes to its nearest 3-bit code in 0..7.
+    std::uint8_t lut[16];
+    for (unsigned q = 0; q < 16; ++q) {
+        const float w = static_cast<float>(q) * g.scale + g.bias;
+        const float norm = (w - bias_f) / scale_f;
+        const long qi = std::lround(norm);
+        lut[q] = static_cast<std::uint8_t>(std::clamp<long>(qi, 0, 7));
+    }
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(src.packed);
+    for (unsigned half_idx = 0; half_idx < 2; ++half_idx) {
+        std::uint32_t words[3] = {0u, 0u, 0u};
+        const std::uint8_t* p = bytes + half_idx * 16u;
+        for (unsigned k = 0; k < 32; ++k) {
+            const unsigned nib = (p[k >> 1] >> ((k & 1u) * 4u)) & 15u;
+            const std::uint32_t v = lut[nib];
+            const unsigned bit = 3u * k;
+            const unsigned wi = bit / 32u, sh = bit % 32u;
+            words[wi] |= v << sh;
+            if (sh > 29u) words[wi + 1u] |= v >> (32u - sh);
+        }
+        block.packed[half_idx * 3u + 0u] = words[0];
+        block.packed[half_idx * 3u + 1u] = words[1];
+        block.packed[half_idx * 3u + 2u] = words[2];
+    }
+    return block;
+}
+
 void pack_q3_experts(SourceView src, SourceView other, const Job& job, const OutputFile& out,
-                     bool interleave_gate_up) {
+                     bool interleave_gate_up, bool requant_from_q4 = false) {
     const auto experts = job.shape[0], rows = job.shape[1], k = job.shape[2];
     const auto rows_per_source = other.weight ? rows / 2 : rows;
     const auto blocks_per_row = k / q3_block_elements;
@@ -901,7 +959,7 @@ void pack_q3_experts(SourceView src, SourceView other, const Job& job, const Out
     constexpr U64 batch = 8;
     const auto threads = std::min<U64>(experts, std::clamp(std::thread::hardware_concurrency(), 1u, 12u));
     std::vector<std::exception_ptr> errors(threads);
-    {
+    auto run_typed = [&](auto make_cursor, auto encode_fn) {
         std::vector<std::jthread> workers;
         workers.reserve(threads);
         for (U64 t = 0; t < threads; ++t) {
@@ -913,29 +971,28 @@ void pack_q3_experts(SourceView src, SourceView other, const Job& job, const Out
                         const auto n = std::min(batch, end - e);
                         auto* dst = buffer.data();
                         if (!other.weight) {
-                            AffineCursor cur(src, e * blocks_per_expert);
+                            auto cur = make_cursor(src, e * blocks_per_expert);
                             for (U64 b = 0; b < n * blocks_per_expert; ++b, cur.advance())
-                                *dst++ = encode_q3_block(cur);
+                                *dst++ = encode_fn(cur);
                         } else if (interleave_gate_up) {
-                            // Pack [E, I, 2, H]: interleaved (gate[j], up[j]) Q3_G64 row pairs per expert.
                             for (U64 i = 0; i < n; ++i) {
-                                AffineCursor gate(src, (e + i) * blocks_per_slice);
-                                AffineCursor up(other, (e + i) * blocks_per_slice);
+                                auto gate = make_cursor(src, (e + i) * blocks_per_slice);
+                                auto up = make_cursor(other, (e + i) * blocks_per_slice);
                                 for (U64 r = 0; r < rows_per_source; ++r) {
                                     for (U64 b = 0; b < blocks_per_row; ++b, gate.advance())
-                                        *dst++ = encode_q3_block(gate);
+                                        *dst++ = encode_fn(gate);
                                     for (U64 b = 0; b < blocks_per_row; ++b, up.advance())
-                                        *dst++ = encode_q3_block(up);
+                                        *dst++ = encode_fn(up);
                                 }
                             }
                         } else {
                             for (U64 i = 0; i < n; ++i) {
-                                AffineCursor gate(src, (e + i) * blocks_per_slice);
-                                AffineCursor up(other, (e + i) * blocks_per_slice);
+                                auto gate = make_cursor(src, (e + i) * blocks_per_slice);
+                                auto up = make_cursor(other, (e + i) * blocks_per_slice);
                                 for (U64 b = 0; b < blocks_per_slice; ++b, gate.advance())
-                                    *dst++ = encode_q3_block(gate);
+                                    *dst++ = encode_fn(gate);
                                 for (U64 b = 0; b < blocks_per_slice; ++b, up.advance())
-                                    *dst++ = encode_q3_block(up);
+                                    *dst++ = encode_fn(up);
                             }
                         }
                         out.write(job.offset + e * expert_bytes, buffer.data(), n * expert_bytes);
@@ -946,6 +1003,11 @@ void pack_q3_experts(SourceView src, SourceView other, const Job& job, const Out
                 }
             });
         }
+    };
+    if (requant_from_q4) {
+        run_typed([](SourceView s, U64 first) { return Affine4Cursor(s, first); }, requantize_q4_to_q3_block);
+    } else {
+        run_typed([](SourceView s, U64 first) { return AffineCursor(s, first); }, encode_q3_block);
     }
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
 }
@@ -953,7 +1015,7 @@ void pack_q3_experts(SourceView src, SourceView other, const Job& job, const Out
 class Writer {
 public:
     void emit(SourceView src, const Job& job, const OutputFile& out, SourceView other = {},
-              bool interleave_gate_up = false) {
+              bool interleave_gate_up = false, bool requant_q3_experts = false) {
         auto offset = job.offset;
         const auto values = product(job.shape);
         if (job.dtype == DType::Q4_G128) {
@@ -961,7 +1023,7 @@ public:
             return;
         }
         if (job.dtype == DType::Q3_G64 && job.shape.size() == 3) {
-            pack_q3_experts(src, other, job, out, interleave_gate_up);
+            pack_q3_experts(src, other, job, out, interleave_gate_up, requant_q3_experts);
             return;
         }
         if (job.dtype == DType::Q4_G64) {
@@ -1086,6 +1148,7 @@ struct ConvertOptions {
     std::optional<bool> interleave_override;
     std::optional<bool> norm_topk_override;
     std::optional<fs::path> hybrid_q3_experts_dir;
+    bool requant_q3_experts = false;
     bool skip_engram = false;
 };
 
@@ -1098,6 +1161,11 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
     for (const auto& shard : catalog.paths)
         if (fs::exists(shard.string() + ".aria2")) fail("shard download still has an aria2 resume file: " + shard.string());
 
+    if (opts.requant_q3_experts && opts.hybrid_q3_experts_dir)
+        fail("cannot combine --requant-q3-experts with --hybrid-q3-experts");
+    if (opts.requant_q3_experts && cfg.bits != 4)
+        fail("--requant-q3-experts requires a 4-bit primary MLX directory");
+
     std::optional<Catalog> expert_catalog;
     if (opts.hybrid_q3_experts_dir) {
         if (cfg.bits != 4) fail("--hybrid-q3-experts requires a 4-bit primary MLX directory");
@@ -1108,7 +1176,7 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
             if (fs::exists(shard.string() + ".aria2")) fail("shard download still has an aria2 resume file: " + shard.string());
     }
 
-    auto jobs = weight_jobs(catalog, cfg.bits, expert_catalog ? &*expert_catalog : nullptr);
+    auto jobs = weight_jobs(catalog, cfg.bits, expert_catalog ? &*expert_catalog : nullptr, opts.requant_q3_experts);
     std::optional<EngramHeader> engram_head;
     if (!opts.skip_engram) engram_head = add_engram_jobs(catalog, jobs, cfg);
     const auto manifest = layout(jobs, cfg, interleave_gate_up);
@@ -1136,9 +1204,9 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
             if (next->second.weight) {
                 // Gate and up planes can live in different shards.
                 const MappedSource second(next->second, cat, shard, file);
-                writer.emit(first.view, *next, weights, second.view, interleave_gate_up);
+                writer.emit(first.view, *next, weights, second.view, interleave_gate_up, opts.requant_q3_experts);
             } else {
-                writer.emit(first.view, *next, next->engram ? *rows : weights);
+                writer.emit(first.view, *next, next->engram ? *rows : weights, {}, interleave_gate_up, opts.requant_q3_experts);
             }
             if (next->dtype == DType::Q4_G128 || (next->dtype == DType::Q3_G64 && next->shape.size() == 3))
                 expert_time += Clock::now() - start;
@@ -1148,12 +1216,12 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
     if (rows) rows->finish(engram_head->file_bytes);
     weights.keep();
     if (rows) rows->keep();
-    if (expert_catalog) std::cerr << "Hybrid Q3_G64 expert packing: " << expert_time.count() << " s\n";
+    if (expert_catalog || opts.requant_q3_experts) std::cerr << "Hybrid Q3_G64 expert packing: " << expert_time.count() << " s\n";
     else if (cfg.bits == 4) std::cerr << "Q4_G128 expert packing: " << expert_time.count() << " s\n";
     std::cerr << "Wrote " << manifest.entries.size() << " tensors (" << manifest.header.file_bytes
               << " bytes, norm_topk_prob=" << (cfg.norm_topk_prob ? "true" : "false")
               << ", interleave_gate_up=" << (interleave_gate_up ? "true" : "false")
-              << (expert_catalog ? ", experts=Q3_G64" : "") << ") to " << q4m5;
+              << ((expert_catalog || opts.requant_q3_experts) ? ", experts=Q3_G64" : "") << ") to " << q4m5;
     if (engram_head) std::cerr << " and " << engram_head->file_bytes << " bytes to " << *engram_path;
     std::cerr << '\n';
 }
@@ -1161,7 +1229,7 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
 void print_usage() {
     std::cerr << "Usage: pack_mlx_qwen4 [--interleave-gate-up | --no-interleave-gate-up] "
                  "[--norm-topk-prob | --no-norm-topk-prob] "
-                 "[--hybrid-q3-experts <3bit_mlx_dir>] [--skip-engram] "
+                 "[--hybrid-q3-experts <3bit_mlx_dir> | --requant-q3-experts] [--skip-engram] "
                  "<mlx_dir> <out.q4m5> [<out.engram>]\n";
 }
 } // namespace
@@ -1194,6 +1262,10 @@ int main(int argc, char** argv) {
         }
         if (!end_of_options && arg == "--skip-engram") {
             opts.skip_engram = true;
+            continue;
+        }
+        if (!end_of_options && arg == "--requant-q3-experts") {
+            opts.requant_q3_experts = true;
             continue;
         }
         if (!end_of_options && arg == "--hybrid-q3-experts") {
