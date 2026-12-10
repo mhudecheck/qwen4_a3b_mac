@@ -4,6 +4,8 @@ A custom bare-metal C++20 / Objective-C++ / Metal 4 inference engine for **Qwen4
 
 ---
 
+**Verification modes:** By default, draft acceptance uses the same one-token target as greedy decode. For throughput instead, pass `--parallel-verify` to the native CLI or Python wrappers. It verifies several candidates per target pass and can return different tokens from greedy. The historical speculative throughput figures below used batched verification; they are not default-mode speeds. See [current measurements](docs/BENCHMARKS.md).
+
 ## Benchmarks on Apple M5 Pro (307 GB/s)
 
 ### Reported engine results (128K configured capacity, not measured prompt length)
@@ -17,7 +19,7 @@ A custom bare-metal C++20 / Objective-C++ / Metal 4 inference engine for **Qwen4
 
 > **24 GiB RAM + NVMe Engram:** Async `pread` Engram prefetching overlaps Layer-2 table reads with GPU execution, adding only **`~0.47–2.2 ms` total stall across 255 generated tokens (`< 0.1%` overhead)** while keeping peak Metal allocation at **`16.52 GB` (`DFlash2 Q4`) / `16.89 GB` (`4-bit MTP`) at 128K context** (`unified_residency=1`, zero macOS wired-memory spikes).
 
-For exact workload definitions, repeatable commands, and the limits of the historical numbers, see [Benchmark methodology](docs/BENCHMARKS.md). For validation and known baseline failures, see [release checks](docs/RELEASE_CHECKS.md).
+For exact workload definitions, repeatable commands, and the limits of the historical numbers, see [Benchmark methodology](docs/BENCHMARKS.md). For validation and the baseline parity correction, see [release checks](docs/RELEASE_CHECKS.md).
 
 ---
 
@@ -146,7 +148,7 @@ python3 tools/run_a3b.py \
   --kv-cache q4 --max-context 131072 --prefill-chunk 512 \
   --steps 256
 
-# Tip: Use --draft-k 5 or 7 on structured code/math for up to 189+ tok/s wall / 196 tok/s GPU,
+# For historical throughput-mode settings, add --parallel-verify and use --draft-k 5 or 7,
 # or --spec mtp --mtp models/qwen4_a3b_4bit_mtp.q4m5 --draft-k 2 for prose-heavy workloads.
 ```
 

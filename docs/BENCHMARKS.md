@@ -6,16 +6,18 @@ The README matrix is historical. `--max-context 131072` reserves capacity; it do
 
 From the repository root, build and pack the three checkpoints as described in the README. Run `bash tools/benchmark_tokens.sh /tmp/qwen-run-01` (use a fresh output directory). This runs native CLI inference, not HTTP or tokenization. It saves exact commands, input and output IDs, machine/toolchain details and raw timings, then fails on mismatched IDs. Run without other GPU jobs, on the same power profile; record thermal conditions before each series (`pmset -g therm` where available). Do not include the warm-up in the range. The script starts a new process per run; neither OS file cache nor GPU frequency is forced cold. It also checks a second serve request that restores a 256-token prefix and prefills one new token.
 
-The prompt is token `846` repeated 256 times, context capacity 512, prefill chunk 32, Q4 KV, 24 requested outputs, EOS ignored. Prefill yields the first token; the CLI times **23** subsequent decoded outputs. Compare `none` against `dflash2` (K=3, shortlist 32,768). This intentionally repetitive case is a reproducibility check, **not** a proxy for coding or prose throughput. Use separate prompt files for those claims. To reproduce a partial-rejection stress case replace `--tokens` in a saved command with `248045,846`; see the open parity finding in [release checks](RELEASE_CHECKS.md).
+The prompt is token `846` repeated 256 times, context capacity 512, prefill chunk 32, Q4 KV, 24 requested outputs, EOS ignored. Prefill yields the first token; the CLI times **23** subsequent decoded outputs. Compare `none` against `dflash2` (K=3, shortlist 32,768). This intentionally repetitive case is a reproducibility check, **not** a proxy for coding or prose throughput. Use separate prompt files for those claims. To reproduce a partial-rejection stress case replace `--tokens` in a saved command with `248045,846`; see the parity correction in [release checks](RELEASE_CHECKS.md).
 
-### Example measured rows
+### Example measured rows (default greedy-equivalent verification)
 
 Apple M5 Pro, macOS 26.6.2, Apple clang 21, build SDK 26.5 (`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`; `xcrun --show-sdk-version` alone reported 27.0), one unreported warm-up followed by three runs per mode. Range is min–max, not a confidence interval. Prefill GPU TPS is `256000 / gpu_ms`; wall TPS includes host work. Load time is separate. Thermal state was not recorded.
 
 | Mode | Actual prompt / capacity | Prefill wall tok/s | Prefill GPU tok/s | Decode wall tok/s | Decode GPU tok/s |
 |---|---|---:|---:|---:|---:|
-| none | 256 / 512 | 240.18–396.53 | 563.2–575.5 | 96.13–96.53 | 99.04–99.44 |
-| DFlash2 | 256 / 512 | 195.70–373.68 | 556.2–570.1 | 178.82–180.78 | 199.35–200.49 |
+| none | 256 / 512 | 390.82–391.24 | 573.5–575.1 | 89.52–94.77 | 93.03–97.68 |
+| DFlash2 | 256 / 512 | 273.78–383.83 | 566.5–569.4 | 88.88–94.56 | 92.10–97.38 |
+
+The older README speculative figures used a batched target. Add `--parallel-verify` to opt into that execution strategy; it can produce different IDs. Do not use it for the exact-parity gate.
 
 Exact packed artifacts (SHA-256; upstream download revisions were not recorded):
 

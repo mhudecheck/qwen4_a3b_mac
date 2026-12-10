@@ -55,6 +55,10 @@ test-bounds: build/test-bounds
 build/test-bounds: tests/comparison.cpp src/verify/comparison.hpp $(HEADERS) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $< -o $@
 
+# Optional real-checkpoint regression; pass BASE ENGRAM MTP when invoking the binary.
+build/test-mtp-parity: tests/mtp_parity.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
+
 test: $(TARGET) test-bounds
 	./$(TARGET) verify
 
@@ -62,6 +66,6 @@ bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/test-bounds build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include $(OBJECTS:.o=.d)

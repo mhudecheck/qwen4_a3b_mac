@@ -258,6 +258,8 @@ class EngineBackend:
             cmd.extend(["--mtp", str(self.args.mtp), "--draft-k", str(self.args.draft_k)])
         elif self.args.spec == "ngram":
             cmd.extend(["--draft-k", str(self.args.draft_k)])
+        if self.args.parallel_verify:
+            cmd.append("--parallel-verify")
         if self.args.shortlist is not None:
             cmd.extend(["--shortlist", str(self.args.shortlist)])
 
@@ -735,6 +737,7 @@ def main():
     parser.add_argument("--mlx-dir", type=Path, default=run_a3b.default_mlx_dir())
     parser.add_argument("--engine", type=Path, default=ROOT / "build/qwen4_m5")
     parser.add_argument("--spec", choices=("none", "ngram", "mtp", "dflash2"), default="dflash2")
+    parser.add_argument("--parallel-verify", action="store_true", help="faster batched target; may differ from greedy decode")
     parser.add_argument("--draft-k", type=int, default=None)
     parser.add_argument("--shortlist", type=int, default=32768)
     parser.add_argument("--kv-cache", choices=("q4", "fp16"), default="q4")

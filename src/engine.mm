@@ -2519,7 +2519,6 @@ struct SpecVerifyPlan {
     BufferSlice engram_local{}, ple_embed{}, ple_keys{}, ple_values{};
     // Batched LM Head + NaN-safe Argmax scratch:
     BufferSlice lm_partial_vals{}, lm_partial_idxs{}, lm_partial_has_nan{}, argmax_out{};
-    BufferSlice full_logits{};
     BufferSlice dflash2_taps{};
 
     // Indexed by [M - 2][state_bank] for M in 2..8 and state_bank in 0..1.
@@ -2570,6 +2569,9 @@ void encode_fused_hc(Metal4Runtime& rt, const PipelineCache& pipes, const Plan& 
     const HyperConnParams hp{1, H, S, R, rms_norm_eps, std::uint32_t(injection),
                              {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
     const std::uint32_t projections = R + (injection ? S : 0u);
+    // Injection kernels accumulate squared norms with unordered FP32 atomics.
+    // Reduce the stored streams in a fixed order before the next HC consumes them.
+    launch(rt, pipes.get<stream_sq_init>(), hp, {S, 1}, tg256, groups, {plan.streams, plan.stream_sq[sq_in_idx]});
     const auto& down_pipe = pipes.get<hc_q4_down_fused>();
     const auto& up_pipe = pipes.get<hc_q4_up_repacked>();
     // Down: TG={128} (4 SIMDs = 1 stream-split quad -> 2 output rows/TG).
@@ -2689,9 +2691,6 @@ void encode_fused_batch_a(Metal4Runtime& rt, const ModelCache& model_cache, cons
     const auto& pipes = model_cache.pipes;
     const auto& layer0 = model_cache.layers[0];
     const auto& state0 = seq.layers[0];
-    // Initialize stream_sq[0] from embedded streams.
-    const HyperConnParams hp0{1, H, S, R, rms_norm_eps, 1, {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
-    launch(rt, pipes.get<stream_sq_init>(), hp0, {S, 1}, tg256, groups, {plan.streams, plan.stream_sq[0]});
     // Layer 0 Attn HC (reads sq[0], zeros sq[1]).
     encode_fused_hc(rt, pipes, plan, layer0.attn_mix, true, 0u, on_stage);
     // Layer 0 DeltaNet (accumulates sq[1]).
@@ -2844,6 +2843,7 @@ void encode_spec_hc(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVer
     const HyperConnParams hp{M, H, S, R, rms_norm_eps, std::uint32_t(injection),
                              {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
     const std::uint32_t projections = R + (injection ? S : 0u);
+    launch(rt, pipes.get<stream_sq_init>(), hp, {S, M}, tg256, groups, {plan.streams, plan.stream_sq[sq_in_idx]});
     launch(rt, pipes.get<hc_q4_down_fused_batch>(), hp, {ceil_div(projections, 2u)}, tg128, groups,
            {plan.streams, w.norm.slice, plan.stream_sq[sq_in_idx], w.down.slice,
             injection ? w.inject.slice : plan.dummy, plan.low, injection ? plan.inject : plan.dummy});
@@ -2936,8 +2936,6 @@ void encode_spec_batch_a(Metal4Runtime& rt, const ModelCache& model_cache, const
     const auto& pipes = model_cache.pipes;
     const auto& layer0 = model_cache.layers[0];
     const auto& state0 = seq.layers[0];
-    const HyperConnParams hp0{M, H, S, R, rms_norm_eps, 1, {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
-    launch(rt, pipes.get<stream_sq_init>(), hp0, {S, M}, tg256, groups, {plan.streams, plan.stream_sq[0]});
     encode_spec_hc(rt, pipes, plan, layer0.attn_mix, M, true, 0u);
     encode_spec_deltanet(rt, pipes, plan, layer0.delta, state0, M, state_bank, 1u);
     encode_spec_hc(rt, pipes, plan, layer0.mlp_mix, M, true, 1u);
@@ -3766,7 +3764,7 @@ struct Qwen4Engine::Impl {
                          std::uint32_t dflash2_keep_from = ~0u);
     SpeculativeStepResult decode_speculative_internal(
         TokenId current_token, const SpeculativeOptions& spec,
-        TokenId* first_draft_out = nullptr, std::uint32_t* accepted_idx_out = nullptr);
+        TokenId* first_draft_out = nullptr, std::vector<float>* logits_out = nullptr);
     VerifyReport verify(const VerifyOptions& opts);
 };
 
@@ -4029,30 +4027,15 @@ MtpStepResult Qwen4Engine::decode_mtp_step(TokenId token) {
     if (!p.loaded || !p.mtp_cache.loaded)
         throw std::logic_error("MTP unavailable: load an MTP checkpoint via CheckpointFiles::mtp_q4m5");
     TokenId draft_tok = 0;
-    std::uint32_t accepted_idx = 0;
-    const auto spec_res = p.decode_speculative_internal(
-        token, SpeculativeOptions{SpeculativeMode::mtp, 1u, 0u}, &draft_tok, &accepted_idx);
     MtpStepResult out{};
+    const auto spec_res = p.decode_speculative_internal(
+        token, SpeculativeOptions{SpeculativeMode::mtp, 1u, 0u}, &draft_tok, &out.base.logits);
     out.draft_token = draft_tok;
     out.draft_accepted = spec_res.accepted_count > 0;
     out.base.greedy_token = spec_res.tokens.back();
     out.base.context_tokens = static_cast<std::uint32_t>(p.sequence->tokens.size());
     out.base.wall_ms = spec_res.wall_ms;
     out.base.gpu_ms = spec_res.gpu_ms;
-    // Populate full vocab_size logits for the final committed row to satisfy DecodeResult's public contract.
-    if (p.spec_plan && spec_res.draft_count > 0) {
-        auto& sp = *p.spec_plan;
-        if (!sp.full_logits.buffer.id) sp.full_logits = sp.arena.elements(V);
-        Batch batch(p.rt, "MTP step full logits");
-        linear(p.rt, {1, H, V, accepted_idx}, sp.mixed, p.model_cache.lm_head, sp.full_logits, false);
-        const auto lt = batch.finish();
-        if (lt.gpu_ms && out.base.gpu_ms) *out.base.gpu_ms += *lt.gpu_ms;
-        const auto* data = mapped<float>(p.rt, sp.full_logits);
-        out.base.logits.assign(data, data + V);
-    } else if (p.fused_plan && p.fused_plan->full_logits.buffer.id) {
-        const auto* data = mapped<float>(p.rt, p.fused_plan->full_logits);
-        out.base.logits.assign(data, data + V);
-    }
     return out;
 }
 
@@ -5048,7 +5031,7 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
 
 SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     TokenId current_token, const SpeculativeOptions& spec,
-    TokenId* first_draft_out, std::uint32_t* accepted_idx_out) {
+    TokenId* first_draft_out, std::vector<float>* logits_out) {
     if (!sequence || !sequence->valid) throw std::logic_error("no usable sequence; load weights or reset");
     auto& s = *sequence;
     if (current_token >= V || s.tokens.size() >= options.max_context_tokens)
@@ -5194,26 +5177,38 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     const double draft_ms = ms_since(draft_start);
     if (first_draft_out && !drafts.empty()) *first_draft_out = drafts[0];
 
-    // Zero-penalty M=1 fast-path fallback when no drafts are proposed (or mode==none / context limit).
-    if (drafts.empty()) {
+    // Only the canonical one-token target has the same reduction order as greedy
+    // decode. A correct batched argmax for a numerically different hidden state
+    // is not proof of greedy parity. Commit through the regular state path.
+    if (drafts.empty() || !spec.parallel_verify || logits_out) {
         if (model_cache.all_q4 && (!fused_plan || !fused_plan->valid)) build_fused_plan();
-        const DecodeResult r = (model_cache.all_q4 && fused_plan && fused_plan->valid)
-            ? forward_fused_q4_m1(current_token, true, nullptr)
-            : forward(std::span(&current_token, 1), true);
-        if (accepted_idx_out) *accepted_idx_out = 0;
         SpeculativeStepResult res{};
-        res.tokens.push_back(r.greedy_token);
-        res.draft_count = 0;
-        res.accepted_count = 0;
+        res.draft_count = static_cast<std::uint32_t>(drafts.size());
         res.draft_ms = draft_ms;
-        res.verify_ms = r.wall_ms;
+        res.gpu_ms = draft_gpu_ms;
+        res.tokens.reserve(drafts.size() + 1);
+        const auto verify_start = Clock::now();
+        TokenId input = current_token;
+        for (;;) {
+            auto r = (model_cache.all_q4 && fused_plan && fused_plan->valid)
+                ? forward_fused_q4_m1(input, logits_out == nullptr, nullptr)
+                : forward(std::span(&input, 1), true);
+            res.tokens.push_back(r.greedy_token);
+            res.gpu_ms += r.gpu_ms.value_or(0.0);
+            res.engram_stall_ms += eng_wait_ms;
+            if (res.accepted_count == drafts.size() || drafts[res.accepted_count] != r.greedy_token) {
+                if (logits_out) *logits_out = std::move(r.logits);
+                break;
+            }
+            ++res.accepted_count;
+            input = r.greedy_token;
+        }
+        res.verify_ms = ms_since(verify_start);
         res.wall_ms = ms_since(step_start);
-        res.gpu_ms = draft_gpu_ms + r.gpu_ms.value_or(0.0);
-        res.engram_stall_ms = eng_wait_ms;
         return res;
     }
 
-    // 2. Batched M = 1 + drafts.size() (2 <= M <= 5) 1x-weight-read exact target verification.
+    // Optional parallel target evaluation: faster but not bit-equivalent to M=1.
     const auto verify_start = Clock::now();
     const auto M = static_cast<std::uint32_t>(1 + drafts.size());
     const auto end_pos = pos + M;
@@ -5306,7 +5301,7 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     double verify_gpu_ms = 0.0;
     if (timing_a.gpu_ms && timing_b.gpu_ms) verify_gpu_ms = *timing_a.gpu_ms + *timing_b.gpu_ms;
 
-    // 3. Exact lossless greedy acceptance against full 248K target argmax.
+    // 3. Accept against the full-vocabulary batched target (not necessarily the M=1 argmax).
     std::array<TokenId, max_spec_m> pred{};
     const auto* argmax_out = mapped<const std::uint32_t>(rt, sp.argmax_out);
     for (std::uint32_t m = 0; m < M; ++m) {
@@ -5318,7 +5313,6 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     std::uint32_t accepted = 0;
     while (accepted < drafts.size() && pred[accepted] == drafts[accepted]) ++accepted;
     const std::uint32_t committed = accepted + 1; // 1..M
-    if (accepted_idx_out) *accepted_idx_out = accepted;
 
     // 4. Base rollback (only if committed < M) and MTP KV catchup (only if needed).
     // In unified single-residency mode, fuse both into ONE command buffer (disjoint buffers,

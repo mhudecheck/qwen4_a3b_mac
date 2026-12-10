@@ -28,12 +28,12 @@ void usage(std::ostream& out) {
            "                             [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                             [--kv-cache q4|fp16] [--ignore-eos] [--profile]\n"
            "                             [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
-           "                             [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N]\n"
+           "                             [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--parallel-verify]\n"
            "       qwen4_m5 serve --weights FILE.q4m5 --engram FILE.engram\n"
            "                      [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                      [--kv-cache q4|fp16] [--ignore-eos] [--stream]\n"
            "                      [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
-           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N]\n";
+           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--parallel-verify]\n";
 }
 
 std::uint32_t uint_arg(std::string_view text, std::string_view name) {
@@ -78,11 +78,11 @@ int run(std::span<char*> args) {
     std::optional<std::uint32_t> steps, max_context, prefill_chunk, draft_k, shortlist;
     std::optional<bool> q4_kv_cache;
     std::optional<qwen4::SpeculativeMode> spec_mode;
-    bool ignore_eos = false, profile = false;
+    bool parallel_verify = false, ignore_eos = false, profile = false;
     while (!args.empty()) {
         const std::string_view key(args.front());
-        if (key == "--ignore-eos" || key == "--profile") {
-            auto& flag = key == "--profile" ? profile : ignore_eos;
+        if (key == "--ignore-eos" || key == "--profile" || key == "--parallel-verify") {
+            auto& flag = key == "--parallel-verify" ? parallel_verify : key == "--profile" ? profile : ignore_eos;
             if (flag) throw std::invalid_argument("unknown or repeated option: " + std::string(key));
             flag = true;
             args = args.subspan(1);
@@ -131,6 +131,7 @@ int run(std::span<char*> args) {
     if (files.q4m5.empty() || files.engram.empty() || tokens.empty())
         throw std::invalid_argument("run requires --weights, --engram and --tokens");
     qwen4::SpeculativeOptions spec;
+    spec.parallel_verify = parallel_verify;
     spec.mode = spec_mode.value_or(!files.dflash2_q4m5.empty()
                                        ? qwen4::SpeculativeMode::dflash2
                                        : (!files.mtp_q4m5.empty() ? qwen4::SpeculativeMode::mtp
@@ -254,6 +255,7 @@ int run(std::span<char*> args) {
         const double accept_rate = spec_drafts ? (100.0 * spec_accepted / spec_drafts) : 0.0;
         const double avg_toks = spec_cycles ? (static_cast<double>(decoded) / spec_cycles) : 0.0;
         std::cerr << "spec=" << mode_str
+                  << " verifier=" << (spec.parallel_verify ? "parallel" : "greedy")
                   << " draft_k=" << spec.draft_tokens
                   << " shortlist=" << spec.shortlist_size
                   << " cycles=" << spec_cycles
@@ -285,11 +287,11 @@ int serve(std::span<char*> args) {
     std::optional<std::uint32_t> default_steps, max_context, prefill_chunk, draft_k, shortlist;
     std::optional<bool> q4_kv_cache;
     std::optional<qwen4::SpeculativeMode> spec_mode;
-    bool ignore_eos = false, stream_tokens = false;
+    bool parallel_verify = false, ignore_eos = false, stream_tokens = false;
     while (!args.empty()) {
         const std::string_view key(args.front());
-        if (key == "--ignore-eos" || key == "--stream") {
-            auto& flag = (key == "--stream") ? stream_tokens : ignore_eos;
+        if (key == "--ignore-eos" || key == "--stream" || key == "--parallel-verify") {
+            auto& flag = key == "--parallel-verify" ? parallel_verify : key == "--stream" ? stream_tokens : ignore_eos;
             if (flag) throw std::invalid_argument("unknown or repeated option: " + std::string(key));
             flag = true;
             args = args.subspan(1);
@@ -336,6 +338,7 @@ int serve(std::span<char*> args) {
     if (files.q4m5.empty() || files.engram.empty())
         throw std::invalid_argument("serve requires --weights and --engram");
     qwen4::SpeculativeOptions spec;
+    spec.parallel_verify = parallel_verify;
     spec.mode = spec_mode.value_or(!files.dflash2_q4m5.empty()
                                        ? qwen4::SpeculativeMode::dflash2
                                        : (!files.mtp_q4m5.empty() ? qwen4::SpeculativeMode::mtp

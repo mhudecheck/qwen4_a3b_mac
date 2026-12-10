@@ -204,6 +204,8 @@ def run_engine(args, prompt_ids):
         cmd.extend(["--spec", str(args.spec)])
     if args.draft_k is not None:
         cmd.extend(["--draft-k", str(args.draft_k)])
+    if args.parallel_verify:
+        cmd.append("--parallel-verify")
     if args.shortlist is not None:
         cmd.extend(["--shortlist", str(args.shortlist)])
     if args.ignore_eos:
@@ -263,6 +265,8 @@ def run_chat(args, tokenizer):
         cmd.extend(["--mtp", str(mtp_path), "--draft-k", str(draft_k)])
     elif spec_mode == "ngram":
         cmd.extend(["--draft-k", str(draft_k)])
+    if args.parallel_verify:
+        cmd.append("--parallel-verify")
     if args.shortlist is not None:
         cmd.extend(["--shortlist", str(args.shortlist)])
     if args.ignore_eos:
@@ -355,6 +359,7 @@ def main():
     parser.add_argument("--dflash2", type=Path, default=None, help="optional DFlash2 draft checkpoint (.q4m5)")
     parser.add_argument("--spec", choices=("none", "ngram", "mtp", "dflash2"), default=None,
                         help="speculative decoding mode (none, ngram, mtp, dflash2)")
+    parser.add_argument("--parallel-verify", action="store_true", help="faster batched target; may differ from greedy decode")
     parser.add_argument("--draft-k", type=int, default=None, help="speculative draft tokens K in 1..7")
     parser.add_argument("--shortlist", type=int, default=None,
                         help="draft-only vocab shortlist size (default 32768; 0 = full 248K)")

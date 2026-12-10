@@ -15,9 +15,11 @@ done
 make bench                            # checkpoint-free synthetic benchmark
 bash tools/benchmark_tokens.sh /tmp/qwen-release-bench
 bash tools/check_decode_parity.sh /tmp/qwen-release-short-parity
+make build/test-mtp-parity
+./build/test-mtp-parity models/qwen4_a3b_hybrid_q3e.q4m5 models/qwen4_a3b_4bit_v2.engram models/qwen4_a3b_4bit_mtp.q4m5
 ```
 
-The latter two gates require the packed checkpoints in [BENCHMARKS.md](BENCHMARKS.md). The final gate compares **stdout token IDs**, not times; it also checks that the draft accepted and rejected candidates. An all-accepted repetitive workload cannot certify rollback parity. Check `SKIP` lines, not just process exit codes. Archive raw logs separately from source control.
+The checkpoint gates require the packed checkpoints in [BENCHMARKS.md](BENCHMARKS.md). The final gate compares **stdout token IDs**, not times; it also checks that the draft accepted and rejected candidates. An all-accepted repetitive workload cannot certify rollback parity. Check `SKIP` lines, not just process exit codes. Archive raw logs separately from source control.
 
 ## Implementation baseline and results
 
@@ -29,14 +31,18 @@ Baseline `af766c4`, Apple M5 Pro, macOS 26.6.2, arm64 Apple clang 21.0.0, CLT SD
 | Default GPU suite twice, additional seeds 1, 2, 3 | PASS, 83 named cases per run. Default suite names and order match baseline. |
 | Synthetic benchmark | PASS for executed cases. The driver explicitly skips synthetic MTP speculative verification. |
 | Packed repeated-token prefill/decode and prefix restore | PASS. 256 copies of ID 846 yielded 24 copies of 846 for greedy and DFlash2. Baseline and refactor agreed. Restore processed one appended input token and matched cold output `198,262,220,16` for the extended prompt. |
-| Two-token checkpoint repeatability and cross-mode parity | **FAIL on both baseline and refactor** (details below). |
+| Two-token checkpoint repeatability and cross-mode parity | **PASS with the default verifier** after the correction below. Failed before the fix; `--parallel-verify` is not an exact-parity mode. |
 | Hosted GitHub job | NOT RUN locally. YAML parsed and component build/header/bounds commands exercised on M5. |
 
-### Two-token parity finding
+### Two-token parity finding and correction
 
 [Recorded token IDs and per-run timings](decode-parity-baseline.json) preserve both the original and post-refactor observations.
 
-`--tokens 248045,846 --steps 24 --ignore-eos --max-context 512 --prefill-chunk 32 --kv-cache q4` with the exact artifacts in BENCHMARKS.md. Baseline greedy runs began `271,198,12,2014` and `271,198,12,198`; DFlash2 accepted 12/32 and 5/49 drafts. The baseline greedy decode measurements were 242.842 and 238.468 ms; DFlash2 was 268.709 and 398.097 ms, **not** a like-for-like performance comparison because the generated sequences differed. After the split, two greedy runs diverged at output 6 and a speculative run differed from greedy at output 4. A diagnostic with fixed input history also observed changes in full logits between repeated prefills followed by decode; merely formatting argmax output differently will not resolve this. Root cause has not been established. Keep this gate red; do not infer a production fix from the synthetic suite or add a token-ID tolerance. Next isolation step: compare the first divergent decode layer/state against an unfused replay from identical state.
+`--tokens 248045,846 --steps 24 --ignore-eos --max-context 512 --prefill-chunk 32 --kv-cache q4` with the exact artifacts in BENCHMARKS.md. Baseline greedy runs began `271,198,12,2014` and `271,198,12,198`; DFlash2 accepted 12/32 and 5/49 drafts. The baseline greedy decode measurements were 242.842 and 238.468 ms; DFlash2 was 268.709 and 398.097 ms, **not** a like-for-like performance comparison because the generated sequences differed. After the split, two greedy runs diverged at output 6 and a speculative run differed from greedy at output 4. A diagnostic with fixed input history also observed changes in full logits between repeated prefills followed by decode; merely formatting argmax output differently will not resolve this. A fixed-history, per-stage capture isolated the first difference at the layer-0 DeltaNet output: the stream elements were identical, but their accumulated squared norm differed by `1.49e-8`. The next HC mix already differed by `1.91e-6`. Floating-point atomics do not specify reduction order.
+
+Decode now re-reduces the stored streams in fixed order before consuming a squared norm. That made repeated runs of each verifier agree, **but did not** make the parallel verifier agree with greedy: on the short prompt the two stable sequences still differed at token 4, and changing draft batch size also changed the result. The default therefore checks each draft candidate with the ordinary single-token target, stopping at the first disagreement and committing only the accepted prefix plus the target prediction. This preserves exact target semantics, not the throughput benefit of parallel verification. `--parallel-verify` keeps batched verification and rollback available as an explicit speed/rounding tradeoff.
+
+Post-fix the two greedy and two default DFlash2 runs returned the same 24 IDs; one DFlash2 run accepted 6/50 candidates. Default MTP and n-gram matched those IDs too. The MTP public-API check covers full logits and context limits. Results establish parity on these fixtures, not every device, OS or checkpoint.
 
 ### Tolerance calibration
 

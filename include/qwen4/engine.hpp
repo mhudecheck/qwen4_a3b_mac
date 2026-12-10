@@ -64,6 +64,7 @@ struct SpeculativeOptions {
     SpeculativeMode mode = SpeculativeMode::none;
     std::uint32_t draft_tokens = 2;        // K in 1..7 (verify batch M = K + 1 <= 8)
     std::uint32_t shortlist_size = 32768;  // Draft-only vocab shortlist for MTP/DFlash2 (0 = full 248K)
+    bool parallel_verify = false; // Faster batched target; may differ numerically from greedy M=1.
 };
 struct SpeculativeStepResult {
     std::vector<TokenId> tokens; // 1..K+1 newly emitted verified tokens
@@ -136,9 +137,9 @@ public:
     // draft token against base logits. Roll back all caches for rejected tokens.
     // If unavailable, report unsupported without mutating sequence state.
     [[nodiscard]] MtpStepResult decode_mtp_step(TokenId token);
-    // Multi-token speculative decode step (n-gram self-speculation or 1-layer MTP).
-    // Consumes current_token, drafts up to spec.draft_tokens, verifies in one
-    // batched pass, rolls back rejected state, and returns 1..K+1 verified tokens.
+    // Draft via n-gram, MTP, or DFlash2 and return 1..K+1 target tokens.
+    // Default: validate and commit one canonical greedy step at a time.
+    // parallel_verify opts into a batched target with rollback but different rounding.
     [[nodiscard]] SpeculativeStepResult decode_speculative_step(
         TokenId current_token, const SpeculativeOptions& spec);
 
