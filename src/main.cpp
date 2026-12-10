@@ -27,11 +27,13 @@ void usage(std::ostream& out) {
            "       qwen4_m5 run|generate --weights FILE.q4m5 --engram FILE.engram --tokens ID[,ID...]\n"
            "                             [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                             [--kv-cache q4|fp16] [--ignore-eos] [--profile]\n"
-           "                             [--mtp FILE.q4m5] [--spec none|ngram|mtp] [--draft-k 1..4] [--shortlist N]\n"
+           "                             [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
+           "                             [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N]\n"
            "       qwen4_m5 serve --weights FILE.q4m5 --engram FILE.engram\n"
            "                      [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                      [--kv-cache q4|fp16] [--ignore-eos] [--stream]\n"
-           "                      [--mtp FILE.q4m5] [--spec none|ngram|mtp] [--draft-k 1..4] [--shortlist N]\n";
+           "                      [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
+           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N]\n";
 }
 
 std::uint32_t uint_arg(std::string_view text, std::string_view name) {
@@ -91,6 +93,7 @@ int run(std::span<char*> args) {
         if (key == "--weights" && files.q4m5.empty()) files.q4m5 = args[1];
         else if (key == "--engram" && files.engram.empty()) files.engram = args[1];
         else if (key == "--mtp" && files.mtp_q4m5.empty()) files.mtp_q4m5 = args[1];
+        else if (key == "--dflash2" && files.dflash2_q4m5.empty()) files.dflash2_q4m5 = args[1];
         else if (key == "--tokens" && tokens.empty()) tokens = token_list(args[1]);
         else if ((key == "--steps" || key == "--max-tokens") && !steps) steps = uint_arg(args[1], "step count");
         else if (key == "--max-context" && !max_context) max_context = uint_arg(args[1], "max context");
@@ -109,10 +112,11 @@ int run(std::span<char*> args) {
             if (val == "none") spec_mode = qwen4::SpeculativeMode::none;
             else if (val == "ngram") spec_mode = qwen4::SpeculativeMode::ngram;
             else if (val == "mtp") spec_mode = qwen4::SpeculativeMode::mtp;
-            else throw std::invalid_argument("invalid --spec mode (expected none, ngram, or mtp): " + std::string(val));
+            else if (val == "dflash2") spec_mode = qwen4::SpeculativeMode::dflash2;
+            else throw std::invalid_argument("invalid --spec mode (expected none, ngram, mtp, or dflash2): " + std::string(val));
         } else if (key == "--draft-k" && !draft_k) {
             const auto k = uint_arg(args[1], "draft-k");
-            if (k < 1 || k > 4) throw std::invalid_argument("invalid --draft-k: must be in 1..4");
+            if (k < 1 || k > 7) throw std::invalid_argument("invalid --draft-k: must be in 1..7");
             draft_k = k;
         } else if (key == "--shortlist" && !shortlist) {
             const auto s = uint_arg(args[1], "shortlist");
@@ -127,17 +131,22 @@ int run(std::span<char*> args) {
     if (files.q4m5.empty() || files.engram.empty() || tokens.empty())
         throw std::invalid_argument("run requires --weights, --engram and --tokens");
     qwen4::SpeculativeOptions spec;
-    spec.mode = spec_mode.value_or(files.mtp_q4m5.empty() ? qwen4::SpeculativeMode::none
-                                                          : qwen4::SpeculativeMode::mtp);
+    spec.mode = spec_mode.value_or(!files.dflash2_q4m5.empty()
+                                       ? qwen4::SpeculativeMode::dflash2
+                                       : (!files.mtp_q4m5.empty() ? qwen4::SpeculativeMode::mtp
+                                                                  : qwen4::SpeculativeMode::none));
     if (draft_k) spec.draft_tokens = *draft_k;
+    else if (spec.mode == qwen4::SpeculativeMode::dflash2) spec.draft_tokens = 3u;
     if (shortlist) spec.shortlist_size = *shortlist;
     if (spec.mode == qwen4::SpeculativeMode::mtp && files.mtp_q4m5.empty())
         throw std::invalid_argument("--spec mtp requires --mtp FILE.q4m5");
+    if (spec.mode == qwen4::SpeculativeMode::dflash2 && files.dflash2_q4m5.empty())
+        throw std::invalid_argument("--spec dflash2 requires --dflash2 FILE.q4m5");
     if (profile && spec.mode != qwen4::SpeculativeMode::none)
         throw std::invalid_argument("--profile is only supported with --spec none");
     qwen4::EngineOptions options;
     options.q4_kv_cache = q4_kv_cache.value_or(true);
-    options.prefill_chunk_tokens = prefill_chunk.value_or(128u);
+    options.prefill_chunk_tokens = prefill_chunk.value_or(512u);
     if (options.prefill_chunk_tokens > options.engram.tokens_per_slot) {
         options.engram.tokens_per_slot = options.prefill_chunk_tokens;
     }
@@ -240,7 +249,8 @@ int run(std::span<char*> args) {
     std::cout << '\n';
     if (profile && !decoded) std::cerr << "Profile skipped: prefill emitted EOS (use --ignore-eos to continue).\n";
     if (spec.mode != qwen4::SpeculativeMode::none) {
-        const char* mode_str = spec.mode == qwen4::SpeculativeMode::mtp ? "mtp" : "ngram";
+        const char* mode_str = spec.mode == qwen4::SpeculativeMode::dflash2 ? "dflash2"
+                             : spec.mode == qwen4::SpeculativeMode::mtp ? "mtp" : "ngram";
         const double accept_rate = spec_drafts ? (100.0 * spec_accepted / spec_drafts) : 0.0;
         const double avg_toks = spec_cycles ? (static_cast<double>(decoded) / spec_cycles) : 0.0;
         std::cerr << "spec=" << mode_str
@@ -290,6 +300,7 @@ int serve(std::span<char*> args) {
         if (key == "--weights" && files.q4m5.empty()) files.q4m5 = args[1];
         else if (key == "--engram" && files.engram.empty()) files.engram = args[1];
         else if (key == "--mtp" && files.mtp_q4m5.empty()) files.mtp_q4m5 = args[1];
+        else if (key == "--dflash2" && files.dflash2_q4m5.empty()) files.dflash2_q4m5 = args[1];
         else if ((key == "--steps" || key == "--max-tokens") && !default_steps) default_steps = uint_arg(args[1], "step count");
         else if (key == "--max-context" && !max_context) max_context = uint_arg(args[1], "max context");
         else if (key == "--prefill-chunk" && !prefill_chunk) {
@@ -307,10 +318,11 @@ int serve(std::span<char*> args) {
             if (val == "none") spec_mode = qwen4::SpeculativeMode::none;
             else if (val == "ngram") spec_mode = qwen4::SpeculativeMode::ngram;
             else if (val == "mtp") spec_mode = qwen4::SpeculativeMode::mtp;
+            else if (val == "dflash2") spec_mode = qwen4::SpeculativeMode::dflash2;
             else throw std::invalid_argument("invalid --spec mode: " + std::string(val));
         } else if (key == "--draft-k" && !draft_k) {
             const auto k = uint_arg(args[1], "draft-k");
-            if (k < 1 || k > 4) throw std::invalid_argument("invalid --draft-k: must be in 1..4");
+            if (k < 1 || k > 7) throw std::invalid_argument("invalid --draft-k: must be in 1..7");
             draft_k = k;
         } else if (key == "--shortlist" && !shortlist) {
             const auto s = uint_arg(args[1], "shortlist");
@@ -324,15 +336,20 @@ int serve(std::span<char*> args) {
     if (files.q4m5.empty() || files.engram.empty())
         throw std::invalid_argument("serve requires --weights and --engram");
     qwen4::SpeculativeOptions spec;
-    spec.mode = spec_mode.value_or(files.mtp_q4m5.empty() ? qwen4::SpeculativeMode::none
-                                                          : qwen4::SpeculativeMode::mtp);
+    spec.mode = spec_mode.value_or(!files.dflash2_q4m5.empty()
+                                       ? qwen4::SpeculativeMode::dflash2
+                                       : (!files.mtp_q4m5.empty() ? qwen4::SpeculativeMode::mtp
+                                                                  : qwen4::SpeculativeMode::none));
     if (draft_k) spec.draft_tokens = *draft_k;
+    else if (spec.mode == qwen4::SpeculativeMode::dflash2) spec.draft_tokens = 3u;
     if (shortlist) spec.shortlist_size = *shortlist;
     if (spec.mode == qwen4::SpeculativeMode::mtp && files.mtp_q4m5.empty())
         throw std::invalid_argument("--spec mtp requires --mtp FILE.q4m5");
+    if (spec.mode == qwen4::SpeculativeMode::dflash2 && files.dflash2_q4m5.empty())
+        throw std::invalid_argument("--spec dflash2 requires --dflash2 FILE.q4m5");
     qwen4::EngineOptions options;
     options.q4_kv_cache = q4_kv_cache.value_or(true);
-    options.prefill_chunk_tokens = prefill_chunk.value_or(128u);
+    options.prefill_chunk_tokens = prefill_chunk.value_or(512u);
     if (options.prefill_chunk_tokens > options.engram.tokens_per_slot) {
         options.engram.tokens_per_slot = options.prefill_chunk_tokens;
     }

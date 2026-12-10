@@ -10,55 +10,61 @@ A custom bare-metal C++20 / Objective-C++ / Metal 4 inference engine for **Qwen4
 
 | Workload / Setup | Engine & Optimization | RAM | Generation Speed | Prompt Processing (Prefill) |
 |---|---|---:|---:|---:|
-| **Coding (Speculative, 128K ctx)** | **This engine (`hybrid_q3e` + 4-bit MTP + `Q4_0` KV + NVMe Engram)** | **24 GB** | **145.9 wall / 155.1 GPU tok/s** | **410–530 wall / 615 GPU tok/s** |
-| **General / Prose (Speculative, 128K ctx)** | **This engine (`hybrid_q3e` + 4-bit MTP + `Q4_0` KV + NVMe Engram)** | **24 GB** | **123.3 wall / 131.4 GPU tok/s** | **410–530 wall / 615 GPU tok/s** |
-| **No Speculation (`M=1`, 128K ctx)** | **This engine (`hybrid_q3e` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **97.0 wall / 99.5 GPU tok/s** | **410–530 wall / 615 GPU tok/s** |
+| **Structured Reasoning / Math (128K ctx)** | **This engine (`hybrid_q3e` + DFlash2 Q4 `K=5..7` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **189.6 wall / 196.0 GPU tok/s** *(7.08 tok/c)* | **829–921 wall / 1,002–1,127 GPU tok/s** |
+| **Coding (Speculative, 128K ctx)** | **This engine (`hybrid_q3e` + DFlash2 Q4 / 4-bit MTP + `Q4_0` KV)** | **24 GB** | **145.9–158.7 wall / 155.2–166.4 GPU tok/s** | **829–921 wall / 1,002–1,127 GPU tok/s** |
+| **General / Prose (Speculative, 128K ctx)** | **This engine (`hybrid_q3e` + 4-bit MTP `K=2` / DFlash2 `K=3` + `Q4_0` KV)** | **24 GB** | **123.3 wall / 131.4 GPU tok/s** *(MTP)* / **98.5 wall** *(DFlash2)* | **829–921 wall / 1,002–1,127 GPU tok/s** |
+| **No Speculation (`M=1`, 128K ctx)** | **This engine (`hybrid_q3e` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **97.0 wall / 99.5 GPU tok/s** | **829–921 wall / 1,002–1,127 GPU tok/s** |
 | Standard GGUF (No Drafting, SSD Engram) | `llama.cpp` + UD-IQ4_XS | 24 GB | ~51 tok/s | 400–480 tok/s |
 | Standard MLX (Speculative) | oMLX + DFlash2 + 4-bit | 48 GB | 77–89 tok/s | 1,200–1,834 tok/s |
 | Coding (Speculative) | Inco Splash + DFlash2 + NVFP4 / UD-Q4_K_M | 48–64 GB | 194–230+ tok/s *(160 @ 130K)* | ~1,900–2,050 tok/s |
 | General / Prose (Speculative) | Inco Splash + DFlash2 | 48–64 GB | 98–114 tok/s | ~1,900–2,050 tok/s |
 
-> **24 GiB RAM + NVMe Engram:** Async `pread` Engram prefetching overlaps Layer-2 table reads with GPU execution, adding only **`~2.1–2.9 ms` total stall across 255 generated tokens (`< 0.1%` overhead)** while keeping peak Metal allocation at **`16.89 GB` at 128K context** (`unified_residency=1`, zero macOS wired-memory spikes).
+> **24 GiB RAM + NVMe Engram:** Async `pread` Engram prefetching overlaps Layer-2 table reads with GPU execution, adding only **`~0.47–2.2 ms` total stall across 255 generated tokens (`< 0.1%` overhead)** while keeping peak Metal allocation at **`16.52 GB` (`DFlash2 Q4`) / `16.89 GB` (`4-bit MTP`) at 128K context** (`unified_residency=1`, zero macOS wired-memory spikes).
+
+---
 
 ### Detailed Verified M5 Pro (24 GiB) Matrix
 
-Measured on Apple M5 Pro (16-core GPU, 24 GiB unified memory, macOS 26.6.2) with `qwen4_a3b_hybrid_q3e.q4m5` + `qwen4_a3b_4bit_v2.engram` + official 4-bit `qwen4_a3b_4bit_mtp.q4m5` + `--kv-cache q4 --shortlist 32768`:
+Measured on Apple M5 Pro (16-core GPU, 24 GiB unified memory, macOS 26.6.2) with `qwen4_a3b_hybrid_q3e.q4m5` + `qwen4_a3b_4bit_v2.engram` + `--kv-cache q4 --max-context 131072 --prefill-chunk 512` (`unified_residency=1` throughout, **83/83 `verify` PASS**):
 
-#### Decode (255 tokens)
-| Context | Prompt | Mode | Accept Rate | Avg Toks/Cycle | Wall TPS | GPU TPS | ms/tok | Engram Stall | Metal Alloc |
-|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
-| 65,536 | `general` | `spec=none` (`M=1`) | — | 1.00 | **96.89** | 99.72 | 10.32 | 7.08 ms | 15.93 GB |
-| 65,536 | `code_edit` | `spec=mtp` (`k=2`) | 73.79% | 2.48 | **138.59** | 147.52 | 7.22 | 2.65 ms | 16.43 GB |
-| 65,536 | `code_edit` | `spec=mtp` (`k=4`) | 64.44% | 3.54 | **141.46** | 151.89 | 7.07 | 1.94 ms | 16.43 GB |
-| 131,072 | `general` | `spec=none` (`M=1`) | — | 1.00 | **97.02** | 99.51 | 10.31 | 8.59 ms | 16.35 GB |
-| 131,072 | `general` | `spec=mtp` (`k=2`) | 60.17% | 2.20 | **123.30** | 131.35 | 8.11 | 2.89 ms | 16.89 GB |
-| 131,072 | `code_edit` | `spec=mtp` (`k=2`) | 79.59% | 2.58 | **145.88** | 155.15 | 6.86 | 2.17 ms | 16.89 GB |
+#### 1. Prefill (Chunkwise WY Parallel DeltaNet + 8:1 GQA/MPP32 QSA + M5 MPP Dense/MoE)
+| Prompt Tokens | Chunk | Draft Model | Wall ms | Wall `prefill_tps` | GPU ms | GPU `prefill_tps` | Metal Alloc |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 1,024 | 512 | `none` | 1578.1 | 648.9 tok/s | 909.0 | **1,126.55 tok/s** | 16.35 GB |
+| 1,024 | 512 | `dflash2_q4` | 1235.7 | **828.72 tok/s** | 915.7 | **1,118.28 tok/s** | 16.52 GB |
+| 4,096 | 512 | `none` | 4445.1 | **921.47 tok/s** | 4086.7 | **1,002.27 tok/s** | 16.35 GB |
+| 7,712 | 512 | `none` | 8771.5 | **879.21 tok/s** | 8414.9 | **916.47 tok/s** | 16.35 GB |
+| 7,712 | 512 | `dflash2_q4` | 8912.3 | **865.33 tok/s** | 8404.5 | **917.60 tok/s** | 16.52 GB |
+
+*(Standalone kernel speedups vs. naive prefill: 30L WY Parallel DeltaNet **11.2×** `108.1 ms -> 9.63 ms` @ `T=256`; 10L QSA Q4KV **33.9–44.6×** dense `MPP32` and **10.1–10.3×** sparse `GQA8`; Fast MPP Indexer **11.0–13.1×**.)*
+
+#### 2. Decode (255 tokens @ `131,072` Context, `Q4_0` KV Cache)
+| Workload | Mode | Accept Rate | Avg Toks/Cycle | Wall TPS | GPU TPS | Engram Stall | Metal Alloc |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `math_exact` *(EXACT 256/256 vs M=1)* | `dflash2_q4 K=7 SL=0` | 87.95% | **7.08** | **189.62** | **195.11** | 0.47 ms | 16.52 GB |
+| `math_exact` *(EXACT 256/256 vs M=1)* | `dflash2_q4 K=5 SL=32k` | 88.09% | 5.31 | **189.15** | **195.96** | 0.73 ms | 16.52 GB |
+| `math_long_2300` *(past 2048 ring wrap)* | `dflash2_q4 K=5 SL=32k` | 90.04% | 5.43 | **180.30** | **186.01** | — | 16.52 GB |
+| `serve` multi-turn coding (cold 461 tok) | `dflash2_q4 K=3 SL=32k` | 84.26% | 3.53 | **158.70** | **166.35** | — | 16.52 GB |
+| `code_edit` (Python refactor) | `mtp K=2 SL=32k` | 79.59% | 2.58 | **145.88** | **155.15** | 2.17 ms | 16.89 GB |
+| `code_impl` (C++20 SPSC ring buffer) | `dflash2_q4 K=4 SL=32k` | 57.98% | 3.31 | **131.96** | **137.43** | — | 16.52 GB |
+| `general` (prose) | `mtp K=2 SL=32k` | 60.17% | 2.20 | **123.30** | **131.35** | 2.89 ms | 16.89 GB |
+| `general` (prose) | `dflash2_q4 K=3 SL=32k` | 40.53% | 2.20 | **98.48** | **103.66** | 2.23 ms | 16.52 GB |
+| `general` (no speculation) | `none (M=1)` | — | 1.00 | **97.02** | **99.51** | 8.59 ms | 16.35 GB |
 
 *(Pure 4-bit `qwen4_a3b_4bit_v2.q4m5` with `--kv-cache q4 --max-context 32768 --spec none` runs at `18.74 GB` unified residency, **93.35 tok/s wall / 96.25 tok/s GPU**.)*
 
-#### Prefill (M5 GPU Neural Accelerator `mpp::tensor_ops::matmul2d`)
-| Context | Prompt Length | Chunk Size | Wall `prefill_tps` | GPU `prefill_tps` | Metal Alloc |
-|---:|---:|---:|---:|---:|---:|
-| 65,536 | 1,024 tok | 128 | **477.45 tok/s** | 542.24 tok/s | 16.43 GB |
-| 65,536 | 1,024 tok | 256 | **529.89 tok/s** | 614.53 tok/s | 16.43 GB |
-| 65,536 | 4,096 tok | 256 | **412.80 tok/s** | 425.67 tok/s | 16.43 GB |
-| 131,072 | 4,096 tok | 256 | **410.08 tok/s** | 427.61 tok/s | 16.89 GB |
-
-#### End-to-End Coding Agent (Pi CLI, `--thinking high`, 7.7K system+tools prompt)
-- **Cold 7,712-token turn + tool call:** `prefill_tps=345.63 tok/s`, `decode_wall_tps=133.60–135.72 tok/s` (`143.60 tok/s` GPU, `79–81%` MTP acceptance).
-- **Follow-up turns (2-slot host-RAM MTP-aware prefix checkpoint):** `7,686/7,710` tokens restored instantaneously — **`0.94s` total end-to-end latency**.
-
-> **In Progress (Wave 1 shaders verified, Wave 2 engine integration next):**
-> - **Chunkwise WY Parallel DeltaNet** (`11.2×` faster: `108.1 ms -> 9.63 ms` for 30L @ `T=256`) + **8:1 GQA-Tiled MPP QSA FlashPrefill** (`10.3–44.6×` faster) -> targeting **1,200–1,800+ tok/s prefill**.
-> - **DFlash2 parallel 7-token block drafting** (`incoai/Qwen4-35B-A3B-DFlash2`, `~150 MB` Q4 GPU + CPU-only codebooks, `M=8` target verification) -> targeting **190–230+ tok/s coding decode** on 24 GiB M5 Pro.
+#### 3. End-to-End Coding Agent (Pi CLI, `--thinking high`, 7.7K system+tools prompt, `DFlash2 Q4 K=3`)
+- **Cold 7,712-token turn + tool call + formatted reply:** **`13.35s` total wall time** (`prefill_tps=830.12 tok/s` cold, `729.19 tok/s` tool continuation, `decode_wall_tps=133.51 tok/s` / `140.64 tok/s` GPU, `72.95%` accept, `3.19 tok/cycle`, `1.29 ms` Engram stall).
+- **Follow-up Pi turn (2-slot host-RAM DFlash2-aware prefix checkpoint):** `7,686/7,710` tokens restored instantaneously — **`0.97s` total end-to-end latency**.
 
 ---
 
 ## Architecture Highlights
 
 - **Metal 4.0 + Apple M5 Neural Accelerators:** Runtime-compiled `.metal` shaders via `MTL4Compiler` (`MTLLanguageVersion4_0` + `MetalPerformancePrimitives`), unified single-residency `MTLResidencySet` (zero OS re-wiring spikes), and reusable command-buffer encoding with `MTLSharedEvent` overlap.
-- **Full Qwen4-35B-A3B Stack:** 40 layers (30 Gated DeltaNet + 10 Qwen Sparse Attention), 4-stream Hyper-Connections, Top-8 routed over 256 SwiGLU experts + shared expert, untied 248,320-vocab LM head, and Layer-2 PLE + 20.5B NVMe Engram table.
-- **`Q4_0` Quantized QSA KV Cache (`6.40 KB/tok`):** 3.30× smaller than FP16 (`144 B`/head, `group_size=32`), keeping FP16 compressed indexer keys lossless so sparse top-k selection stays exact up to 128K context.
+- **Ultra-Fast Prefill Pipeline:** 4-stage Chunkwise WY Parallel Gated DeltaNet (`C=64`, state resident in MPP registers across all chunks), 8:1 GQA-tiled + `MPP32` QSA `Q4_0` FlashPrefill, tiled MPP indexer scoring, MPP dense `Q4_G64` projections (`18.5 TFLOPS`), and 4-stage zero-CPU-sync GPU grouped MoE prefill (`--prefill-chunk 512`).
+- **DFlash2 Parallel Block Drafting (`M=1..8` Verify) & 4-Bit MTP:** Supports both official `incoai/Qwen4-35B-A3B-DFlash2` (`152 MB` Q4 / `536 MB` FP16 GPU prefix + CPU-only mmap `CandidateSelector` codebooks = `0 MB` GPU RAM + `20.97 MiB` fixed 2048-window KV cache, tapping `layer[20,24,28,32,36].attn_mix`) and official 4-bit MTP, with full `M=1..8` 1×-weight-read verification and exact DeltaNet/QSA/PLE rollback.
+- **`Q4_0` Quantized QSA KV Cache (`6.40 KB/tok`):** 3.30× smaller than FP16 (`144 B`/head, `group_size=32`), keeping FP16 compressed indexer keys lossless up to 128K context.
 - **Hybrid `Q3_G64` Experts + `Q4_G64` Dense:** Saves `3.02 GB` vs. pure 4-bit (`15.43 GB` vs. `18.74 GB` GPU weights) directly from official MLX checkpoints with zero re-quantization loss.
 
 ---
@@ -83,7 +89,7 @@ cd qwen4_a3b_mac
 make -j
 make build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4
 
-# Run full GPU vs FP32 CPU reference parity suite (80/80 PASS, no checkpoint required)
+# Run full GPU vs FP32 CPU reference parity suite (83/83 PASS, no checkpoint required)
 ./build/qwen4_m5 verify
 
 # Optional: synthetic micro & macro benchmarks (no checkpoint required)
@@ -91,7 +97,7 @@ make build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4
 ```
 
 ### 3. Download Official Checkpoints
-Install `huggingface_hub` (`pip install huggingface_hub`) and download the official MLX 4-bit + 3-bit text checkpoints (for the zero-re-quantization hybrid `15.43 GB` build) plus the official MTP head:
+Install `huggingface_hub` (`pip install huggingface_hub`) and download the official MLX 4-bit + 3-bit text checkpoints plus DFlash2 (and optionally MTP):
 
 ```sh
 mkdir -p models
@@ -99,10 +105,13 @@ mkdir -p models
 # Official 4-bit MLX checkpoint (dense layers + lossless Q4_G64 NVMe Engram + tokenizer)
 hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir models/Qwen4-35B-A3B-4bit-text
 
-# Official 3-bit MLX checkpoint (for hybrid Q3_G64 routed experts -> 128K ctx + MTP on 24 GB)
+# Official 3-bit MLX checkpoint (for hybrid Q3_G64 routed experts -> 128K ctx + drafter on 24 GB)
 hf download mlx-community/Qwen4-35B-A3B-3bit --local-dir models/Qwen4-35B-A3B-3bit-text
 
-# Official 4-bit MTP draft head (downloads & packs models/qwen4_a3b_4bit_mtp.q4m5)
+# Official long-context DFlash2 drafter (790 MB BF16)
+hf download incoai/Qwen4-35B-A3B-DFlash2 --local-dir models/Qwen4-35B-A3B-DFlash2
+
+# Optional: official 4-bit MTP draft head (for --spec mtp)
 python3 tools/download_pack_mtp.py
 ```
 
@@ -120,24 +129,32 @@ python3 tools/download_pack_mtp.py
   --hybrid-q3-experts models/Qwen4-35B-A3B-3bit-text \
   --norm-topk-prob --skip-engram \
   --weights models/qwen4_a3b_hybrid_q3e.q4m5
+
+# 3) Pack DFlash2 drafter (Q4_G64: 152 MB GPU + 0 MB GPU codebooks; or --mode f16: 536 MB GPU)
+./build/pack_dflash2_qwen4 models/Qwen4-35B-A3B-DFlash2 \
+  --mode q4 --out models/qwen4_a3b_dflash2_q4.q4m5
 ```
 
 ### 5. Run Standalone CLI
 
 ```sh
+# DFlash2 (128K context, Q4_0 KV cache, WY DeltaNet + MPP QSA prefill)
 python3 tools/run_a3b.py \
   --prompt "Write a clean Python interval merger with type annotations." \
   --weights models/qwen4_a3b_hybrid_q3e.q4m5 \
   --engram models/qwen4_a3b_4bit_v2.engram \
-  --mtp models/qwen4_a3b_4bit_mtp.q4m5 \
-  --spec mtp --draft-k 2 --shortlist 32768 \
-  --kv-cache q4 --max-context 131072 --prefill-chunk 256 \
+  --dflash2 models/qwen4_a3b_dflash2_q4.q4m5 \
+  --spec dflash2 --draft-k 3 --shortlist 32768 \
+  --kv-cache q4 --max-context 131072 --prefill-chunk 512 \
   --steps 256
+
+# Tip: Use --draft-k 5 or 7 on structured code/math for up to 189+ tok/s wall / 196 tok/s GPU,
+# or --spec mtp --mtp models/qwen4_a3b_4bit_mtp.q4m5 --draft-k 2 for prose-heavy workloads.
 ```
 
 ### 6. Run OpenAI-Compatible Server (for Pi CLI / OpenAI Clients)
 
-Start the local server (defaults to `hybrid_q3e.q4m5`, full 4-bit `mtp.q4m5`, `131,072` context, `Q4_0` KV cache, `prefill-chunk 256`, and 2-slot host-RAM prefix checkpointing):
+Start the local server (defaults to `hybrid_q3e.q4m5`, `dflash2_q4.q4m5`, `--draft-k 3`, `131,072` context, `Q4_0` KV cache, `--prefill-chunk 512`, and 2-slot host-RAM prefix checkpointing):
 
 ```sh
 python3 -u tools/serve_openai.py

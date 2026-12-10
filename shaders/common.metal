@@ -2303,36 +2303,17 @@ inline void lm_head_q4_g64_argmax_batch_chunk(constant LmHeadParams& p,
             if (col0 >= vocab) break;
             if (fast_aligned && col0 + 4u <= vocab) {
                 device const uchar* w0 = lm_head_q4_g64 + ulong(col0) * stride;
-                if constexpr (M <= 5u) {
-                    float v0[M], v1[M], v2[M], v3[M];
-                    q4_dot_batch_4row_h<64, M>(ax, w0, stride, k, lane, v0, v1, v2, v3);
-                    if (lane < M) {
-                        const float r0 = q4_pick_m<M>(v0, lane);
-                        const float r1 = q4_pick_m<M>(v1, lane);
-                        const float r2 = q4_pick_m<M>(v2, lane);
-                        const float r3 = q4_pick_m<M>(v3, lane);
-                        if (is_nonfinite_bits(r0)) my_nan = 1u; else my_best = argmax_best(my_best, {r0, col0 + 0u});
-                        if (is_nonfinite_bits(r1)) my_nan = 1u; else my_best = argmax_best(my_best, {r1, col0 + 1u});
-                        if (is_nonfinite_bits(r2)) my_nan = 1u; else my_best = argmax_best(my_best, {r2, col0 + 2u});
-                        if (is_nonfinite_bits(r3)) my_nan = 1u; else my_best = argmax_best(my_best, {r3, col0 + 3u});
-                    }
-                } else {
-                    // For M = 6..8, split 4 rows into 2x 2-row dots (16 accum regs vs 32 -> zero register spill!).
-                    float va[M], vb[M];
-                    q4_dot_batch_2row<64, M, 1>(ax, w0, w0 + stride, k, lane, va, vb);
-                    if (lane < M) {
-                        const float r0 = q4_pick_m<M>(va, lane);
-                        const float r1 = q4_pick_m<M>(vb, lane);
-                        if (is_nonfinite_bits(r0)) my_nan = 1u; else my_best = argmax_best(my_best, {r0, col0 + 0u});
-                        if (is_nonfinite_bits(r1)) my_nan = 1u; else my_best = argmax_best(my_best, {r1, col0 + 1u});
-                    }
-                    q4_dot_batch_2row<64, M, 1>(ax, w0 + 2ul * stride, w0 + 3ul * stride, k, lane, va, vb);
-                    if (lane < M) {
-                        const float r2 = q4_pick_m<M>(va, lane);
-                        const float r3 = q4_pick_m<M>(vb, lane);
-                        if (is_nonfinite_bits(r2)) my_nan = 1u; else my_best = argmax_best(my_best, {r2, col0 + 2u});
-                        if (is_nonfinite_bits(r3)) my_nan = 1u; else my_best = argmax_best(my_best, {r3, col0 + 3u});
-                    }
+                float v0[M], v1[M], v2[M], v3[M];
+                q4_dot_batch_4row_h<64, M>(ax, w0, stride, k, lane, v0, v1, v2, v3);
+                if (lane < M) {
+                    const float r0 = q4_pick_m<M>(v0, lane);
+                    const float r1 = q4_pick_m<M>(v1, lane);
+                    const float r2 = q4_pick_m<M>(v2, lane);
+                    const float r3 = q4_pick_m<M>(v3, lane);
+                    if (is_nonfinite_bits(r0)) my_nan = 1u; else my_best = argmax_best(my_best, {r0, col0 + 0u});
+                    if (is_nonfinite_bits(r1)) my_nan = 1u; else my_best = argmax_best(my_best, {r1, col0 + 1u});
+                    if (is_nonfinite_bits(r2)) my_nan = 1u; else my_best = argmax_best(my_best, {r2, col0 + 2u});
+                    if (is_nonfinite_bits(r3)) my_nan = 1u; else my_best = argmax_best(my_best, {r3, col0 + 3u});
                 }
             } else {
                 for (uint d = 0; d < 4u && col0 + d < vocab; ++d) {

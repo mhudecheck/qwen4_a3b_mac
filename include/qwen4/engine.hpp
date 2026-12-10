@@ -23,12 +23,14 @@ struct EngineOptions {
     std::uint32_t max_context_tokens = 4096; // Allocation limit, <= config::max_position_embeddings.
     std::uint32_t prefill_chunk_tokens = 256;
     bool q4_kv_cache = true; // Q4_0 quantized QSA KV cache (6.40 KB/tok) vs legacy FP16 (21.1 KB/tok).
+    std::string dflash2_checkpoint_path{}; // Optional DFlash2 draft checkpoint (.q4m5); overridden by CheckpointFiles::dflash2_q4m5.
 };
 
 struct CheckpointFiles {
     std::filesystem::path q4m5;
     std::filesystem::path engram;
     std::filesystem::path mtp_q4m5{}; // Optional 4-bit MTP checkpoint (.q4m5); empty disables MTP.
+    std::filesystem::path dflash2_q4m5{}; // Optional DFlash2 draft checkpoint (.q4m5); empty disables DFlash2.
 };
 
 enum class SyntheticMode {
@@ -57,11 +59,11 @@ struct MtpStepResult {
     bool draft_accepted; // True iff draft_token was also committed to the sequence.
 };
 
-enum class SpeculativeMode : std::uint32_t { none = 0, ngram = 1, mtp = 2 };
+enum class SpeculativeMode : std::uint32_t { none = 0, ngram = 1, mtp = 2, dflash2 = 3 };
 struct SpeculativeOptions {
     SpeculativeMode mode = SpeculativeMode::none;
-    std::uint32_t draft_tokens = 2;        // K in 1..4 (verify batch M = K + 1 <= 5)
-    std::uint32_t shortlist_size = 32768;  // Draft-only vocab shortlist for MTP (0 = full 248K)
+    std::uint32_t draft_tokens = 2;        // K in 1..7 (verify batch M = K + 1 <= 8)
+    std::uint32_t shortlist_size = 32768;  // Draft-only vocab shortlist for MTP/DFlash2 (0 = full 248K)
 };
 struct SpeculativeStepResult {
     std::vector<TokenId> tokens; // 1..K+1 newly emitted verified tokens
@@ -117,6 +119,7 @@ public:
     void load_checkpoint(const CheckpointFiles& files);
     void load_synthetic(const SyntheticOptions& options = {});
     [[nodiscard]] bool mtp_available() const noexcept;
+    [[nodiscard]] bool dflash2_available() const noexcept;
     void reset_sequence();
 
     // Replace sequence state with a nonempty prompt. Only compute/return the

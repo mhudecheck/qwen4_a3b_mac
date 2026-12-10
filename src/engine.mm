@@ -149,6 +149,30 @@ constexpr auto moe_prefill_q4_gu = "moe_prefill_q4_gate_up_grouped_kernel"sv;
 constexpr auto moe_prefill_q3_dn = "moe_prefill_q3_down_grouped_kernel"sv;
 constexpr auto moe_prefill_q4_dn = "moe_prefill_q4_down_grouped_kernel"sv;
 constexpr auto moe_prefill_scatter = "moe_prefill_scatter_add_kernel"sv;
+// Wave 1A/1B (Part E): Chunkwise WY DeltaNet, GQA8/MPP32 QSA FlashPrefill, Fast Indexer, and DFlash2 draft kernels:
+constexpr auto dn_prefill_conv_prep = "deltanet_prefill_conv_prep_kernel"sv;
+constexpr auto dn_prefill_wy_factor = "deltanet_prefill_wy_factor_kernel"sv;
+constexpr auto dn_prefill_wy_rec = "deltanet_prefill_wy_recurrence_kernel"sv;
+constexpr auto dn_prefill_out_norm = "deltanet_prefill_out_norm_gate_kernel"sv;
+constexpr auto qsa_sparse_prefill_q4kv_gqa = "qsa_sparse_attn_q4kv_prefill_gqa_kernel"sv;
+constexpr auto qsa_dense_prefill_q4kv_mpp = "qsa_dense_attn_q4kv_prefill_mpp_kernel"sv;
+constexpr auto qsa_idx_score_fast = "qsa_indexer_score_fast_kernel"sv;
+constexpr auto df2_rmsnorm = "dflash2_rmsnorm_kernel"sv;
+constexpr auto df2_lin_q4 = "dflash2_linear_q4_g64_kernel"sv;
+constexpr auto df2_prefill_q4 = "dflash2_prefill_linear_q4_g64_kernel"sv;
+constexpr auto df2_lin_f16 = "dflash2_linear_f16_kernel"sv;
+constexpr auto df2_prefill_f16 = "dflash2_prefill_linear_f16_kernel"sv;
+constexpr auto df2_mlp_q4 = "dflash2_mlp_gate_up_swiglu_q4_g64_kernel"sv;
+constexpr auto df2_mlp_f16 = "dflash2_mlp_gate_up_swiglu_f16_kernel"sv;
+constexpr auto df2_dynconv = "dflash2_dynconv_apply_kernel"sv;
+constexpr auto df2_q_rope = "dflash2_q_norm_rope_kernel"sv;
+constexpr auto df2_kv_rope = "dflash2_kv_norm_rope_cache_kernel"sv;
+constexpr auto df2_attn = "dflash2_sliding_gqa_attn_kernel"sv;
+constexpr auto df2_attn_splitkv = "dflash2_sliding_gqa_splitkv_kernel"sv;
+constexpr auto df2_attn_combine = "dflash2_sliding_gqa_combine_kernel"sv;
+constexpr auto df2_sel_proj = "dflash2_selector_hidden_proj_kernel"sv;
+constexpr auto df2_topk16_s1 = "dflash2_lm_head_topk16_q4_g64_kernel"sv;
+constexpr auto df2_topk16_s2 = "dflash2_topk16_merge_kernel"sv;
 constexpr std::array kernels{rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kernel, lm_q4,
     linear_q4, linear_q4_inject, lm_q4_g64, hc_q4_down, hc_q4_up, argmax1, argmax2, moe_q4_gu, moe_q4_dr,
     dn_conv, dn_fast, qsa_norm_cache, idx_norm_cache,
@@ -168,12 +192,102 @@ constexpr std::array kernels{rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kern
     qsa_sparse_prefill_q4kv, qsa_sparse_flash_q4kv, qsa_sparse_flash_batch_q4kv,
     moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_dedup, moe_q3_dr_dedup,
     q4_dequant_half, cast_f32_to_f16, moe_prefill_plan, moe_prefill_gather, moe_prefill_scatter,
+    dn_prefill_conv_prep, dn_prefill_out_norm, qsa_sparse_prefill_q4kv_gqa,
+    df2_rmsnorm, df2_lin_f16, df2_mlp_f16, df2_dynconv, df2_q_rope, df2_kv_rope,
+    df2_attn, df2_attn_splitkv, df2_attn_combine, df2_sel_proj, df2_topk16_s1, df2_topk16_s2,
     lm_q3, linear_q3, router_kernel, moe_decode, moe_q3, moe_prefill, dn_decode, dn_prefill, dn_out,
     qkv_kernel, idx_proj, idx_compress, idx_bounds, idx_score, index_kernel, sparse_kernel, qsa_out, ple_kernel};
 constexpr std::array mpp_prefill_kernels{
     mm_half, mm_half_64, linear_q4_mpp,
-    moe_prefill_q3_gu, moe_prefill_q4_gu, moe_prefill_q3_dn, moe_prefill_q4_dn};
+    moe_prefill_q3_gu, moe_prefill_q4_gu, moe_prefill_q3_dn, moe_prefill_q4_dn,
+    dn_prefill_wy_factor, dn_prefill_wy_rec, qsa_dense_prefill_q4kv_mpp, qsa_idx_score_fast,
+    df2_lin_q4, df2_prefill_q4, df2_prefill_f16, df2_mlp_q4};
 constexpr std::array mpp_kernels{mm_half, mm_int4};
+
+// DFlash2 architecture constants & POD constant-buffer mirrors (shaders/dflash2_kernels.metal).
+constexpr std::uint32_t dflash2_num_layers = 5;
+constexpr std::uint32_t dflash2_intermediate_size = 6144;
+constexpr std::uint32_t dflash2_num_q_heads = 16;
+constexpr std::uint32_t dflash2_num_kv_heads = 2;
+constexpr std::uint32_t dflash2_head_dim = 128;
+constexpr std::uint32_t dflash2_sliding_window = 2048;
+constexpr std::uint32_t dflash2_block_size = 8;
+constexpr std::uint32_t dflash2_mask_token_id = 248077;
+constexpr std::uint32_t dflash2_selector_rank = 256;
+constexpr std::uint32_t dflash2_selector_top_k = 16;
+constexpr std::uint32_t dflash2_conv_group_size = 16;
+constexpr std::uint32_t dflash2_conv_proj_out = 512;
+constexpr std::uint32_t dflash2_fc_in_dim = 5 * H;
+// Official DFlash2 target_layer_ids = [19, 23, 27, 31, 35] (HF hidden_states[l + 1] = output of layer l).
+// In Qwen4's 4-stream Hyper-Connection architecture, layer l's output streams [M, 4, 2048] are collapsed to
+// [M, 2048] by layer[l + 1].attn_mix (layers 20, 24, 28, 32, 36).
+constexpr std::array<std::uint32_t, 5> dflash2_tap_layers{20, 24, 28, 32, 36};
+constexpr int dflash2_tap_index(std::uint32_t layer) noexcept {
+    for (std::size_t k = 0; k < dflash2_tap_layers.size(); ++k) {
+        if (dflash2_tap_layers[k] == layer) return static_cast<int>(k);
+    }
+    return -1;
+}
+constexpr std::uint32_t df2_conv_stage1 = 1u << 0;
+constexpr std::uint32_t df2_conv_add_residual = 1u << 1;
+
+struct alignas(16) DFlash2NormParams {
+    std::uint32_t rows, width, first_row;
+    float eps;
+};
+struct alignas(16) DFlash2LinearParams {
+    std::uint32_t m, n, k, first_row;
+};
+struct alignas(16) DFlash2DynConvParams {
+    std::uint32_t length, hidden_size, group_size, flags;
+};
+struct alignas(16) DFlash2RopeCacheParams {
+    std::uint32_t count, num_heads, head_dim, start_pos;
+    std::uint32_t cache_capacity, write_to_ring;
+    float rms_eps, rope_theta;
+};
+struct alignas(16) DFlash2AttnParams {
+    std::uint32_t query_len, num_q_heads, num_kv_heads, head_dim;
+    std::uint32_t noise_start_pos, sliding_window, cache_capacity, is_causal;
+};
+struct alignas(16) DFlash2TopKParams {
+    std::uint32_t m, hidden_size, vocab_size, first_row;
+    std::uint32_t shortlist_size, num_tgs, reserved0, reserved1;
+};
+
+void dflash2_cpu_candidate_select(const Half* pred_cb, const Half* succ_cb,
+                                  const float* proj_h, const float* unary,
+                                  const std::uint32_t* cand_ids, std::uint32_t anchor_id,
+                                  std::uint32_t k_drafts, TokenId* out_path,
+                                  float* out_scores = nullptr) {
+    constexpr std::uint32_t R = dflash2_selector_rank, Top = dflash2_selector_top_k;
+    std::uint32_t pred = anchor_id;
+    float query[R];
+    for (std::uint32_t pos = 0; pos < k_drafts; ++pos) {
+        const Half* p_row = pred_cb + std::uint64_t{pred} * R;
+        const float* h_row = proj_h + std::uint64_t{pos} * R;
+        for (std::uint32_t r = 0; r < R; ++r) query[r] = static_cast<float>(p_row[r]) * h_row[r];
+        float best_sc = -std::numeric_limits<float>::infinity();
+        std::uint32_t best_k = 0;
+        for (std::uint32_t k = 0; k < Top; ++k) {
+            const std::uint32_t cid = cand_ids[pos * Top + k];
+            float sc = -std::numeric_limits<float>::infinity();
+            if (cid < V) {
+                const Half* s_row = succ_cb + std::uint64_t{cid} * R;
+                float dot = 0.0f;
+                for (std::uint32_t r = 0; r < R; ++r) dot += query[r] * static_cast<float>(s_row[r]);
+                sc = unary[pos * Top + k] + dot;
+            }
+            if (out_scores) out_scores[pos * Top + k] = sc;
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_k = k;
+            }
+        }
+        pred = cand_ids[pos * Top + best_k];
+        out_path[pos] = pred;
+    }
+}
 
 constexpr std::uint32_t ceil_div(std::uint32_t n, std::uint32_t d) { return n / d + (n % d != 0); }
 double ms_since(Clock::time_point start) {
@@ -428,6 +542,13 @@ public:
         return wire;
     }
     std::byte* address(std::uint64_t offset) const { return mapping_.addr + offset; }
+    std::uint64_t file_bytes() const noexcept { return header_.file_bytes; }
+    const std::map<std::string, format::TensorDirectoryEntry, std::less<>>& entries() const noexcept { return entries_; }
+    const format::TensorDirectoryEntry& entry(std::string_view name) const {
+        const auto it = entries_.find(name);
+        if (it == entries_.end()) throw std::runtime_error("missing tensor: " + std::string(name));
+        return it->second;
+    }
     void advise(std::uint64_t offset, std::uint64_t bytes, int advice) const noexcept {
         mapping_.advise(static_cast<std::size_t>(offset), static_cast<std::size_t>(bytes), advice);
     }
@@ -726,10 +847,10 @@ constexpr auto hc_reduce_repacked = "q4e_hc_reduce_repacked"sv, sigmoid_inplace 
 constexpr auto qsa_cache = "q4e_qsa_cache"sv, index_cache = "q4e_index_cache"sv;
 constexpr auto router_proj = "q4e_router_proj"sv, router_topk = "q4e_router_topk"sv;
 constexpr auto swiglu_kernel = "q4e_swiglu"sv, shared_add = "q4e_shared_add"sv;
-constexpr auto ple_unpack = "q4e_ple_unpack"sv, ple_apply = "q4e_ple_apply"sv;
+constexpr auto ple_unpack = "q4e_ple_unpack"sv, ple_apply = "q4e_ple_apply"sv, scatter_tap = "q4e_scatter_tap"sv;
 constexpr std::array bridge_entries{to_half, to_float, delta_proj, hc_down, hc_up, idx_raw_key,
     hc_activate, hc_reduce, hc_reduce_repacked, sigmoid_inplace,
-    qsa_cache, index_cache, router_proj, router_topk, swiglu_kernel, shared_add, ple_unpack, ple_apply};
+    qsa_cache, index_cache, router_proj, router_topk, swiglu_kernel, shared_add, ple_unpack, ple_apply, scatter_tap};
 
 // Compile the activation adapters and decomposed decode stages through the
 // same runtime; intermediates stay on the GPU.
@@ -1104,6 +1225,15 @@ kernel void q4e_ple_apply(constant PLEParams& p [[buffer(0)]], device half* stre
             residual[i] = half(float(residual[i]) + (direct + out * sigmoid(out)));
         }
     }
+}
+kernel void q4e_scatter_tap(constant uint4& p [[buffer(0)]], device const float4* src [[buffer(1)]],
+                            device float4* dst [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    const uint h4 = p.y >> 2;
+    const uint total = p.x * h4;
+    if (gid >= total) return;
+    const uint row = gid / h4;
+    const uint col = gid % h4;
+    dst[(ulong(row) * p.z + p.w) * h4 + col] = src[gid];
 }
 )MSL";
     out.close();
@@ -1502,7 +1632,8 @@ struct LastReusableTiming {
 };
 thread_local LastReusableTiming last_reusable_timing{};
 
-constexpr std::uint32_t max_spec_m = 5;
+constexpr std::uint32_t max_spec_m = 8;
+constexpr std::uint32_t max_spec_unique_experts = TopK * max_spec_m; // 64
 
 struct LayerState {
     // Delta: convolution and recurrent matrices. QSA: KV and indexer cache.
@@ -1560,16 +1691,19 @@ QsaWeights resolve_qsa(const PipelineCache& pipes, Lookup get) {
 }
 
 struct QsaWork {
-    static constexpr std::uint32_t window_size = 16;
+    static constexpr std::uint32_t window_size = 64;
     const std::uint32_t pos, t, cap, end, complete, budget, width;
     const std::uint32_t previous, tail_before, raw_span, new_groups, tail_after;
     const bool all_decode_tokens_fit;
+    const bool dense_prefill_skip_idx;
+    const bool skip_idx_ranking;
     const bool q4_kv;
     const QSAParams p;
     const QSAIndexerParams index;
     BufferSlice counts, cos, sin, hidden, query, gate, idx_q, bounds, scores, selected, attended, projected, chunk_raw;
     BufferSlice qg_float{}, k_float{}, v_float{}, qk_float{}, attended_float{};
-    QsaWork(Arena& mem, std::uint32_t position, std::uint32_t count, std::uint32_t capacity, bool q4_kv_cache = false)
+    QsaWork(Arena& mem, std::uint32_t position, std::uint32_t count, std::uint32_t capacity,
+            bool q4_kv_cache = false, bool dense_skip_selected = false)
         : pos(position), t(count), cap(capacity), end(pos + t), complete(end / indexer_compress_ratio),
           budget(std::min(complete * indexer_compress_ratio, indexer_budget)),
           width(budget + indexer_compress_ratio - 1),
@@ -1579,6 +1713,8 @@ struct QsaWork {
           new_groups(complete - previous),
           tail_after(end % indexer_compress_ratio),
           all_decode_tokens_fit(t == 1 && complete <= indexer_group_budget),
+          dense_prefill_skip_idx(dense_skip_selected && q4_kv_cache && t >= 4u && complete <= indexer_group_budget),
+          skip_idx_ranking(all_decode_tokens_fit || dense_prefill_skip_idx),
           q4_kv(q4_kv_cache),
           p{1, t, end, cap, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim, width,
             rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))},
@@ -1608,14 +1744,18 @@ struct QsaWork {
         hidden = mem.elements<Half>(t * H);
         query = mem.elements<Half>(t * Q);
         gate = mem.elements<Half>(t * Q);
-        selected = mem.elements<std::int32_t>(t * width);
+        if (dense_prefill_skip_idx) {
+            selected = mem.take(16, "QSA dense dummy selected", true);
+        } else {
+            selected = mem.elements<std::int32_t>(t * width);
+        }
         if (all_decode_tokens_fit) {
             // The engine's identity mask has no padding, rank gaps or packed
             // sequence boundaries. All complete groups and the tail fit, in order.
             auto* slots = mapped<std::int32_t>(mem.rt, selected);
             std::iota(slots, slots + end, 0);
             std::fill(slots + end, slots + width, -1);
-        } else {
+        } else if (!dense_prefill_skip_idx) {
             idx_q = mem.elements<Half>(t * indexer_n_heads * indexer_head_dim);
             bounds = mem.elements<std::uint32_t>(t * 4);
             scores = mem.elements(complete > indexer_group_budget ? std::min(t, window_size) * complete : 1);
@@ -1633,10 +1773,12 @@ struct QsaWork {
         const bool q4_qkv = q4_kv || qt == DType::Q4_G64 || kt == DType::Q4_G64 || vt == DType::Q4_G64;
         const bool split_idx = it != DType::FP16;
         const bool use_mpp = mpp && mpp->enabled && pipes.has_mpp && t >= 32u;
+        const bool use_dense_q4kv_mpp = q4_kv && t >= 4u && pipes.has_mpp && (complete <= indexer_group_budget);
+        const bool skip_idx_proj = all_decode_tokens_fit || (dense_prefill_skip_idx && split_idx && use_dense_q4kv_mpp);
         const auto fp16 = !split_qkv || !split_idx || ot == DType::FP16 ? constant(rt, 0u) : BufferSlice{};
-        const auto local_cap_arg = it == DType::Q4_G64 || new_groups > 0 || !all_decode_tokens_fit
+        const auto local_cap_arg = it == DType::Q4_G64 || new_groups > 0 || !skip_idx_proj
             ? constant(rt, raw_span) : BufferSlice{};
-        const auto count_arg = !all_decode_tokens_fit ? constant(rt, end + 1) : BufferSlice{};
+        const auto count_arg = !skip_idx_ranking ? constant(rt, end + 1) : BufferSlice{};
         // Stage the unfinished 0..3 tail slots from the persistent 4-slot ring into chunk_raw[0..tail_before-1].
         if (tail_before > 0) {
             rt.copy_buffer(sub_slice(s.raw_keys, 0, tail_before * qsa_raw_slot_bytes),
@@ -1675,12 +1817,13 @@ struct QsaWork {
         local_index.group_capacity = index.group_capacity - previous;
         auto params = local_index;
         if (split_idx) {
-            const auto proj_width = all_decode_tokens_fit ? indexer_head_dim : indexer_qk_dim;
+            const auto proj_width = skip_idx_proj ? indexer_head_dim : indexer_qk_dim;
             if (!qk_float.buffer.id) qk_float = mem.elements(t * proj_width);
-            // Below the decode budget, only the key is needed (no ranking).
-            if (all_decode_tokens_fit) {
+            // Below the indexer budget, only the key is needed (no ranking).
+            if (skip_idx_proj) {
                 params.query_heads = 0;
-                linear(rt, w.index.kernel, {t, H, proj_width, 0}, input, w.index_key, qk_float, false);
+                const LinearWeight idx_key_w{pipes, {w.index_key, it}};
+                linear(rt, {t, H, proj_width, 0}, input, idx_key_w, qk_float, false);
             } else if (use_mpp) {
                 linear_prefill_mpp(rt, pipes, *mpp, {t, H, proj_width, 0}, input, w.index, qk_float, false, x_half_in);
             } else {
@@ -1696,7 +1839,7 @@ struct QsaWork {
                  cos, sin, query, gate, s.keys, s.values}, false);
         }
         if (split_idx) {
-            const auto query_out = all_decode_tokens_fit ? qk_float : idx_q; // Unused when query_heads==0.
+            const auto query_out = skip_idx_proj ? qk_float : idx_q; // Unused when query_heads==0.
             if (it == DType::Q4_G64) {
                 launch(rt, pipes.get<idx_norm_cache>(), params, {params.query_heads + 1, t}, tg128, groups,
                     {qk_float, w.index_q_norm.slice, cos, sin, query_out, chunk_raw, local_cap_arg});
@@ -1730,23 +1873,40 @@ struct QsaWork {
                                      tail_after * qsa_raw_slot_bytes),
                            sub_slice(s.raw_keys, 0, tail_after * qsa_raw_slot_bytes));
         }
-        if (!all_decode_tokens_fit) {
+        if (!skip_idx_ranking) {
             launch(rt, pipes.get<idx_bounds>(), index, {1}, {1}, threads, {counts, count_arg, bounds});
+            const auto g_limit = std::min(index.group_count, index.group_capacity);
             for (std::uint32_t first = 0; first < t;) {
                 const auto window = std::min(t - first, window_size);
                 const auto win_arg = constant(rt, std::array{first, window});
                 if (complete > indexer_group_budget) {
-                    launch(rt, pipes.get<idx_score>(), index, {ceil_div(complete, 8), window, 1}, tg256, groups,
-                        {idx_q, s.group_keys, bounds, scores, win_arg});
+                    if (pipes.has_mpp) {
+                        launch(rt, pipes.get_mpp<qsa_idx_score_fast>(), index,
+                               {ceil_div(g_limit, 64u), ceil_div(window, 32u), 1}, tg128, groups,
+                               {idx_q, s.group_keys, bounds, scores, win_arg});
+                    } else {
+                        launch(rt, pipes.get<idx_score>(), index, {ceil_div(complete, 8), window, 1}, tg256, groups,
+                               {idx_q, s.group_keys, bounds, scores, win_arg});
+                    }
                 }
                 launch(rt, pipes.get<index_kernel>(), index, {window, 1}, tg256, groups,
                     {scores, bounds, counts, count_arg, selected, win_arg});
                 first += window;
             }
         }
-        launch(rt, q4_kv ? pipes.get<qsa_sparse_prefill_q4kv>() : pipes.get<sparse_kernel>(),
-               p, {num_attention_heads, t, 1}, tg256, groups,
-               {query, gate, s.keys, s.values, selected, attended});
+        if (use_dense_q4kv_mpp) {
+            launch(rt, pipes.get_mpp<qsa_dense_prefill_q4kv_mpp>(), p,
+                   {num_key_value_heads, ceil_div(t, 4u), 1}, tg128, groups,
+                   {query, gate, s.keys, s.values, selected, attended});
+        } else if (q4_kv && t >= 4u) {
+            launch(rt, pipes.get<qsa_sparse_prefill_q4kv_gqa>(), p,
+                   {num_key_value_heads, t, 1}, tg128, groups,
+                   {query, gate, s.keys, s.values, selected, attended});
+        } else {
+            launch(rt, q4_kv ? pipes.get<qsa_sparse_prefill_q4kv>() : pipes.get<sparse_kernel>(),
+                   p, {num_attention_heads, t, 1}, tg256, groups,
+                   {query, gate, s.keys, s.values, selected, attended});
+        }
         if (ot != DType::FP16) {
             if (mpp && linear_prefill_mpp_half_in(rt, pipes, *mpp, {t, Q, H, 0}, attended, w.out, out)) {
                 return false;
@@ -2027,6 +2187,124 @@ struct MtpCache {
     }
 };
 
+struct DFlash2FileLayout {
+    std::uint64_t gpu_prefix_bytes = 0;
+    bool is_q4 = false;
+};
+
+DFlash2FileLayout validate_dflash2_file(const Q4M5File& df, std::uint64_t page) {
+    constexpr std::string_view pred_name = "candidate_selector.predecessor_codebook";
+    constexpr std::string_view succ_name = "candidate_selector.successor_codebook";
+    const auto& pred_e = df.entry(pred_name);
+    const auto& succ_e = df.entry(succ_name);
+    const auto check_entry = [&](std::string_view name, std::initializer_list<std::uint64_t> shape,
+                                 bool allow_q4, DType expected_lin_dtype, bool cpu_only) {
+        const auto& e = df.entry(name);
+        if (!std::ranges::equal(shape, std::span(e.shape).first(e.rank)))
+            throw std::runtime_error("DFlash2 tensor has wrong shape: " + std::string(name));
+        if (allow_q4) {
+            if (e.dtype != expected_lin_dtype)
+                throw std::runtime_error("DFlash2 linear tensor dtype mismatch: " + std::string(name));
+        } else if (e.dtype != DType::FP16) {
+            throw std::runtime_error("DFlash2 non-linear tensor must be FP16: " + std::string(name));
+        }
+        const std::uint64_t prefix = std::min(pred_e.offset, succ_e.offset);
+        if (cpu_only) {
+            if (e.offset < prefix)
+                throw std::runtime_error("DFlash2 CPU codebook must be placed after GPU prefix: " + std::string(name));
+        } else {
+            if (e.offset + e.byte_size > prefix)
+                throw std::runtime_error("DFlash2 GPU tensor lies after CPU codebooks: " + std::string(name));
+        }
+    };
+    const std::uint64_t gpu_prefix = std::min(pred_e.offset, succ_e.offset);
+    if (!gpu_prefix || (gpu_prefix % page) != 0)
+        throw std::runtime_error("DFlash2 GPU prefix is not page-aligned");
+    const auto& fc_e = df.entry("fc.weight");
+    if (fc_e.dtype != DType::Q4_G64 && fc_e.dtype != DType::FP16)
+        throw std::runtime_error("DFlash2 fc.weight must be Q4_G64 or FP16");
+    const DType lin_dt = fc_e.dtype;
+    check_entry(pred_name, {V, dflash2_selector_rank}, false, lin_dt, true);
+    check_entry(succ_name, {V, dflash2_selector_rank}, false, lin_dt, true);
+    check_entry("fc.weight", {H, dflash2_fc_in_dim}, true, lin_dt, false);
+    check_entry("hidden_norm.weight", {H}, false, lin_dt, false);
+    check_entry("norm.weight", {H}, false, lin_dt, false);
+    check_entry("candidate_selector.hidden_projection.weight", {dflash2_selector_rank, H}, false, lin_dt, false);
+    constexpr std::uint64_t kv_out = dflash2_num_kv_heads * dflash2_head_dim;
+    for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        check_entry(p + "input_layernorm.weight", {H}, false, lin_dt, false);
+        check_entry(p + "post_attention_layernorm.weight", {H}, false, lin_dt, false);
+        check_entry(p + "attention_conv.base_kernel", {2, 2, H}, false, lin_dt, false);
+        check_entry(p + "attention_conv.kernel_projection.weight", {dflash2_conv_proj_out, H}, true, lin_dt, false);
+        check_entry(p + "self_attn.q_proj.weight", {H, H}, true, lin_dt, false);
+        check_entry(p + "self_attn.k_proj.weight", {kv_out, H}, true, lin_dt, false);
+        check_entry(p + "self_attn.v_proj.weight", {kv_out, H}, true, lin_dt, false);
+        check_entry(p + "self_attn.o_proj.weight", {H, H}, true, lin_dt, false);
+        check_entry(p + "self_attn.q_norm.weight", {dflash2_head_dim}, false, lin_dt, false);
+        check_entry(p + "self_attn.k_norm.weight", {dflash2_head_dim}, false, lin_dt, false);
+        check_entry(p + "mlp_conv.base_kernel", {2, 2, H}, false, lin_dt, false);
+        check_entry(p + "mlp_conv.kernel_projection.weight", {dflash2_conv_proj_out, H}, true, lin_dt, false);
+        check_entry(p + "mlp.gate_proj.weight", {dflash2_intermediate_size, H}, true, lin_dt, false);
+        check_entry(p + "mlp.up_proj.weight", {dflash2_intermediate_size, H}, true, lin_dt, false);
+        check_entry(p + "mlp.down_proj.weight", {H, dflash2_intermediate_size}, true, lin_dt, false);
+    }
+    return {gpu_prefix, lin_dt == DType::Q4_G64};
+}
+
+struct DFlash2Cache {
+    struct Layer {
+        WeightSlice in_norm{}, post_norm{};
+        WeightSlice attn_base{}, attn_kproj{};
+        WeightSlice q_proj{}, k_proj{}, v_proj{}, o_proj{}, q_norm{}, k_norm{};
+        WeightSlice mlp_base{}, mlp_kproj{};
+        WeightSlice gate_proj{}, up_proj{}, down_proj{};
+    };
+    WeightSlice fc{}, hidden_norm{}, norm{}, hidden_proj{};
+    std::array<Layer, dflash2_num_layers> layers{};
+    const Half* pred_cb_cpu = nullptr;
+    const Half* succ_cb_cpu = nullptr;
+    std::array<float, H> mask_embed{};
+    std::uint64_t gpu_prefix_bytes = 0;
+    bool is_q4 = false;
+    bool loaded = false;
+
+    void resolve(const Q4M5File& df, BufferHandle gpu_buf, std::uint64_t gpu_prefix, bool q4_flag) {
+        const auto get = [&](std::string_view name) -> WeightSlice {
+            const auto& e = df.entry(name);
+            return {{gpu_buf, e.offset, e.byte_size}, e.dtype};
+        };
+        fc = get("fc.weight");
+        hidden_norm = get("hidden_norm.weight");
+        norm = get("norm.weight");
+        hidden_proj = get("candidate_selector.hidden_projection.weight");
+        for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            auto& L = layers[l];
+            L.in_norm = get(p + "input_layernorm.weight");
+            L.post_norm = get(p + "post_attention_layernorm.weight");
+            L.attn_base = get(p + "attention_conv.base_kernel");
+            L.attn_kproj = get(p + "attention_conv.kernel_projection.weight");
+            L.q_proj = get(p + "self_attn.q_proj.weight");
+            L.k_proj = get(p + "self_attn.k_proj.weight");
+            L.v_proj = get(p + "self_attn.v_proj.weight");
+            L.o_proj = get(p + "self_attn.o_proj.weight");
+            L.q_norm = get(p + "self_attn.q_norm.weight");
+            L.k_norm = get(p + "self_attn.k_norm.weight");
+            L.mlp_base = get(p + "mlp_conv.base_kernel");
+            L.mlp_kproj = get(p + "mlp_conv.kernel_projection.weight");
+            L.gate_proj = get(p + "mlp.gate_proj.weight");
+            L.up_proj = get(p + "mlp.up_proj.weight");
+            L.down_proj = get(p + "mlp.down_proj.weight");
+        }
+        pred_cb_cpu = reinterpret_cast<const Half*>(df.address(df.entry("candidate_selector.predecessor_codebook").offset));
+        succ_cb_cpu = reinterpret_cast<const Half*>(df.address(df.entry("candidate_selector.successor_codebook").offset));
+        gpu_prefix_bytes = gpu_prefix;
+        is_q4 = q4_flag;
+        loaded = true;
+    }
+};
+
 struct Sequence {
     explicit Sequence(Metal4Runtime& rt) : arena(rt), mtp_arena(rt, false, ResidencyGroup::mtp) {}
     Arena arena;
@@ -2041,6 +2319,13 @@ struct Sequence {
     BufferSlice last_trunk_h{};
     std::uint32_t mtp_pos = 0;
     bool has_last_trunk_h = false;
+    // Optional DFlash2 5-layer fixed 2048-slot sliding-window FP32 KV cache (20 MiB total regardless of 128K!)
+    // + pending target hidden taps [<=max_spec_m, 5*H]. Invariant: dflash2_kv_pos + dflash2_pending_count == tokens.size().
+    std::array<BufferSlice, dflash2_num_layers> dflash2_k_cache{};
+    std::array<BufferSlice, dflash2_num_layers> dflash2_v_cache{};
+    BufferSlice dflash2_pending_taps{};
+    std::uint32_t dflash2_kv_pos = 0;
+    std::uint32_t dflash2_pending_count = 0;
     std::vector<TokenId> tokens;
     bool valid = true;
 };
@@ -2051,6 +2336,9 @@ struct PrefixCheckpoint {
     std::uint32_t mtp_pos = 0;
     bool has_last_trunk_h = false;
     bool has_mtp_state = false;
+    std::uint32_t dflash2_kv_pos = 0;
+    std::uint32_t dflash2_pending_count = 0;
+    bool has_dflash2_state = false;
     bool valid = false;
 };
 
@@ -2059,10 +2347,12 @@ std::uint64_t bytes_for_weights(SyntheticMode mode);
 void check_weight_budget(const Metal4Runtime& rt, std::uint64_t base_weights, const EngineOptions& opts,
                          std::uint64_t engram_row_stride = format::engram_row_q4_g64_bytes,
                          std::uint64_t base_extra_bytes = 0, bool with_mtp = false,
-                         std::uint64_t mtp_weights = 0, std::uint64_t mtp_extra_bytes = 0) {
+                         std::uint64_t mtp_weights = 0, std::uint64_t mtp_extra_bytes = 0,
+                         bool with_dflash2 = false, std::uint64_t dflash2_gpu_bytes = 0) {
     // Dual per-command-buffer MTLResidencySet accounting: check residency_base and
-    // residency_mtp independently against recommendedMaxWorkingSetSize since base and MTP
-    // command buffers never wire both sets simultaneously.
+    // residency_mtp independently against recommendedMaxWorkingSetSize since base and draft
+    // command buffers never wire both sets simultaneously when unified residency is off.
+    const bool has_spec = with_mtp || with_dflash2;
     const auto context = opts.max_context_tokens;
     constexpr auto full_layers = num_hidden_layers / full_attention_interval;
     const auto single_qsa_kv =
@@ -2072,16 +2362,16 @@ void check_weight_budget(const Metal4Runtime& rt, std::uint64_t base_weights, co
     const auto base_kv_and_index = std::uint64_t{full_layers} * single_qsa_kv;
     const auto recurrent = std::uint64_t{num_hidden_layers - full_layers} *
         (DQKV * C * sizeof(Half) + DH * DKD * DVD * sizeof(float));
-    const auto spec_state_est = with_mtp
-        ? (std::uint64_t{num_hidden_layers - full_layers} * (DH * DKD * DVD * sizeof(float) + (320ull << 10)) + (16ull << 20))
+    const auto spec_state_est = has_spec
+        ? (std::uint64_t{num_hidden_layers - full_layers} * (DH * DKD * DVD * sizeof(float) + (512ull << 10)) + (16ull << 20))
         : 0ull;
-    const auto ple_history = std::uint64_t{SH} * ple_conv_history * sizeof(float) * (with_mtp ? 2u : 1u);
+    const auto ple_history = std::uint64_t{SH} * ple_conv_history * sizeof(float) * (has_spec ? 2u : 1u);
     const auto engram_slots = std::uint64_t{opts.engram.slot_count} * opts.engram.tokens_per_slot *
                               ngram_heads * engram_row_stride;
     const auto decode_work_est = std::uint64_t{4} << 20; // Fused decode plan + legacy scratch
     const auto prefill_mpp_est = (opts.prefill_chunk_tokens >= 32u && rt.device_info().supports_mpp_matmul)
-        ? (36ull << 20) : 0ull;
-    const auto prefill_work_est = std::uint64_t{opts.prefill_chunk_tokens} * (320ull << 10) + (4ull << 20) + prefill_mpp_est;
+        ? (40ull << 20) : 0ull;
+    const auto prefill_work_est = std::uint64_t{opts.prefill_chunk_tokens} * (450ull << 10) + (8ull << 20) + prefill_mpp_est;
     const auto constant_arenas = std::uint64_t{std::max<std::uint32_t>(opts.runtime.max_in_flight, 1u)} * (512ull << 10)
                                  + (1ull << 20);
     // prefill() always resets sequence/spec_plan before allocating prefill_work, so prefill and
@@ -2091,18 +2381,21 @@ void check_weight_budget(const Metal4Runtime& rt, std::uint64_t base_weights, co
     const auto budget = rt.device_info().recommended_working_set_bytes;
     if (budget && base_total > budget)
         throw std::runtime_error("GPU base weights and sequence caches exceed the recommended Metal working set; reduce context or use a larger-memory Mac");
-    if (with_mtp) {
-        const auto mtp_plan_est = std::uint64_t{16} << 20;
-        const auto mtp_total = mtp_weights + mtp_extra_bytes + single_qsa_kv + mtp_plan_est + constant_arenas;
+    if (has_spec) {
+        const auto mtp_plan_est = with_mtp ? (16ull << 20) : 0ull;
+        const auto df2_kv_and_plan = with_dflash2 ? (28ull << 20) : 0ull;
+        const auto mtp_total = (with_mtp ? (mtp_weights + mtp_extra_bytes + single_qsa_kv) : mtp_weights) +
+                               mtp_plan_est + dflash2_gpu_bytes + df2_kv_and_plan + constant_arenas;
         if (budget && mtp_total > budget)
-            throw std::runtime_error("GPU MTP weights and sequence cache exceed the recommended Metal working set; reduce context or use a larger-memory Mac");
+            throw std::runtime_error("GPU draft (MTP/DFlash2) weights and cache exceed the recommended Metal working set; reduce context or use a larger-memory Mac");
     }
 }
 
 bool can_use_unified_residency(const Metal4Runtime& rt, std::uint64_t base_weights, const EngineOptions& opts,
                                std::uint64_t engram_row_stride, std::uint64_t base_extra_bytes,
-                               bool with_mtp, std::uint64_t mtp_only_weights, std::uint64_t mtp_extra_bytes) {
-    if (!with_mtp) return true;
+                               bool with_mtp, std::uint64_t mtp_only_weights, std::uint64_t mtp_extra_bytes,
+                               bool with_dflash2 = false, std::uint64_t dflash2_gpu_bytes = 0) {
+    if (!with_mtp && !with_dflash2) return true;
     const auto budget = rt.device_info().recommended_working_set_bytes;
     if (!budget) return true;
     const auto context = opts.max_context_tokens;
@@ -2111,22 +2404,24 @@ bool can_use_unified_residency(const Metal4Runtime& rt, std::uint64_t base_weigh
         std::uint64_t{context} * 2 * qsa_kv_bytes_per_token(opts.q4_kv_cache) +
         sizeof(Half) * (std::uint64_t{ceil_div(context, indexer_compress_ratio)} * indexer_head_dim +
                         std::uint64_t{indexer_compress_ratio} * qsa_raw_slot_elems);
-    const auto total_kv_and_index = std::uint64_t{full_layers + 1} * single_qsa_kv;
+    const auto total_kv_and_index = std::uint64_t{full_layers + (with_mtp ? 1u : 0u)} * single_qsa_kv;
+    const auto df2_kv_and_plan = with_dflash2 ? (28ull << 20) : 0ull;
     const auto recurrent = std::uint64_t{num_hidden_layers - full_layers} *
         (DQKV * C * sizeof(Half) + DH * DKD * DVD * sizeof(float));
-    // Accurate spec_state + SpecVerifyPlan + ICB footprint (~77 MB; does not coexist with prefill_work).
+    // Accurate spec_state + SpecVerifyPlan + ICB footprint (~84 MB at M=8; does not coexist with prefill_work).
     const auto spec_state_est = std::uint64_t{num_hidden_layers - full_layers} *
-        (DH * DKD * DVD * sizeof(float) + (320ull << 10)) + (4ull << 20);
+        (DH * DKD * DVD * sizeof(float) + (512ull << 10)) + (8ull << 20);
     const auto prefill_mpp_est = (opts.prefill_chunk_tokens >= 32u && rt.device_info().supports_mpp_matmul)
-        ? (36ull << 20) : 0ull;
-    const auto prefill_work_est = std::uint64_t{opts.prefill_chunk_tokens} * (320ull << 10) + (4ull << 20) + prefill_mpp_est;
+        ? (40ull << 20) : 0ull;
+    const auto prefill_work_est = std::uint64_t{opts.prefill_chunk_tokens} * (450ull << 10) + (8ull << 20) + prefill_mpp_est;
     const auto ple_history = std::uint64_t{SH} * ple_conv_history * sizeof(float) * 2u;
     const auto engram_slots = std::uint64_t{opts.engram.slot_count} * opts.engram.tokens_per_slot *
                               ngram_heads * engram_row_stride;
-    const auto plans_and_constants = (3ull << 20) + (2ull << 20) +
+    const auto plans_and_constants = (3ull << 20) + (with_mtp ? (2ull << 20) : 0ull) +
         std::uint64_t{std::max<std::uint32_t>(opts.runtime.max_in_flight, 1u)} * (512ull << 10) + (1ull << 20);
     constexpr std::uint64_t safety_margin = 10'000'000ull; // 10 MB margin under working set limit
     const auto unified_total = base_weights + base_extra_bytes + mtp_only_weights + mtp_extra_bytes +
+                               dflash2_gpu_bytes + df2_kv_and_plan +
                                total_kv_and_index + recurrent + std::max(prefill_work_est, spec_state_est) +
                                ple_history + engram_slots + plans_and_constants + safety_margin;
     return unified_total <= budget;
@@ -2235,6 +2530,7 @@ struct FusedDecodePlan {
     // Persistent LM Head + Safe Argmax scratch:
     BufferSlice lm_partial_vals{}, lm_partial_idxs{}, lm_partial_has_nan{}, argmax_out{};
     BufferSlice full_logits{};
+    BufferSlice dflash2_taps{};
 
     // Indexed by DeltaNet ping-pong bank (0 = eager baseline, 1 = lazy after speculative verify).
     std::array<ReusableBatchHandle, 2> batch_a{};
@@ -2296,7 +2592,29 @@ struct MtpPlan {
     }
 };
 
-// Persistent batched M=2..5 speculative verify scratch & lazily cached reusable ICBs (Part C).
+// Compact persistent DFlash2 5-layer parallel block-drafting scratch (MAX_C=8, MAX_L=8 -> ~1.7 MiB GPU!).
+struct DFlash2Plan {
+    static constexpr std::uint32_t splitkv_parts = 8;
+    static constexpr std::uint32_t topk_groups_full = 512;
+    static constexpr std::uint32_t topk_groups_shortlist = 128;
+
+    Arena arena;
+    BufferSlice target_proj{};
+    BufferSlice h_buf{}, h_norm{}, h_conv{}, dyn_buf{};
+    BufferSlice q_buf{}, k_ctx{}, v_ctx{}, k_noise_f32{}, v_noise_f32{}, k_noise{}, v_noise{};
+    BufferSlice attn_out{}, attn_partial_o{}, attn_partial_ml{};
+    BufferSlice o_out{}, mlp_inter{}, mlp_down{}, out_norm{}, proj_h{};
+    BufferSlice topk_partial_vals{}, topk_partial_ids{}, topk_out_vals{}, topk_out_ids{};
+    BufferSlice dummy{};
+    BufferSlice shortlist_ids{};
+    std::uint32_t shortlist_capacity = 0;
+    std::uint32_t shortlist_len = 0;
+    bool shortlist_valid = false;
+
+    explicit DFlash2Plan(Metal4Runtime& rt) : arena(rt, false, ResidencyGroup::mtp) {}
+};
+
+// Persistent batched M=2..8 speculative verify scratch & lazily cached reusable ICBs (Parts C & E).
 struct SpecVerifyPlan {
     static constexpr std::uint32_t qsa_partitions = 8;
     static constexpr std::uint32_t lm_groups = 512;
@@ -2331,8 +2649,9 @@ struct SpecVerifyPlan {
     // Batched LM Head + NaN-safe Argmax scratch:
     BufferSlice lm_partial_vals{}, lm_partial_idxs{}, lm_partial_has_nan{}, argmax_out{};
     BufferSlice full_logits{};
+    BufferSlice dflash2_taps{};
 
-    // Indexed by [M - 2][state_bank] for M in 2..5 and state_bank in 0..1.
+    // Indexed by [M - 2][state_bank] for M in 2..8 and state_bank in 0..1.
     std::array<std::array<BatchSlot, 2>, max_spec_m - 1> slots{};
 
     explicit SpecVerifyPlan(Metal4Runtime& rt) : arena(rt) {}
@@ -2512,12 +2831,18 @@ void encode_fused_batch_a(Metal4Runtime& rt, const ModelCache& model_cache, cons
     encode_fused_moe(rt, pipes, plan, layer0.moe, norm_topk, interleaved_gate_up, false, 0u, end_barrier, on_stage);
 }
 
+void encode_scatter_tap(Metal4Runtime& rt, const PipelineCache& pipes, BufferSlice mixed, BufferSlice taps,
+                        std::uint32_t rows, std::uint32_t tap_idx) {
+    const std::array<std::uint32_t, 4> p{rows, H, static_cast<std::uint32_t>(dflash2_tap_layers.size()), tap_idx};
+    launch(rt, pipes.get<scatter_tap>(), p, {rows * (H / 4u)}, tg256, threads, {mixed, taps}, false);
+}
+
 template<class StageFn>
 void encode_fused_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const Sequence& seq,
                           const FusedDecodePlan& plan, BufferSlice engram_staged, DType engram_row_format,
                           std::uint32_t state_bank, std::uint32_t max_context, bool norm_topk,
                           bool interleaved_gate_up, bool include_qsa_topk, bool q4_kv, bool want_full_logits,
-                          StageFn&& on_stage) {
+                          bool capture_dflash2, StageFn&& on_stage) {
     const auto& pipes = model_cache.pipes;
     // Layer 1 PLE (C6(a)): FP32-native Engram injection, emits fresh stream_sq[0] directly.
     const auto token_bytes = static_cast<std::uint32_t>(engram_staged.size_bytes);
@@ -2537,6 +2862,11 @@ void encode_fused_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, cons
         const auto& layer = model_cache.layers[l];
         const auto& state = seq.layers[l];
         encode_fused_hc(rt, pipes, plan, layer.attn_mix, true, 0u, on_stage);
+        if (capture_dflash2) {
+            if (const int tap = dflash2_tap_index(l); tap >= 0) {
+                encode_scatter_tap(rt, pipes, plan.mixed, plan.dflash2_taps, 1u, static_cast<std::uint32_t>(tap));
+            }
+        }
         if (layer_types[l] == LayerType::linear_attention) {
             encode_fused_deltanet(rt, pipes, plan, layer.delta, state, state_bank, 1u, on_stage);
         } else {
@@ -2746,7 +3076,8 @@ void encode_spec_batch_a(Metal4Runtime& rt, const ModelCache& model_cache, const
 void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const Sequence& seq,
                          const SpecVerifyPlan& plan, BufferSlice engram_staged, DType engram_row_format,
                          std::uint32_t M, std::uint32_t state_bank, std::uint32_t max_context,
-                         bool norm_topk, bool interleaved_gate_up, bool include_qsa_topk, bool q4_kv) {
+                         bool norm_topk, bool interleaved_gate_up, bool include_qsa_topk, bool q4_kv,
+                         bool capture_dflash2) {
     const auto& pipes = model_cache.pipes;
     // Layer 1 PLE (1-based Layer 2): FP32-native batched Engram injection + history snapshot + stream_sq[0].
     const auto token_bytes = static_cast<std::uint32_t>(engram_staged.size_bytes / M);
@@ -2767,6 +3098,11 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
         const auto& layer = model_cache.layers[l];
         const auto& state = seq.layers[l];
         encode_spec_hc(rt, pipes, plan, layer.attn_mix, M, true, 0u);
+        if (capture_dflash2) {
+            if (const int tap = dflash2_tap_index(l); tap >= 0) {
+                encode_scatter_tap(rt, pipes, plan.mixed, plan.dflash2_taps, M, static_cast<std::uint32_t>(tap));
+            }
+        }
         if (layer_types[l] == LayerType::linear_attention) {
             encode_spec_deltanet(rt, pipes, plan, layer.delta, state, M, state_bank, 1u);
         } else {
@@ -2817,6 +3153,166 @@ void encode_spec_rollback(Metal4Runtime& rt, const ModelCache& model_cache, cons
            {seq.ple_history_backup, seq.ple_history, committed_buf}, false);
 }
 
+// Part E: DFlash2 5-layer parallel block-drafting & sliding-window KV fill encoders.
+void encode_df2_linear(Metal4Runtime& rt, const PipelineCache& pipes, bool is_q4,
+                       std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                       BufferSlice in_s, BufferSlice w_s, BufferSlice out_s, bool barrier = true) {
+    if (m > 8u && (k % 64u) == 0u && pipes.has_mpp) {
+        if (is_q4) {
+            launch(rt, pipes.get_mpp<df2_prefill_q4>(), DFlash2LinearParams{m, n, k, 0},
+                   {ceil_div(n, 64u), ceil_div(m, 32u)}, tg128, groups, {in_s, w_s, out_s}, barrier);
+        } else {
+            launch(rt, pipes.get_mpp<df2_prefill_f16>(), DFlash2LinearParams{m, n, k, 0},
+                   {ceil_div(n, 32u), ceil_div(m, 32u)}, tg128, groups, {in_s, w_s, out_s}, barrier);
+        }
+        return;
+    }
+    if (is_q4) {
+        launch(rt, pipes.get_mpp<df2_lin_q4>(), DFlash2LinearParams{m, n, k, 0},
+               {ceil_div(n, 16u), ceil_div(m, 8u)}, tg128, groups, {in_s, w_s, out_s}, barrier);
+    } else {
+        launch(rt, pipes.get<df2_lin_f16>(), DFlash2LinearParams{m, n, k, 0},
+               {ceil_div(n, 16u), ceil_div(m, 8u)}, tg128, groups, {in_s, w_s, out_s}, barrier);
+    }
+}
+
+void encode_dflash2_prefill_kv_chunk(Metal4Runtime& rt, const PipelineCache& pipes, const DFlash2Cache& df2,
+                                     const Sequence& seq, BufferSlice taps_in, BufferSlice target_proj,
+                                     BufferSlice k_ctx, BufferSlice v_ctx, std::uint32_t C,
+                                     std::uint32_t ctx_start_pos, bool barrier_after) {
+    if (!C) return;
+    encode_df2_linear(rt, pipes, df2.is_q4, C, H, dflash2_fc_in_dim, taps_in, df2.fc.slice, target_proj, true);
+    launch(rt, pipes.get<df2_rmsnorm>(), DFlash2NormParams{C, H, 0, 1e-6f}, {C}, tg256, groups,
+           {target_proj, df2.hidden_norm.slice, target_proj});
+    constexpr std::uint32_t kv_dim = dflash2_num_kv_heads * dflash2_head_dim;
+    for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+        const auto& L = df2.layers[l];
+        encode_df2_linear(rt, pipes, df2.is_q4, C, kv_dim, H, target_proj, L.k_proj.slice, k_ctx, false);
+        encode_df2_linear(rt, pipes, df2.is_q4, C, kv_dim, H, target_proj, L.v_proj.slice, v_ctx, true);
+        const bool need_b = (l + 1 < dflash2_num_layers) || barrier_after;
+        launch(rt, pipes.get<df2_kv_rope>(),
+               DFlash2RopeCacheParams{C, dflash2_num_kv_heads, dflash2_head_dim, ctx_start_pos,
+                                      dflash2_sliding_window, 1u, 1e-6f, 1e7f},
+               {ceil_div(C * dflash2_num_kv_heads, 4u)}, tg128, groups,
+               {k_ctx, v_ctx, L.k_norm.slice, seq.dflash2_k_cache[l], seq.dflash2_v_cache[l]}, need_b);
+    }
+}
+
+void encode_dflash2_draft_step(Metal4Runtime& rt, const ModelCache& model_cache, const DFlash2Cache& df2,
+                               const Sequence& seq, const DFlash2Plan& plan, BufferSlice ctx_taps,
+                               std::uint32_t C, std::uint32_t Llen, std::uint32_t ctx_start_pos,
+                               std::uint32_t shortlist_len) {
+    const auto& pipes = model_cache.pipes;
+    const std::uint32_t noise_start_pos = ctx_start_pos + C;
+    const std::uint32_t k_drafts = Llen - 1u;
+    const bool use_splitkv = (DFlash2Plan::splitkv_parts > 1u && noise_start_pos >= 128u);
+    constexpr std::uint32_t kv_dim = dflash2_num_kv_heads * dflash2_head_dim;
+
+    if (C > 0u) {
+        encode_df2_linear(rt, pipes, df2.is_q4, C, H, dflash2_fc_in_dim, ctx_taps, df2.fc.slice, plan.target_proj, true);
+        launch(rt, pipes.get<df2_rmsnorm>(), DFlash2NormParams{C, H, 0, 1e-6f}, {C}, tg256, groups,
+               {plan.target_proj, df2.hidden_norm.slice, plan.target_proj});
+    }
+
+    for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+        const auto& L = df2.layers[l];
+        // Attention pre-norm + dynconv prepare
+        launch(rt, pipes.get<df2_rmsnorm>(), DFlash2NormParams{Llen, H, 0, 1e-6f}, {Llen}, tg256, groups,
+               {plan.h_buf, L.in_norm.slice, plan.h_norm});
+        encode_df2_linear(rt, pipes, df2.is_q4, Llen, dflash2_conv_proj_out, H,
+                          plan.h_norm, L.attn_kproj.slice, plan.dyn_buf, true);
+        launch(rt, pipes.get<df2_dynconv>(), DFlash2DynConvParams{Llen, H, dflash2_conv_group_size, 0u},
+               {2u, Llen}, tg256, groups, {plan.h_norm, plan.dyn_buf, L.attn_base.slice, plan.h_buf, plan.h_conv});
+
+        // Q/K/V projections (independent -> single barrier after all!)
+        encode_df2_linear(rt, pipes, df2.is_q4, Llen, H, H, plan.h_conv, L.q_proj.slice, plan.q_buf, false);
+        if (C > 0u) {
+            encode_df2_linear(rt, pipes, df2.is_q4, C, kv_dim, H, plan.target_proj, L.k_proj.slice, plan.k_ctx, false);
+            encode_df2_linear(rt, pipes, df2.is_q4, C, kv_dim, H, plan.target_proj, L.v_proj.slice, plan.v_ctx, false);
+        }
+        encode_df2_linear(rt, pipes, df2.is_q4, Llen, kv_dim, H, plan.h_conv, L.k_proj.slice, plan.k_noise_f32, false);
+        encode_df2_linear(rt, pipes, df2.is_q4, Llen, kv_dim, H, plan.h_conv, L.v_proj.slice, plan.v_noise_f32, true);
+
+        // Q/K norm + RoPE + KV cache/noise write (independent -> 1 barrier!)
+        launch(rt, pipes.get<df2_q_rope>(),
+               DFlash2RopeCacheParams{Llen, dflash2_num_q_heads, dflash2_head_dim, noise_start_pos, 0u, 0u, 1e-6f, 1e7f},
+               {ceil_div(Llen * dflash2_num_q_heads, 4u)}, tg128, groups,
+               {plan.q_buf, L.q_norm.slice, plan.q_buf}, false);
+        if (C > 0u) {
+            launch(rt, pipes.get<df2_kv_rope>(),
+                   DFlash2RopeCacheParams{C, dflash2_num_kv_heads, dflash2_head_dim, ctx_start_pos,
+                                          dflash2_sliding_window, 1u, 1e-6f, 1e7f},
+                   {ceil_div(C * dflash2_num_kv_heads, 4u)}, tg128, groups,
+                   {plan.k_ctx, plan.v_ctx, L.k_norm.slice, seq.dflash2_k_cache[l], seq.dflash2_v_cache[l]}, false);
+        }
+        launch(rt, pipes.get<df2_kv_rope>(),
+               DFlash2RopeCacheParams{Llen, dflash2_num_kv_heads, dflash2_head_dim, noise_start_pos, 0u, 0u, 1e-6f, 1e7f},
+               {ceil_div(Llen * dflash2_num_kv_heads, 4u)}, tg128, groups,
+               {plan.k_noise_f32, plan.v_noise_f32, L.k_norm.slice, plan.k_noise, plan.v_noise}, true);
+
+        // Sliding-window causal GQA attention (Split-KV for noise_start_pos >= 128, single-dispatch for short ctx!)
+        const DFlash2AttnParams ap{Llen, dflash2_num_q_heads, dflash2_num_kv_heads, dflash2_head_dim,
+                                   noise_start_pos, dflash2_sliding_window, dflash2_sliding_window, 1u};
+        if (use_splitkv) {
+            launch(rt, pipes.get<df2_attn_splitkv>(), ap, {dflash2_num_kv_heads, ceil_div(Llen, 4u), DFlash2Plan::splitkv_parts},
+                   tg256, groups,
+                   {plan.q_buf, seq.dflash2_k_cache[l], seq.dflash2_v_cache[l], plan.k_noise, plan.v_noise,
+                    plan.attn_partial_o, plan.attn_partial_ml}, true);
+            const auto p_const = constant(rt, DFlash2Plan::splitkv_parts);
+            launch(rt, pipes.get<df2_attn_combine>(), ap, {4u, Llen}, tg128, groups,
+                   {plan.attn_partial_o, plan.attn_partial_ml, p_const, plan.attn_out}, true);
+        } else {
+            launch(rt, pipes.get<df2_attn>(), ap, {dflash2_num_kv_heads, Llen}, tg256, groups,
+                   {plan.q_buf, seq.dflash2_k_cache[l], seq.dflash2_v_cache[l], plan.k_noise, plan.v_noise, plan.attn_out}, true);
+        }
+
+        // o_proj + attn dynconv finish + residual add
+        encode_df2_linear(rt, pipes, df2.is_q4, Llen, H, H, plan.attn_out, L.o_proj.slice, plan.o_out, true);
+        launch(rt, pipes.get<df2_dynconv>(),
+               DFlash2DynConvParams{Llen, H, dflash2_conv_group_size, df2_conv_stage1 | df2_conv_add_residual},
+               {2u, Llen}, tg256, groups, {plan.o_out, plan.dyn_buf, L.attn_base.slice, plan.h_buf, plan.h_buf});
+
+        // MLP pre-norm + dynconv prepare
+        launch(rt, pipes.get<df2_rmsnorm>(), DFlash2NormParams{Llen, H, 0, 1e-6f}, {Llen}, tg256, groups,
+               {plan.h_buf, L.post_norm.slice, plan.h_norm});
+        encode_df2_linear(rt, pipes, df2.is_q4, Llen, dflash2_conv_proj_out, H,
+                          plan.h_norm, L.mlp_kproj.slice, plan.dyn_buf, true);
+        launch(rt, pipes.get<df2_dynconv>(), DFlash2DynConvParams{Llen, H, dflash2_conv_group_size, 0u},
+               {2u, Llen}, tg256, groups, {plan.h_norm, plan.dyn_buf, L.mlp_base.slice, plan.h_buf, plan.h_conv});
+
+        // Fused SwiGLU gate+up + down + mlp dynconv finish + residual add
+        if (df2.is_q4) {
+            launch(rt, pipes.get_mpp<df2_mlp_q4>(), DFlash2LinearParams{Llen, dflash2_intermediate_size, H, 0},
+                   {ceil_div(dflash2_intermediate_size, 32u), ceil_div(Llen, 8u)}, tg128, groups,
+                   {plan.h_conv, L.gate_proj.slice, L.up_proj.slice, plan.mlp_inter});
+        } else {
+            launch(rt, pipes.get<df2_mlp_f16>(), DFlash2LinearParams{Llen, dflash2_intermediate_size, H, 0},
+                   {ceil_div(dflash2_intermediate_size, 8u), ceil_div(Llen, 8u)}, tg128, groups,
+                   {plan.h_conv, L.gate_proj.slice, L.up_proj.slice, plan.mlp_inter});
+        }
+        encode_df2_linear(rt, pipes, df2.is_q4, Llen, H, dflash2_intermediate_size,
+                          plan.mlp_inter, L.down_proj.slice, plan.mlp_down, true);
+        launch(rt, pipes.get<df2_dynconv>(),
+               DFlash2DynConvParams{Llen, H, dflash2_conv_group_size, df2_conv_stage1 | df2_conv_add_residual},
+               {2u, Llen}, tg256, groups, {plan.mlp_down, plan.dyn_buf, L.mlp_base.slice, plan.h_buf, plan.h_buf});
+    }
+
+    // Final norm -> parallel CandidateSelector hidden_projection & shared LM Head Top-16 (disjoint outputs -> 0 barrier between them!)
+    launch(rt, pipes.get<df2_rmsnorm>(), DFlash2NormParams{Llen, H, 0, 1e-6f}, {Llen}, tg256, groups,
+           {plan.h_buf, df2.norm.slice, plan.out_norm});
+    launch(rt, pipes.get<df2_sel_proj>(), DFlash2LinearParams{k_drafts, dflash2_selector_rank, H, 1u},
+           {ceil_div(dflash2_selector_rank, 16u), 1u}, tg128, groups,
+           {plan.out_norm, df2.hidden_proj.slice, plan.proj_h}, false);
+    const bool use_sl = (shortlist_len > 0u && shortlist_len < V);
+    const std::uint32_t num_tgs = use_sl ? DFlash2Plan::topk_groups_shortlist : DFlash2Plan::topk_groups_full;
+    const DFlash2TopKParams tp{k_drafts, H, V, 1u, use_sl ? shortlist_len : 0u, num_tgs, 0u, 0u};
+    launch(rt, pipes.get<df2_topk16_s1>(), tp, {num_tgs}, tg256, groups,
+           {plan.out_norm, model_cache.lm_head.slice, use_sl ? plan.shortlist_ids : plan.dummy,
+            plan.topk_partial_vals, plan.topk_partial_ids}, true);
+    launch(rt, pipes.get<df2_topk16_s2>(), tp, {k_drafts}, tg256, groups,
+           {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_out_vals, plan.topk_out_ids}, false);
+}
+
 } // namespace
 
 struct Qwen4Engine::Impl {
@@ -2841,11 +3337,13 @@ struct Qwen4Engine::Impl {
     // before these mappings are destroyed (reverse member declaration order).
     std::unique_ptr<Q4M5File> checkpoint;
     std::unique_ptr<Q4M5File> mtp_checkpoint;
+    std::unique_ptr<Q4M5File> dflash2_checkpoint;
     Metal4Runtime rt;
     Arena weights, mtp_weights, shared_weights, decode_work, decode_staging;
     std::vector<BufferHandle> wrapped_weights;
     ModelCache model_cache{};
     MtpCache mtp_cache{};
+    DFlash2Cache dflash2_cache{};
     std::unique_ptr<engram::EngramStreamer> streamer;
     BufferSlice engram_slot0{};
     EventHandle engram_event{};
@@ -2854,6 +3352,7 @@ struct Qwen4Engine::Impl {
     std::array<PrefixCheckpoint, 2> prefix_checkpoints{};
     std::unique_ptr<FusedDecodePlan> fused_plan;
     std::unique_ptr<MtpPlan> mtp_plan;
+    std::unique_ptr<DFlash2Plan> dflash2_plan;
     std::unique_ptr<SpecVerifyPlan> spec_plan;
     bool norm_topk = true;
     bool interleaved_gate_up = false;
@@ -2864,11 +3363,12 @@ struct Qwen4Engine::Impl {
         loaded = false;
         // Release reusable batches FIRST before releasing any bound sequence/streamer/weight buffers!
         spec_plan.reset();
+        dflash2_plan.reset();
         mtp_plan.reset();
         fused_plan.reset();
         engram_slot0 = {};
         for (auto& cp : prefix_checkpoints) cp = {};
-        sequence.reset(); streamer.reset(); mtp_cache = {}; model_cache = {};
+        sequence.reset(); streamer.reset(); dflash2_cache = {}; mtp_cache = {}; model_cache = {};
         decode_staging.clear(); decode_work.clear();
         shared_weights.clear(); mtp_weights.clear(); weights.clear();
         while (!wrapped_weights.empty()) {
@@ -2880,6 +3380,7 @@ struct Qwen4Engine::Impl {
         last_residency_base_bytes = rt.residency_bytes(ResidencyGroup::base);
         last_residency_mtp_bytes = rt.residency_bytes(ResidencyGroup::mtp);
         last_residency_shared_bytes = rt.residency_bytes(ResidencyGroup::shared);
+        dflash2_checkpoint.reset();
         mtp_checkpoint.reset();
         checkpoint.reset();
         interleaved_gate_up = false;
@@ -2937,6 +3438,7 @@ struct Qwen4Engine::Impl {
         plan->lm_partial_idxs = mem.elements<std::uint32_t>(FusedDecodePlan::lm_groups);
         plan->lm_partial_has_nan = mem.elements<std::uint32_t>(FusedDecodePlan::lm_groups);
         plan->argmax_out = mem.elements<std::uint32_t>(2);
+        if (dflash2_cache.loaded) plan->dflash2_taps = mem.elements(dflash2_fc_in_dim);
 
         const auto row_format = streamer ? streamer->header().row_format : DType::Q4_BLOCK32;
         const auto no_stage = [](Stage) {};
@@ -2948,7 +3450,7 @@ struct Qwen4Engine::Impl {
             rt.begin_reusable_batch("Qwen4 Batch B (Layers 1..39 + LM)");
             encode_fused_batch_b(rt, model_cache, *sequence, *plan, plan->engram_slice, row_format, 0u,
                                  options.max_context_tokens, norm_topk, interleaved_gate_up, false,
-                                 options.q4_kv_cache, false, no_stage);
+                                 options.q4_kv_cache, false, dflash2_cache.loaded, no_stage);
             plan->batch_b[0] = rt.finish_reusable_batch();
             plan->valid = true;
         } catch (...) {
@@ -3079,6 +3581,153 @@ struct Qwen4Engine::Impl {
         return timing.gpu_ms;
     }
 
+    void ensure_dflash2_plan() {
+        if (dflash2_plan || !dflash2_cache.loaded || !sequence) return;
+        auto plan = std::make_unique<DFlash2Plan>(rt);
+        auto& mem = plan->arena;
+        constexpr std::uint64_t max_c = max_spec_m;
+        constexpr std::uint64_t max_l = dflash2_block_size;
+        constexpr std::uint64_t kv_dim = dflash2_num_kv_heads * dflash2_head_dim;
+        constexpr std::uint64_t max_k_drafts = dflash2_block_size - 1u;
+        plan->target_proj = mem.elements(max_c * H);
+        plan->h_buf = mem.elements(max_l * H);
+        plan->h_norm = mem.elements(max_l * H);
+        plan->h_conv = mem.elements(max_l * H);
+        plan->dyn_buf = mem.elements(max_l * dflash2_conv_proj_out);
+        plan->q_buf = mem.elements(max_l * dflash2_num_q_heads * dflash2_head_dim);
+        plan->k_ctx = mem.elements(max_c * kv_dim);
+        plan->v_ctx = mem.elements(max_c * kv_dim);
+        plan->k_noise_f32 = mem.elements(max_l * kv_dim);
+        plan->v_noise_f32 = mem.elements(max_l * kv_dim);
+        plan->k_noise = mem.elements(max_l * kv_dim);
+        plan->v_noise = mem.elements(max_l * kv_dim);
+        plan->attn_out = mem.elements(max_l * dflash2_num_q_heads * dflash2_head_dim);
+        plan->attn_partial_o = mem.elements(
+            std::uint64_t{DFlash2Plan::splitkv_parts} * max_l * dflash2_num_q_heads * dflash2_head_dim);
+        plan->attn_partial_ml = mem.elements(
+            std::uint64_t{DFlash2Plan::splitkv_parts} * max_l * dflash2_num_q_heads * 2u);
+        plan->o_out = mem.elements(max_l * H);
+        plan->mlp_inter = mem.elements(max_l * dflash2_intermediate_size);
+        plan->mlp_down = mem.elements(max_l * H);
+        plan->out_norm = mem.elements(max_l * H);
+        plan->proj_h = mem.elements(max_k_drafts * dflash2_selector_rank);
+        plan->topk_partial_vals = mem.elements(
+            std::uint64_t{DFlash2Plan::topk_groups_full} * max_k_drafts * dflash2_selector_top_k);
+        plan->topk_partial_ids = mem.elements<std::uint32_t>(
+            std::uint64_t{DFlash2Plan::topk_groups_full} * max_k_drafts * dflash2_selector_top_k);
+        plan->topk_out_vals = mem.elements(max_k_drafts * dflash2_selector_top_k);
+        plan->topk_out_ids = mem.elements<std::uint32_t>(max_k_drafts * dflash2_selector_top_k);
+        plan->dummy = mem.take(16, "DFlash2 dummy", true);
+        dflash2_plan = std::move(plan);
+    }
+
+    void ensure_dflash2_shortlist(std::uint32_t requested_size) {
+        ensure_dflash2_plan();
+        auto& dp = *dflash2_plan;
+        const std::uint32_t target = (requested_size == 0 || requested_size >= V) ? 0u : requested_size;
+        if (target == 0u) {
+            dp.shortlist_len = 0;
+            dp.shortlist_valid = true;
+            return;
+        }
+        if (dp.shortlist_valid && dp.shortlist_len == target) return;
+        if (target > dp.shortlist_capacity) {
+            dp.shortlist_ids = dp.arena.elements<std::uint32_t>(target);
+            dp.shortlist_capacity = target;
+        }
+        std::vector<std::uint32_t> ids;
+        ids.reserve(target);
+        std::vector<std::uint8_t> seen(V, 0);
+        const auto add_id = [&](std::uint32_t id) {
+            if (id < V && !seen[id] && ids.size() < target) {
+                seen[id] = 1;
+                ids.push_back(id);
+            }
+        };
+        add_id(eos_token_id);
+        add_id(248046u);
+        if (sequence) {
+            for (const TokenId tok : sequence->tokens) add_id(tok);
+        }
+        for (std::uint32_t id = 0; id < V && ids.size() < target; ++id) add_id(id);
+        std::memcpy(mapped<std::uint32_t>(rt, dp.shortlist_ids), ids.data(), ids.size() * sizeof(std::uint32_t));
+        dp.shortlist_len = target;
+        dp.shortlist_valid = true;
+    }
+
+    std::optional<double> fill_dflash2_kv(BufferSlice taps_src, std::uint32_t count, std::uint32_t start_pos,
+                                          bool src_in_mtp_group = false) {
+        if (!dflash2_cache.loaded || !sequence || count == 0u) return 0.0;
+        ensure_dflash2_plan();
+        auto& s = *sequence;
+        auto& dp = *dflash2_plan;
+        const bool can_read_directly = src_in_mtp_group || rt.unified_residency();
+        if (count <= max_spec_m && can_read_directly) {
+            Batch batch(rt, "DFlash2 KV fill (small)", ResidencyGroup::mtp);
+            encode_dflash2_prefill_kv_chunk(rt, model_cache.pipes, dflash2_cache, s,
+                                            taps_src, dp.target_proj, dp.k_ctx, dp.v_ctx,
+                                            count, start_pos, false);
+            return batch.finish().gpu_ms;
+        }
+        constexpr std::uint32_t max_chunk = 512u;
+        constexpr std::uint64_t kv_dim = dflash2_num_kv_heads * dflash2_head_dim;
+        const std::uint32_t chunk_cap = std::min(count, max_chunk);
+        Arena tmp(rt, false, ResidencyGroup::mtp);
+        const auto target_proj = tmp.elements(std::uint64_t{chunk_cap} * H);
+        const auto k_ctx = tmp.elements(std::uint64_t{chunk_cap} * kv_dim);
+        const auto v_ctx = tmp.elements(std::uint64_t{chunk_cap} * kv_dim);
+        BufferSlice taps_copy{};
+        if (!can_read_directly) taps_copy = tmp.elements(std::uint64_t{chunk_cap} * dflash2_fc_in_dim);
+        double total_gpu = 0.0;
+        bool has_gpu = true;
+        for (std::uint32_t off = 0; off < count; off += chunk_cap) {
+            const std::uint32_t c = std::min(chunk_cap, count - off);
+            const auto row_bytes = std::uint64_t{c} * dflash2_fc_in_dim * sizeof(float);
+            const auto src_sub = sub_slice(taps_src, std::uint64_t{off} * dflash2_fc_in_dim * sizeof(float), row_bytes);
+            BufferSlice in_slice = src_sub;
+            if (!can_read_directly) {
+                std::memcpy(mapped<float>(rt, taps_copy), mapped<const float>(rt, src_sub), row_bytes);
+                in_slice = sub_slice(taps_copy, 0, row_bytes);
+            }
+            Batch batch(rt, "DFlash2 KV prefill chunk", ResidencyGroup::mtp);
+            encode_dflash2_prefill_kv_chunk(rt, model_cache.pipes, dflash2_cache, s,
+                                            in_slice, target_proj, k_ctx, v_ctx,
+                                            c, start_pos + off, false);
+            const auto t = batch.finish();
+            if (t.gpu_ms) total_gpu += *t.gpu_ms;
+            else has_gpu = false;
+        }
+        return has_gpu ? std::optional<double>(total_gpu) : std::nullopt;
+    }
+
+    std::optional<double> append_dflash2_pending_taps(BufferSlice taps_src, std::uint32_t count) {
+        if (!dflash2_cache.loaded || !sequence || count == 0u) return 0.0;
+        auto& s = *sequence;
+        std::optional<double> gpu_ms = 0.0;
+        if (s.dflash2_pending_count + count > max_spec_m) {
+            if (s.dflash2_pending_count > 0u) {
+                const auto pending_bytes = std::uint64_t{s.dflash2_pending_count} * dflash2_fc_in_dim * sizeof(float);
+                gpu_ms = fill_dflash2_kv(sub_slice(s.dflash2_pending_taps, 0, pending_bytes),
+                                         s.dflash2_pending_count, s.dflash2_kv_pos, true);
+                s.dflash2_kv_pos += s.dflash2_pending_count;
+                s.dflash2_pending_count = 0;
+            }
+            if (count > max_spec_m) {
+                const auto g2 = fill_dflash2_kv(taps_src, count, s.dflash2_kv_pos, false);
+                if (gpu_ms && g2) *gpu_ms += *g2;
+                else gpu_ms.reset();
+                s.dflash2_kv_pos += count;
+                return gpu_ms;
+            }
+        }
+        const auto dst_off = std::size_t{s.dflash2_pending_count} * dflash2_fc_in_dim;
+        std::memcpy(mapped<float>(rt, s.dflash2_pending_taps) + dst_off,
+                    mapped<const float>(rt, taps_src),
+                    std::size_t{count} * dflash2_fc_in_dim * sizeof(float));
+        s.dflash2_pending_count += count;
+        return gpu_ms;
+    }
+
     void ensure_spec_state() {
         if (!sequence) throw std::logic_error("no active sequence");
         auto& s = *sequence;
@@ -3133,9 +3782,9 @@ struct Qwen4Engine::Impl {
             plan->moe_topk_idx = mem.elements<std::int32_t>(std::uint64_t{max_spec_m} * TopK);
             plan->moe_topk_w = mem.elements(std::uint64_t{max_spec_m} * TopK);
             plan->moe_unique_count = mem.elements<std::uint32_t>(1);
-            plan->moe_unique_ids = mem.elements<std::uint32_t>(40);
-            plan->moe_unique_mask = mem.elements<std::uint32_t>(40);
-            plan->moe_unique_slot_map = mem.elements<std::int32_t>(40 * max_spec_m);
+            plan->moe_unique_ids = mem.elements<std::uint32_t>(max_spec_unique_experts);
+            plan->moe_unique_mask = mem.elements<std::uint32_t>(max_spec_unique_experts);
+            plan->moe_unique_slot_map = mem.elements<std::int32_t>(max_spec_unique_experts * max_spec_m);
             plan->moe_indirect_args = mem.elements<std::uint32_t>(3);
             plan->moe_inter = mem.elements<Half>(std::uint64_t{max_spec_m} * (TopK + 1) * std::max(I, SI));
             plan->moe_shared = mem.elements(max_spec_m);
@@ -3148,6 +3797,7 @@ struct Qwen4Engine::Impl {
             plan->lm_partial_idxs = mem.elements<std::uint32_t>(std::uint64_t{max_spec_m} * SpecVerifyPlan::lm_groups);
             plan->lm_partial_has_nan = mem.elements<std::uint32_t>(std::uint64_t{max_spec_m} * SpecVerifyPlan::lm_groups);
             plan->argmax_out = mem.elements<std::uint32_t>(std::uint64_t{max_spec_m} * 2);
+            if (dflash2_cache.loaded) plan->dflash2_taps = mem.elements(std::uint64_t{max_spec_m} * dflash2_fc_in_dim);
             spec_plan = std::move(plan);
         }
         rt.commit_residency(false);
@@ -3179,14 +3829,14 @@ struct Qwen4Engine::Impl {
                 rt.begin_reusable_batch("Qwen4 Spec Batch B (Layers 1..39 + LM)");
                 encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                     M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
-                                    options.q4_kv_cache);
+                                    options.q4_kv_cache, dflash2_cache.loaded);
                 slot.batch_b = rt.finish_reusable_batch();
             }
             if (need_qsa_topk && !slot.batch_b_long.id) {
                 rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx (Layers 1..39 + LM)");
                 encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                     M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
-                                    options.q4_kv_cache);
+                                    options.q4_kv_cache, dflash2_cache.loaded);
                 slot.batch_b_long = rt.finish_reusable_batch();
             }
         } catch (...) {
@@ -3199,6 +3849,7 @@ struct Qwen4Engine::Impl {
     // Monotonic capacities avoid moving GPU-resident KV between submissions.
     void reset() {
         spec_plan.reset();
+        dflash2_plan.reset();
         mtp_plan.reset();
         fused_plan.reset();
         if (!loaded) { sequence.reset(); return; }
@@ -3219,8 +3870,17 @@ struct Qwen4Engine::Impl {
             s->mtp_qsa = qsa_state(s->mtp_arena, cap, options.q4_kv_cache);
             s->last_trunk_h = s->mtp_arena.elements(SH, true);
         }
+        if (dflash2_cache.loaded) {
+            constexpr std::uint64_t kv_elems =
+                std::uint64_t{dflash2_sliding_window} * dflash2_num_kv_heads * dflash2_head_dim;
+            for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                s->dflash2_k_cache[l] = s->mtp_arena.elements(kv_elems, true);
+                s->dflash2_v_cache[l] = s->mtp_arena.elements(kv_elems, true);
+            }
+            s->dflash2_pending_taps = s->mtp_arena.elements(std::uint64_t{max_spec_m} * dflash2_fc_in_dim, true);
+        }
         sequence = std::move(s);
-        if (model_cache.all_q4 && !mtp_cache.loaded) build_fused_plan();
+        if (model_cache.all_q4 && !mtp_cache.loaded && !dflash2_cache.loaded) build_fused_plan();
         rt.commit_residency(false);
         last_unified_residency = rt.unified_residency();
         last_residency_base_bytes = rt.residency_bytes(ResidencyGroup::base);
@@ -3231,7 +3891,8 @@ struct Qwen4Engine::Impl {
     DecodeResult forward_fused_q4_m1(TokenId token, bool greedy_only, StageProfile* profile);
     DecodeResult forward(std::span<const TokenId> input, bool logits, std::span<const TokenId> mtp_next_tokens = {},
                          Arena* shared_prefill_work = nullptr, engram::PrefetchTicket* pipelined_ticket = nullptr,
-                         std::span<const TokenId> next_chunk_tokens = {});
+                         std::span<const TokenId> next_chunk_tokens = {},
+                         std::uint32_t dflash2_keep_from = ~0u);
     SpeculativeStepResult decode_speculative_internal(
         TokenId current_token, const SpeculativeOptions& spec,
         TokenId* first_draft_out = nullptr, std::uint32_t* accepted_idx_out = nullptr);
@@ -3311,15 +3972,35 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
             throw std::runtime_error("MTP gate/up and down experts must use the same encoding");
     }
 
+    // Optional DFlash2 checkpoint validation before modifying live state.
+    const std::filesystem::path df2_path = !files.dflash2_q4m5.empty()
+        ? files.dflash2_q4m5
+        : (!p.options.dflash2_checkpoint_path.empty()
+               ? std::filesystem::path(p.options.dflash2_checkpoint_path)
+               : std::filesystem::path{});
+    const bool has_dflash2 = !df2_path.empty();
+    std::unique_ptr<Q4M5File> dflash2_checkpoint;
+    DFlash2FileLayout dflash2_layout{};
+    if (has_dflash2) {
+        dflash2_checkpoint = std::make_unique<Q4M5File>(df2_path);
+        dflash2_layout = validate_dflash2_file(*dflash2_checkpoint, page);
+        if (dflash2_layout.gpu_prefix_bytes > p.rt.device_info().max_buffer_bytes)
+            throw std::runtime_error("DFlash2 GPU weight prefix exceeds Metal max buffer length");
+        if (dflash2_layout.is_q4 && !p.rt.device_info().supports_mpp_matmul)
+            throw std::runtime_error("Q4_G64 DFlash2 checkpoint requires Metal 4 MPP support");
+    }
+
     // Account for P2.1 load-time repacked HC mix_up weights (81 base + 3 MTP).
     const std::uint64_t base_extra =
         types.at(std::string(hf_keys::lm_head)) == DType::Q4_G64 ? (2 * num_hidden_layers + 1) * hc_repacked_up_bytes : 0;
     const std::uint64_t mtp_extra = has_mtp ? 3 * hc_repacked_up_bytes : 0;
     const auto engram_stride = peek_engram_row_stride(files.engram);
     check_weight_budget(p.rt, base_bytes, p.options, engram_stride,
-                        base_extra, has_mtp, mtp_bytes + lm_head_bytes, mtp_extra);
+                        base_extra, has_mtp, (has_mtp || has_dflash2) ? (mtp_bytes + lm_head_bytes) : 0, mtp_extra,
+                        has_dflash2, dflash2_layout.gpu_prefix_bytes);
     const bool use_unified = can_use_unified_residency(
-        p.rt, base_bytes, p.options, engram_stride, base_extra, has_mtp, mtp_bytes, mtp_extra);
+        p.rt, base_bytes, p.options, engram_stride, base_extra, has_mtp, mtp_bytes, mtp_extra,
+        has_dflash2, dflash2_layout.gpu_prefix_bytes);
     p.unload();
     p.rt.set_unified_residency(use_unified);
     try {
@@ -3334,7 +4015,7 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
             }
         }
         p.checkpoint = std::move(checkpoint);
-        p.wrapped_weights.reserve(chunks.size() + mtp_chunks.size());
+        p.wrapped_weights.reserve(chunks.size() + mtp_chunks.size() + (has_dflash2 ? 1 : 0));
         std::map<std::string_view, BufferSlice> slices;
         for (const auto& chunk : chunks) {
             file.advise(chunk.first, chunk.end - chunk.first, MADV_WILLNEED);
@@ -3406,6 +4087,24 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
             for (const auto& [_, entry] : mtp_skipped_hc_up) mf.advise(entry->offset, entry->byte_size, MADV_DONTNEED);
         }
 
+        if (has_dflash2) {
+            if (!p.model_cache.all_q4)
+                throw std::runtime_error("DFlash2 requires a Q4_G64 dense (Q4_G128 or Q3_G64 expert) base checkpoint");
+            p.dflash2_checkpoint = std::move(dflash2_checkpoint);
+            const auto& df = *p.dflash2_checkpoint;
+            // Map ONLY the GPU weight prefix onto Metal (0 MB GPU RAM for the 254 MB CPU codebooks!).
+            df.advise(0, dflash2_layout.gpu_prefix_bytes, MADV_WILLNEED);
+            if (df.file_bytes() > dflash2_layout.gpu_prefix_bytes) {
+                df.advise(dflash2_layout.gpu_prefix_bytes,
+                          df.file_bytes() - dflash2_layout.gpu_prefix_bytes, MADV_WILLNEED);
+            }
+            const auto df_buf = p.rt.wrap_shared_nocopy(df.address(0), dflash2_layout.gpu_prefix_bytes,
+                                                        "dflash2_gpu_prefix", ResidencyGroup::mtp);
+            p.wrapped_weights.push_back(df_buf);
+            p.dflash2_cache.resolve(df, df_buf, dflash2_layout.gpu_prefix_bytes, dflash2_layout.is_q4);
+            write_embed_row(p.model_cache, dflash2_mask_token_id, p.dflash2_cache.mask_embed.data());
+        }
+
         p.loaded = true;
         p.reset();
     } catch (...) { p.unload(); throw; }
@@ -3447,6 +4146,7 @@ void Qwen4Engine::load_synthetic(const SyntheticOptions& options) {
 }
 
 bool Qwen4Engine::mtp_available() const noexcept { return impl_->loaded && impl_->mtp_cache.loaded; }
+bool Qwen4Engine::dflash2_available() const noexcept { return impl_->loaded && impl_->dflash2_cache.loaded; }
 void Qwen4Engine::reset_sequence() { impl_->reset(); }
 
 DecodeResult Qwen4Engine::decode_step(TokenId token) {
@@ -3499,6 +4199,10 @@ DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens) {
     p.reset();
     DecodeResult result{};
     std::optional<double> total_gpu = 0.0;
+    const std::uint32_t prompt_len = static_cast<std::uint32_t>(tokens.size());
+    const std::uint32_t df2_keep_from = p.dflash2_cache.loaded
+        ? (prompt_len > (dflash2_sliding_window - 1u) ? (prompt_len - (dflash2_sliding_window - 1u)) : 0u)
+        : ~0u;
     {
         Arena prefill_work(p.rt);
         TicketLease next_lease{p.streamer.get()};
@@ -3513,13 +4217,14 @@ DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens) {
                 ? std::min<std::size_t>(tokens.size() - next_start, p.options.prefill_chunk_tokens) : 0;
             const auto next_chunk = next_n > 0 ? tokens.subspan(next_start, next_n) : std::span<const TokenId>{};
             result = p.forward(tokens.subspan(chunk_start, n), next_start == tokens.size(), mtp_next,
-                               &prefill_work, &next_lease.ticket, next_chunk);
+                               &prefill_work, &next_lease.ticket, next_chunk, df2_keep_from);
             if (total_gpu && result.gpu_ms) *total_gpu += *result.gpu_ms;
             else total_gpu.reset();
             chunk_start = next_start;
         }
     }
     if (p.mtp_plan) p.mtp_plan->shortlist_valid = false;
+    if (p.dflash2_plan) p.dflash2_plan->shortlist_valid = false;
     // Retire transient prefill_work allocations from the residency set before decode/spec_state.
     p.rt.commit_residency(false);
     result.wall_ms = ms_since(start);
@@ -3537,6 +4242,28 @@ DecodeResult Qwen4Engine::prefill_continue(std::span<const TokenId> tokens) {
     const auto start = Clock::now();
     DecodeResult result{};
     std::optional<double> total_gpu = 0.0;
+    const std::uint32_t old_len = static_cast<std::uint32_t>(p.sequence->tokens.size());
+    const std::uint32_t final_len = old_len + static_cast<std::uint32_t>(tokens.size());
+    const std::uint32_t df2_keep_from = p.dflash2_cache.loaded
+        ? (final_len > (dflash2_sliding_window - 1u) ? (final_len - (dflash2_sliding_window - 1u)) : 0u)
+        : ~0u;
+    // Flush any pending DFlash2 target taps from earlier decode steps into the sliding KV ring before appending.
+    if (p.dflash2_cache.loaded && p.sequence->dflash2_pending_count > 0u) {
+        auto& s = *p.sequence;
+        if (old_len > df2_keep_from) {
+            const std::uint32_t off = (df2_keep_from > s.dflash2_kv_pos) ? (df2_keep_from - s.dflash2_kv_pos) : 0u;
+            const std::uint32_t cnt = s.dflash2_pending_count - off;
+            const auto g = p.fill_dflash2_kv(
+                sub_slice(s.dflash2_pending_taps,
+                          std::uint64_t{off} * dflash2_fc_in_dim * sizeof(float),
+                          std::uint64_t{cnt} * dflash2_fc_in_dim * sizeof(float)),
+                cnt, s.dflash2_kv_pos + off, true);
+            if (total_gpu && g) *total_gpu += *g;
+            else total_gpu.reset();
+        }
+        s.dflash2_kv_pos = old_len;
+        s.dflash2_pending_count = 0u;
+    }
     // Bridge MTP KV slot pos_prev = s.tokens.size() - 1 using saved last_trunk_h + tokens[0]
     // so MTP KV cache stays bit-exact across prefix reuse and multi-turn continuation!
     if (p.mtp_cache.loaded && p.sequence->has_last_trunk_h && !p.sequence->tokens.empty()) {
@@ -3561,13 +4288,14 @@ DecodeResult Qwen4Engine::prefill_continue(std::span<const TokenId> tokens) {
                 ? std::min<std::size_t>(tokens.size() - next_start, p.options.prefill_chunk_tokens) : 0;
             const auto next_chunk = next_n > 0 ? tokens.subspan(next_start, next_n) : std::span<const TokenId>{};
             result = p.forward(tokens.subspan(chunk_start, n), next_start == tokens.size(), mtp_next,
-                               &prefill_work, &next_lease.ticket, next_chunk);
+                               &prefill_work, &next_lease.ticket, next_chunk, df2_keep_from);
             if (total_gpu && result.gpu_ms) *total_gpu += *result.gpu_ms;
             else total_gpu.reset();
             chunk_start = next_start;
         }
     }
     if (p.mtp_plan) p.mtp_plan->shortlist_valid = false;
+    if (p.dflash2_plan) p.dflash2_plan->shortlist_valid = false;
     p.rt.commit_residency(false);
     result.wall_ms = ms_since(start);
     result.gpu_ms = total_gpu;
@@ -3592,6 +4320,12 @@ void Qwen4Engine::save_prefix_checkpoint(std::uint32_t slot) {
     }
     if (p.mtp_cache.loaded) {
         total += s.mtp_qsa.raw_keys.size_bytes + s.last_trunk_h.size_bytes;
+    }
+    if (p.dflash2_cache.loaded) {
+        for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+            total += s.dflash2_k_cache[l].size_bytes + s.dflash2_v_cache[l].size_bytes;
+        }
+        total += s.dflash2_pending_taps.size_bytes;
     }
     cp.blob.resize(total);
     std::size_t off = 0;
@@ -3620,6 +4354,20 @@ void Qwen4Engine::save_prefix_checkpoint(std::uint32_t slot) {
         cp.has_last_trunk_h = false;
         cp.has_mtp_state = false;
     }
+    if (p.dflash2_cache.loaded) {
+        for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+            copy_out(s.dflash2_k_cache[l]);
+            copy_out(s.dflash2_v_cache[l]);
+        }
+        copy_out(s.dflash2_pending_taps);
+        cp.dflash2_kv_pos = s.dflash2_kv_pos;
+        cp.dflash2_pending_count = s.dflash2_pending_count;
+        cp.has_dflash2_state = true;
+    } else {
+        cp.dflash2_kv_pos = 0;
+        cp.dflash2_pending_count = 0;
+        cp.has_dflash2_state = false;
+    }
     cp.tokens = s.tokens;
     cp.valid = true;
 }
@@ -3631,6 +4379,7 @@ std::size_t Qwen4Engine::restore_prefix_checkpoint(std::span<const TokenId> toke
     if (!p.loaded || !p.sequence || !cp.valid || cp.tokens.empty() || tokens.size() <= cp.tokens.size())
         return 0;
     if (cp.has_mtp_state != p.mtp_cache.loaded) return 0;
+    if (cp.has_dflash2_state != p.dflash2_cache.loaded) return 0;
     if (!std::equal(cp.tokens.begin(), cp.tokens.end(), tokens.begin())) return 0;
     auto& s = *p.sequence;
     std::size_t off = 0;
@@ -3654,6 +4403,16 @@ std::size_t Qwen4Engine::restore_prefix_checkpoint(std::span<const TokenId> toke
         s.mtp_pos = cp.mtp_pos;
         s.has_last_trunk_h = cp.has_last_trunk_h;
     }
+    if (p.dflash2_cache.loaded) {
+        for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+            copy_in(s.dflash2_k_cache[l]);
+            copy_in(s.dflash2_v_cache[l]);
+        }
+        copy_in(s.dflash2_pending_taps);
+        s.dflash2_kv_pos = cp.dflash2_kv_pos;
+        s.dflash2_pending_count = cp.dflash2_pending_count;
+    }
+    if (p.dflash2_plan) p.dflash2_plan->shortlist_valid = false;
     s.tokens = cp.tokens;
     s.valid = true;
     return cp.tokens.size();
@@ -3705,7 +4464,7 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
                 rt.begin_reusable_batch("Qwen4 Batch B (Layers 1..39 + LM)");
                 encode_fused_batch_b(rt, model_cache, s, plan, plan.engram_slice, row_format, bank,
                                      options.max_context_tokens, norm_topk, interleaved_gate_up, false,
-                                     options.q4_kv_cache, false, no_stage);
+                                     options.q4_kv_cache, false, dflash2_cache.loaded, no_stage);
                 plan.batch_b[bank] = rt.finish_reusable_batch();
             } catch (...) {
                 rt.cancel_batch();
@@ -3717,7 +4476,7 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
                 rt.begin_reusable_batch("Qwen4 Batch B Long-Ctx (Layers 1..39 + LM)");
                 encode_fused_batch_b(rt, model_cache, s, plan, plan.engram_slice, row_format, bank,
                                      options.max_context_tokens, norm_topk, interleaved_gate_up, true,
-                                     options.q4_kv_cache, false, no_stage);
+                                     options.q4_kv_cache, false, dflash2_cache.loaded, no_stage);
                 plan.batch_b_long[bank] = rt.finish_reusable_batch();
             } catch (...) {
                 rt.cancel_batch();
@@ -3814,7 +4573,7 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
         encode_fused_batch_a(rt, model_cache, s, plan, bank, norm_topk, interleaved_gate_up, !profile, stage);
         encode_fused_batch_b(rt, model_cache, s, plan, engram_staged, row_format, bank,
                              options.max_context_tokens, norm_topk, interleaved_gate_up, need_qsa_topk,
-                             options.q4_kv_cache, want_full_logits, stage);
+                             options.q4_kv_cache, want_full_logits, dflash2_cache.loaded, stage);
         s.valid = false;
         const auto timing = batch.finish();
         if (profile) profile->record(Stage::lm, timing);
@@ -3841,6 +4600,10 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
         std::memcpy(mapped<float>(rt, s.last_trunk_h), mapped<const float>(rt, plan.streams), SH * sizeof(float));
         s.has_last_trunk_h = true;
     }
+    if (dflash2_cache.loaded) {
+        const auto df2_gpu = append_dflash2_pending_taps(plan.dflash2_taps, 1u);
+        if (df2_gpu && result.gpu_ms) *result.gpu_ms += *df2_gpu;
+    }
 
     s.tokens.push_back(token);
     s.valid = true;
@@ -3852,7 +4615,8 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
 DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool want_logits,
                                         std::span<const TokenId> mtp_next_tokens,
                                         Arena* shared_prefill_work, engram::PrefetchTicket* pipelined_ticket,
-                                        std::span<const TokenId> next_chunk_tokens) {
+                                        std::span<const TokenId> next_chunk_tokens,
+                                        std::uint32_t dflash2_keep_from) {
     if (!sequence || !sequence->valid) throw std::logic_error("no usable sequence; load weights or reset");
     auto& s = *sequence;
     if (input.empty() || input.size() > options.max_context_tokens - s.tokens.size() ||
@@ -3941,7 +4705,8 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
     const auto logits = want_logits ? work.elements(V) : dummy;
     std::optional<ArgmaxWork> argmax;
     if (want_logits && lm_type == DType::Q4_G64) argmax.emplace(work);
-    QsaWork qsa(work, pos, t, options.max_context_tokens, options.q4_kv_cache);
+    const bool dense_q4_skip_idx = (t >= 4u && options.q4_kv_cache && pipes.has_mpp && model_cache.all_q4);
+    QsaWork qsa(work, pos, t, options.max_context_tokens, options.q4_kv_cache, dense_q4_skip_idx);
     MppPrefillScratch mpp{};
     if (t >= 32u && model_cache.all_q4 && pipes.has_mpp) {
         mpp.w_half = work.elements<Half>(MppPrefillScratch::max_w_elems);
@@ -3955,11 +4720,15 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
     const auto dp = delta_params(t);
     const HyperConnParams hp{t, H, S, R, rms_norm_eps, 1, {}};
     BufferSlice hc_projected{}, delta_float{}, delta_state_float{}, delta_packed{}, convolved{};
+    BufferSlice wy_q_hat{}, wy_k_hat{}, wy_v_conv{}, wy_g_log{}, wy_beta{};
+    BufferSlice wy_W{}, wy_U{}, wy_qk_causal{}, wy_G_last{}, wy_q_scaled{}, wy_k_decay{}, wy_o_raw{};
     BufferSlice router_logits{}, shared_zero{}, shared_g{}, shared_u{}, shared_d{}, shared_coeff{};
     BufferSlice moe_inter{}, moe_shared{}, shared_zero_q4{}, hc_sq_buf{}, hc_sq_dummy{};
     BufferSlice moe_grp_offsets{}, moe_grp_pair_tok{}, moe_grp_pair_w{}, moe_grp_slot_pair{};
     BufferSlice moe_grp_active{}, moe_grp_active_cnt{}, moe_grp_max_rows{};
     BufferSlice moe_grp_in{}, moe_grp_inter{}, moe_grp_down{};
+    const bool capture_df2_taps = dflash2_cache.loaded && (dflash2_keep_from == ~0u || end > dflash2_keep_from);
+    BufferSlice df2_taps = capture_df2_taps ? work.elements(std::uint64_t{t} * dflash2_fc_in_dim) : BufferSlice{};
     auto mix = [&](const MixerWeights& w, bool injection) {
         auto params = hp;
         params.compute_injection = injection;
@@ -4063,6 +4832,11 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
         }
         mix(layer.attn_mix, true);
         stage(Stage::hc);
+        if (capture_df2_taps) {
+            if (const int tap = dflash2_tap_index(l); tap >= 0) {
+                encode_scatter_tap(rt, pipes, mixed, df2_taps, t, static_cast<std::uint32_t>(tap));
+            }
+        }
         if (layer_types[l] == LayerType::linear_attention) {
             const auto& w = layer.delta;
             constexpr std::array widths{DQKV, DV, DH, DH};
@@ -4118,6 +4892,38 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
                 if (!convolved.buffer.id) convolved = work.elements(DQKV);
                 delta_fast_scan(rt, pipes, dp, qkv_in, z_in, a_in, b_in, state.conv, w.conv.slice,
                                 w.log_float, w.bias_float, w.norm.slice, active_rec, convolved, recurrent_out);
+            } else if (t >= 16u && pipes.has_mpp) {
+                const auto num_chunks = ceil_div(t, 64u);
+                const auto t_pad = num_chunks * 64u;
+                if (!wy_q_hat.buffer.id) {
+                    wy_q_hat     = work.elements<Half>(std::uint64_t{linear_num_key_heads} * t_pad * 128u);
+                    wy_k_hat     = work.elements<Half>(std::uint64_t{linear_num_key_heads} * t_pad * 128u);
+                    wy_v_conv    = work.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+                    wy_g_log     = work.elements(std::uint64_t{DH} * t_pad);
+                    wy_beta      = work.elements(std::uint64_t{DH} * t_pad);
+                    wy_W         = work.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+                    wy_U         = work.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+                    wy_qk_causal = work.elements<Half>(std::uint64_t{DH} * num_chunks * 64u * 64u);
+                    wy_G_last    = work.elements(std::uint64_t{DH} * num_chunks);
+                    wy_q_scaled  = work.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+                    wy_k_decay   = work.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+                    wy_o_raw     = work.elements(std::uint64_t{t} * DH * DVD);
+                }
+                const auto dp_buf = constant(rt, dp);
+                launch(rt, pipes.get<dn_prefill_conv_prep>(), dp_buf,
+                       {2u * linear_num_key_heads + DH, 1u}, tg256, groups,
+                       {qkv_in, a_in, b_in, state.conv, w.conv.slice, w.log_float, w.bias_float,
+                        wy_q_hat, wy_k_hat, wy_v_conv, wy_g_log, wy_beta});
+                launch(rt, pipes.get_mpp<dn_prefill_wy_factor>(), dp_buf,
+                       {DH, num_chunks, 1u}, tg128, groups,
+                       {wy_q_hat, wy_k_hat, wy_v_conv, wy_g_log, wy_beta,
+                        wy_W, wy_U, wy_qk_causal, wy_G_last, wy_q_scaled, wy_k_decay});
+                launch(rt, pipes.get_mpp<dn_prefill_wy_rec>(), dp_buf,
+                       {DH, ceil_div(DVD, 32u), 1u}, tg128, groups,
+                       {wy_q_scaled, wy_k_decay, wy_W, wy_U, wy_qk_causal, wy_G_last, active_rec, wy_o_raw});
+                launch(rt, pipes.get<dn_prefill_out_norm>(), dp_buf,
+                       {ceil_div(t * DH, 8u)}, tg256, groups,
+                       {wy_o_raw, z_in, w.norm.slice, recurrent_out});
             } else {
                 launch(rt, t == 1 ? pipes.get<dn_decode>() : pipes.get<dn_prefill>(), dp, {linear_num_key_heads, 1}, tg256, groups,
                     {qkv_in, z_in, a_in, b_in, state.conv, w.conv.slice, w.log_float, w.bias_float,
@@ -4346,6 +5152,25 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
                     mapped<const float>(rt, streams) + std::size_t{t - 1} * SH, SH * sizeof(float));
         s.has_last_trunk_h = true;
     }
+    if (dflash2_cache.loaded) {
+        std::optional<double> df2_gpu = 0.0;
+        if (dflash2_keep_from != ~0u) {
+            if (capture_df2_taps) {
+                const std::uint32_t tail_off = (dflash2_keep_from > pos) ? (dflash2_keep_from - pos) : 0u;
+                const std::uint32_t tail_cnt = t - tail_off;
+                df2_gpu = fill_dflash2_kv(
+                    sub_slice(df2_taps,
+                              std::uint64_t{tail_off} * dflash2_fc_in_dim * sizeof(float),
+                              std::uint64_t{tail_cnt} * dflash2_fc_in_dim * sizeof(float)),
+                    tail_cnt, pos + tail_off, false);
+            }
+            s.dflash2_kv_pos = end;
+            s.dflash2_pending_count = 0u;
+        } else {
+            df2_gpu = append_dflash2_pending_taps(df2_taps, t);
+        }
+        if (df2_gpu && result.gpu_ms) *result.gpu_ms += *df2_gpu;
+    }
     result.wall_ms = ms_since(start);
     return result;
 }
@@ -4361,6 +5186,10 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         throw std::logic_error("MTP unavailable: load an MTP checkpoint via CheckpointFiles::mtp_q4m5");
     if (spec.mode == SpeculativeMode::mtp && !model_cache.all_q4)
         throw std::logic_error("MTP speculative decode requires a Q4_G64 dense (Q4_G128 or Q3_G64 expert) base checkpoint");
+    if (spec.mode == SpeculativeMode::dflash2 && !dflash2_cache.loaded)
+        throw std::logic_error("DFlash2 unavailable: load a DFlash2 checkpoint via CheckpointFiles::dflash2_q4m5 or --dflash2");
+    if (spec.mode == SpeculativeMode::dflash2 && !model_cache.all_q4)
+        throw std::logic_error("DFlash2 speculative decode requires a Q4_G64 dense (Q4_G128 or Q3_G64 expert) base checkpoint");
 
     const auto step_start = Clock::now();
     const auto pos = static_cast<std::uint32_t>(s.tokens.size());
@@ -4453,6 +5282,43 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         }
         s.mtp_pos = pos;
         s.valid = true;
+    } else if (K > 0 && spec.mode == SpeculativeMode::dflash2) {
+        if (pos == 0 || s.dflash2_kv_pos + s.dflash2_pending_count != pos)
+            throw std::logic_error("DFlash2 sequence state out of sync; run prefill before DFlash2 decode");
+        ensure_dflash2_shortlist(spec.shortlist_size);
+        auto& dp = *dflash2_plan;
+        const std::uint32_t C = s.dflash2_pending_count;
+        const std::uint32_t ctx_start_pos = s.dflash2_kv_pos;
+        const std::uint32_t Llen = K + 1u; // 1 anchor + K MASK slots (2..8)
+        float* h_dst = mapped<float>(rt, dp.h_buf);
+        write_embed_row(model_cache, current_token, h_dst);
+        for (std::uint32_t m = 1u; m < Llen; ++m) {
+            std::memcpy(h_dst + std::size_t{m} * H, dflash2_cache.mask_embed.data(), H * sizeof(float));
+        }
+        s.valid = false;
+        {
+            Batch draft_batch(rt, "Qwen4 DFlash2 Draft (5-layer + Top-16)", ResidencyGroup::mtp);
+            encode_dflash2_draft_step(rt, model_cache, dflash2_cache, s, dp,
+                                      s.dflash2_pending_taps, C, Llen, ctx_start_pos, dp.shortlist_len);
+            const auto dt = draft_batch.finish();
+            if (dt.gpu_ms) draft_gpu_ms += *dt.gpu_ms;
+        }
+        s.dflash2_kv_pos = pos;
+        s.dflash2_pending_count = 0u;
+        s.valid = true;
+        const float* topk_vals = mapped<const float>(rt, dp.topk_out_vals);
+        const std::uint32_t* topk_ids = mapped<const std::uint32_t>(rt, dp.topk_out_ids);
+        const float* proj_h = mapped<const float>(rt, dp.proj_h);
+        for (std::uint32_t i = 0; i < K * dflash2_selector_top_k; ++i) {
+            if (!std::isfinite(topk_vals[i]) && topk_ids[i] < V)
+                throw std::runtime_error("nonfinite DFlash2 draft logits");
+        }
+        drafts.resize(K);
+        dflash2_cpu_candidate_select(dflash2_cache.pred_cb_cpu, dflash2_cache.succ_cb_cpu,
+                                     proj_h, topk_vals, topk_ids, current_token, K, drafts.data());
+        for (const TokenId d : drafts) {
+            if (d >= V) throw std::runtime_error("DFlash2 CandidateSelector returned invalid token ID");
+        }
     }
     const double draft_ms = ms_since(draft_start);
     if (first_draft_out && !drafts.empty()) *first_draft_out = drafts[0];
@@ -4665,13 +5531,17 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
                   << " tot_w=" << ms_since(step_start) << '\n';
     }
 
-    // Commit ping-pong DeltaNet bank swap, trunk hidden state, MTP position, and token history.
+    // Commit ping-pong DeltaNet bank swap, trunk hidden state, MTP position, DFlash2 taps, and token history.
     s.state_bank = bank ^ 1u;
     if (mtp_cache.loaded) {
         std::memcpy(mapped<float>(rt, s.last_trunk_h),
                     mapped<const float>(rt, sp.streams) + std::size_t{accepted} * SH, SH * sizeof(float));
         s.has_last_trunk_h = true;
         if (spec.mode == SpeculativeMode::mtp || mixed_ngram_mtp_sync) s.mtp_pos = pos + accepted;
+    }
+    if (dflash2_cache.loaded) {
+        const auto df2_gpu = append_dflash2_pending_taps(sp.dflash2_taps, committed);
+        if (df2_gpu) verify_gpu_ms += *df2_gpu;
     }
     s.tokens.insert(s.tokens.end(), cand.begin(), cand.begin() + committed);
     s.valid = true;
@@ -8209,6 +9079,1018 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
     });
 }
 
+void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng) {
+    // 1. Part E WY DeltaNet + GQA/MPP QSA + Fast Indexer prefill parity.
+    vr.test("Part E WY DeltaNet + GQA/MPP QSA + Fast Indexer prefill parity", [&](Comparison& check) {
+        check.require(pipes.has_mpp, "M5 MPP matmul2d pipelines not available on this device");
+        Arena mem(rt);
+
+        // 1a: 4-Stage Chunkwise WY Parallel DeltaNet Prefill (T=130 = 2 full 64-tok chunks + 2-tok tail)
+        //     vs exact serial deltanet_prefill_chunk_kernel!
+        {
+            constexpr std::uint32_t T = 130;
+            constexpr std::uint32_t num_chunks = ceil_div(T, 64u);
+            constexpr std::uint32_t t_pad = num_chunks * 64u;
+            const auto qkv = half_random(mem, rng, std::size_t{T} * DQKV, 0.25f);
+            const auto z = half_random(mem, rng, std::size_t{T} * DV, 0.25f);
+            const auto a = half_random(mem, rng, std::size_t{T} * DH, 0.35f);
+            const auto b = half_random(mem, rng, std::size_t{T} * DH, 0.35f);
+            const auto conv_w = half_random(mem, rng, std::size_t{DQKV} * C, 0.20f);
+            const auto norm_w = half_random(mem, rng, DVD, 0.10f, 1.0f);
+            const auto a_log_v = floats(rng, DH, 0.30f);
+            const auto dt_bias_v = floats(rng, DH, 0.25f);
+            const auto a_log = upload(mem, a_log_v), dt_bias = upload(mem, dt_bias_v);
+            const auto conv_init = half_random(mem, rng, std::size_t{DQKV} * C, 0.20f);
+            const auto rec_init_v = floats(rng, std::size_t{DH} * DKD * DVD, 0.12f);
+
+            const auto conv_wy = mem.elements<Half>(std::size_t{DQKV} * C);
+            const auto conv_ser = mem.elements<Half>(std::size_t{DQKV} * C);
+            std::memcpy(mapped<Half>(rt, conv_wy), mapped<const Half>(rt, conv_init.buffer), std::size_t{DQKV} * C * sizeof(Half));
+            std::memcpy(mapped<Half>(rt, conv_ser), mapped<const Half>(rt, conv_init.buffer), std::size_t{DQKV} * C * sizeof(Half));
+            const auto rec_wy = upload(mem, rec_init_v);
+            const auto rec_ser = upload(mem, rec_init_v);
+            const auto out_wy = mem.elements<Half>(std::size_t{T} * DV);
+            const auto out_ser = mem.elements<Half>(std::size_t{T} * DV);
+
+            const auto wy_q_hat = mem.elements<Half>(std::uint64_t{linear_num_key_heads} * t_pad * 128u);
+            const auto wy_k_hat = mem.elements<Half>(std::uint64_t{linear_num_key_heads} * t_pad * 128u);
+            const auto wy_v_conv = mem.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+            const auto wy_g_log = mem.elements(std::uint64_t{DH} * t_pad);
+            const auto wy_beta = mem.elements(std::uint64_t{DH} * t_pad);
+            const auto wy_W = mem.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+            const auto wy_U = mem.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+            const auto wy_qk_causal = mem.elements<Half>(std::uint64_t{DH} * num_chunks * 64u * 64u);
+            const auto wy_G_last = mem.elements(std::uint64_t{DH} * num_chunks);
+            const auto wy_q_scaled = mem.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+            const auto wy_k_decay = mem.elements<Half>(std::uint64_t{DH} * t_pad * 128u);
+            const auto wy_o_raw = mem.elements(std::uint64_t{T} * DH * DVD);
+
+            const auto dp = delta_params(T);
+            {
+                Batch batch(rt, "Part E WY DeltaNet T=130");
+                const auto dp_buf = constant(rt, dp);
+                launch(rt, pipes.get<dn_prefill_conv_prep>(), dp_buf, {2u * linear_num_key_heads + DH, 1u}, tg256, groups,
+                       {qkv.buffer, a.buffer, b.buffer, conv_wy, conv_w.buffer, a_log, dt_bias,
+                        wy_q_hat, wy_k_hat, wy_v_conv, wy_g_log, wy_beta});
+                launch(rt, pipes.get_mpp<dn_prefill_wy_factor>(), dp_buf, {DH, num_chunks, 1u}, tg128, groups,
+                       {wy_q_hat, wy_k_hat, wy_v_conv, wy_g_log, wy_beta,
+                        wy_W, wy_U, wy_qk_causal, wy_G_last, wy_q_scaled, wy_k_decay});
+                launch(rt, pipes.get_mpp<dn_prefill_wy_rec>(), dp_buf, {DH, ceil_div(DVD, 32u), 1u}, tg128, groups,
+                       {wy_q_scaled, wy_k_decay, wy_W, wy_U, wy_qk_causal, wy_G_last, rec_wy, wy_o_raw});
+                launch(rt, pipes.get<dn_prefill_out_norm>(), dp_buf, {ceil_div(T * DH, 8u)}, tg256, groups,
+                       {wy_o_raw, z.buffer, norm_w.buffer, out_wy});
+                launch(rt, pipes.get<dn_prefill>(), dp_buf, {linear_num_key_heads, 1u}, tg256, groups,
+                       {qkv.buffer, z.buffer, a.buffer, b.buffer, conv_ser, conv_w.buffer, a_log, dt_bias,
+                        norm_w.buffer, rec_ser, out_ser}, false);
+                (void)batch.finish();
+            }
+            std::vector<float> out_ser_f(std::size_t{T} * DV), conv_ser_f(std::size_t{DQKV} * C);
+            const auto* os_h = mapped<const Half>(rt, out_ser);
+            const auto* cs_h = mapped<const Half>(rt, conv_ser);
+            for (std::size_t i = 0; i < out_ser_f.size(); ++i) out_ser_f[i] = static_cast<float>(os_h[i]);
+            for (std::size_t i = 0; i < conv_ser_f.size(); ++i) conv_ser_f[i] = static_cast<float>(cs_h[i]);
+            check.compare(out_ser_f, mapped<Half>(rt, out_wy), 8);
+            check.compare(conv_ser_f, mapped<Half>(rt, conv_wy), 1);
+            check.compare({mapped<const float>(rt, rec_ser), std::size_t{DH} * DKD * DVD}, mapped<float>(rt, rec_wy), 8);
+        }
+
+        // 1b: Dense MPP32 Q4KV QSA FlashPrefill (T=17, pos=48 -> kv_len=65) vs scalar Q4KV prefill reference.
+        {
+            constexpr std::uint32_t pos = 48, T = 17, kv_len = pos + T, cap = 128;
+            constexpr std::uint64_t hb = qsa_q4_head_bytes(head_dim);
+            auto state = qsa_state(mem, cap, true);
+            auto* k_dst = mapped<std::uint8_t>(rt, state.keys);
+            auto* v_dst = mapped<std::uint8_t>(rt, state.values);
+            auto pack_q4_head = [&](std::uint8_t* dst) {
+                std::memset(dst, 0, hb);
+                for (std::uint32_t g = 0; g < head_dim / 32u; ++g) {
+                    const Half sh = static_cast<Half>(0.02f + 0.01f * std::abs(rng.symmetric()));
+                    std::memcpy(dst + head_dim / 2u + g * 2u, &sh, 2);
+                    for (std::uint32_t e = 0; e < 32u; e += 2) {
+                        const std::uint8_t q0 = static_cast<std::uint8_t>(rng.next() & 15u);
+                        const std::uint8_t q1 = static_cast<std::uint8_t>(rng.next() & 15u);
+                        dst[g * 16u + (e / 2u)] = static_cast<std::uint8_t>(q0 | (q1 << 4));
+                    }
+                }
+            };
+            for (std::uint32_t p_i = 0; p_i < kv_len; ++p_i) {
+                for (std::uint32_t kh = 0; kh < num_key_value_heads; ++kh) {
+                    pack_q4_head(k_dst + (std::size_t{p_i} * num_key_value_heads + kh) * hb);
+                    pack_q4_head(v_dst + (std::size_t{p_i} * num_key_value_heads + kh) * hb);
+                }
+            }
+            const auto q = half_random(mem, rng, std::size_t{T} * Q, 0.40f);
+            const auto g = half_random(mem, rng, std::size_t{T} * Q, 0.60f);
+            std::vector<std::int32_t> sel_v(std::size_t{T} * kv_len, -1);
+            for (std::uint32_t ti = 0; ti < T; ++ti)
+                for (std::uint32_t k = 0; k <= pos + ti; ++k) sel_v[ti * kv_len + k] = static_cast<std::int32_t>(k);
+            const auto sel = mem.put(std::span<const std::int32_t>(sel_v));
+            const auto out_mpp = mem.elements<Half>(std::size_t{T} * Q);
+            const auto out_ref = mem.elements<Half>(std::size_t{T} * Q);
+            const QSAParams qp{1, T, kv_len, cap, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim,
+                               kv_len, rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))};
+            {
+                Batch batch(rt, "Part E QSA dense MPP32 Q4KV");
+                launch(rt, pipes.get_mpp<qsa_dense_prefill_q4kv_mpp>(), qp,
+                       {num_key_value_heads, ceil_div(T, 4u), 1u}, tg128, groups,
+                       {q.buffer, g.buffer, state.keys, state.values, sel, out_mpp}, false);
+                launch(rt, pipes.get<qsa_sparse_prefill_q4kv>(), qp, {num_attention_heads, T, 1u}, tg256, groups,
+                       {q.buffer, g.buffer, state.keys, state.values, sel, out_ref}, false);
+                (void)batch.finish();
+            }
+            std::vector<float> ref_f(std::size_t{T} * Q);
+            const auto* rh = mapped<const Half>(rt, out_ref);
+            for (std::size_t i = 0; i < ref_f.size(); ++i) ref_f[i] = static_cast<float>(rh[i]);
+            check.compare(ref_f, mapped<Half>(rt, out_mpp), 6);
+        }
+
+        // 1c: Fast MPP Indexer Scoring + Sparse GQA8 Q4KV FlashPrefill (pos=2080, T=40 -> kv_len=2120 > 2051).
+        {
+            constexpr std::uint32_t pos = 2080, T = 40, kv_len = pos + T, cap = 2200;
+            constexpr std::uint32_t complete = kv_len / indexer_compress_ratio; // 530 > 512!
+            constexpr std::uint32_t group_cap = ceil_div(cap, indexer_compress_ratio);
+            constexpr std::uint64_t hb = qsa_q4_head_bytes(head_dim);
+            auto state = qsa_state(mem, cap, true);
+            auto* k_dst = mapped<std::uint8_t>(rt, state.keys);
+            auto* v_dst = mapped<std::uint8_t>(rt, state.values);
+            for (std::uint32_t p_i = 0; p_i < kv_len; ++p_i) {
+                for (std::uint32_t kh = 0; kh < num_key_value_heads; ++kh) {
+                    auto* kp = k_dst + (std::size_t{p_i} * num_key_value_heads + kh) * hb;
+                    auto* vp = v_dst + (std::size_t{p_i} * num_key_value_heads + kh) * hb;
+                    std::memset(kp, 0, hb);
+                    std::memset(vp, 0, hb);
+                    for (std::uint32_t g = 0; g < head_dim / 32u; ++g) {
+                        const Half sk = static_cast<Half>(0.02f + 0.01f * std::abs(rng.symmetric()));
+                        const Half sv = static_cast<Half>(0.02f + 0.01f * std::abs(rng.symmetric()));
+                        std::memcpy(kp + head_dim / 2u + g * 2u, &sk, 2);
+                        std::memcpy(vp + head_dim / 2u + g * 2u, &sv, 2);
+                        for (std::uint32_t e = 0; e < 32u; e += 2) {
+                            kp[g * 16u + (e / 2u)] = static_cast<std::uint8_t>(rng.next() & 0xFFu);
+                            vp[g * 16u + (e / 2u)] = static_cast<std::uint8_t>(rng.next() & 0xFFu);
+                        }
+                    }
+                }
+            }
+            const auto gk = half_random(mem, rng, std::size_t{complete} * indexer_head_dim, 0.35f);
+            std::memcpy(mapped<Half>(rt, state.group_keys), mapped<const Half>(rt, gk.buffer),
+                        std::size_t{complete} * indexer_head_dim * sizeof(Half));
+            const auto idx_q = half_random(mem, rng, std::size_t{T} * indexer_n_heads * indexer_head_dim, 0.35f);
+            std::vector<std::int32_t> counts_v(kv_len + 1u, 1);
+            counts_v[0] = 0;
+            const auto counts = mem.put(std::span<const std::int32_t>(counts_v));
+            const auto bounds = mem.elements<std::uint32_t>(4u * T);
+            const auto scores_fast = mem.elements(std::size_t{T} * complete, true);
+            const auto scores_ref = mem.elements(std::size_t{T} * complete, true);
+            const auto sel = mem.elements<std::int32_t>(std::size_t{T} * indexer_max_selected);
+            const auto q = half_random(mem, rng, std::size_t{T} * Q, 0.40f);
+            const auto gate = half_random(mem, rng, std::size_t{T} * Q, 0.60f);
+            const auto out_gqa = mem.elements<Half>(std::size_t{T} * Q);
+            const auto out_ref = mem.elements<Half>(std::size_t{T} * Q);
+
+            const QSAIndexerParams ip{1, T, kv_len, H, indexer_n_heads, 1u, indexer_head_dim, rotary_dim,
+                                      indexer_compress_ratio, indexer_budget, complete, group_cap, 1u, 1u,
+                                      rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(indexer_head_dim))};
+            const QSAParams qp{1, T, kv_len, cap, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim,
+                               indexer_max_selected, rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))};
+            {
+                Batch batch(rt, "Part E QSA fast indexer + GQA8 sparse Q4KV");
+                const auto count_arg = constant(rt, kv_len + 1u);
+                const auto win_arg = constant(rt, std::array{0u, T});
+                launch(rt, pipes.get<idx_bounds>(), ip, {1}, {1}, threads, {counts, count_arg, bounds});
+                launch(rt, pipes.get_mpp<qsa_idx_score_fast>(), ip,
+                       {ceil_div(complete, 64u), ceil_div(T, 32u), 1u}, tg128, groups,
+                       {idx_q.buffer, state.group_keys, bounds, scores_fast, win_arg}, false);
+                launch(rt, pipes.get<idx_score>(), ip, {ceil_div(complete, 8u), T, 1u}, tg256, groups,
+                       {idx_q.buffer, state.group_keys, bounds, scores_ref, win_arg}, true);
+                launch(rt, pipes.get<index_kernel>(), ip, {T, 1u}, tg256, groups,
+                       {scores_fast, bounds, counts, count_arg, sel, win_arg});
+                launch(rt, pipes.get<qsa_sparse_prefill_q4kv_gqa>(), qp, {num_key_value_heads, T, 1u}, tg128, groups,
+                       {q.buffer, gate.buffer, state.keys, state.values, sel, out_gqa}, false);
+                launch(rt, pipes.get<qsa_sparse_prefill_q4kv>(), qp, {num_attention_heads, T, 1u}, tg256, groups,
+                       {q.buffer, gate.buffer, state.keys, state.values, sel, out_ref}, false);
+                (void)batch.finish();
+            }
+            check.compare({mapped<const float>(rt, scores_ref), std::size_t{T} * complete},
+                          mapped<float>(rt, scores_fast), 6);
+            std::vector<float> ref_f(std::size_t{T} * Q);
+            const auto* rh = mapped<const Half>(rt, out_ref);
+            for (std::size_t i = 0; i < ref_f.size(); ++i) ref_f[i] = static_cast<float>(rh[i]);
+            check.compare(ref_f, mapped<Half>(rt, out_gqa), 6);
+        }
+    });
+
+    // 2. Part E M=8 speculative verify + rollback parity (DeltaNet + QSA Q4KV + Q3/Q4 dedup MoE).
+    vr.test("Part E M=8 speculative verify + rollback parity (DeltaNet + QSA Q4KV + Q3/Q4 dedup MoE)", [&](Comparison& check) {
+        Arena mem(rt);
+        constexpr std::uint32_t M = 8;
+
+        // 2a: M=8 Q3_G64 and Q4_G128 dedup MoE with U > 40 unique experts (E=64, TopK=8 -> U=56!).
+        {
+            constexpr std::uint32_t ne = 64;
+            const auto x_ref = floats(rng, M * H, 0.30f);
+            const auto streams_init = floats(rng, M * SH, 0.20f);
+            const auto inject_ref = floats(rng, M * S, 0.70f);
+            const auto sg = affine_q4(mem, rng, SI, H, 64, 0x1p-12f);
+            const auto su = affine_q4(mem, rng, SI, H, 64, 0x1p-12f);
+            const auto sd = affine_q4(mem, rng, H, SI, 64, 0x1p-11f);
+            const auto sw = affine_q4(mem, rng, 1, H, 64, 0x1p-12f);
+            const auto gu_q3 = small_q3(mem, rng, ne * 2 * I, H, 0x1p-11f);
+            const auto dn_q3 = small_q3(mem, rng, ne * H, I, 0x1p-10f);
+            const auto gu_q4 = affine_q4(mem, rng, ne * 2 * I, H, 128, 0x1p-12f);
+            const auto dn_q4 = affine_q4(mem, rng, ne * H, I, 128, 0x1p-11f);
+
+            // Craft deterministic router logits across M=8 tokens so unique experts U = 56 (> 40!).
+            std::vector<float> rlogits_ref(M * ne, -4.0f);
+            for (std::uint32_t m = 0; m < M; ++m) {
+                for (std::uint32_t k = 0; k < TopK; ++k) {
+                    const std::uint32_t eid = (m * 7u + k) % ne;
+                    rlogits_ref[m * ne + eid] = 3.0f - 0.15f * float(k) + 0.03f * float(m);
+                }
+            }
+            const auto input = upload(mem, x_ref);
+            const auto rlogits = upload(mem, rlogits_ref);
+            const auto inject = upload(mem, inject_ref);
+            const auto topk_idx = mem.elements<std::int32_t>(M * TopK);
+            const auto topk_w = mem.elements(M * TopK);
+            const auto u_cnt = mem.elements<std::uint32_t>(1);
+            const auto u_ids = mem.elements<std::uint32_t>(max_spec_unique_experts);
+            const auto u_mask = mem.elements<std::uint32_t>(max_spec_unique_experts);
+            const auto u_smap = mem.elements<std::int32_t>(max_spec_unique_experts * M);
+            const auto ind_args = mem.elements<std::uint32_t>(3);
+            const auto inter = mem.elements<Half>(M * (TopK + 1) * I);
+            const auto sh_w = mem.elements(M);
+
+            // Also verify moe_router_proj_batch at M=8!
+            {
+                const auto rw = half_random(mem, rng, ne * H, 0.08f);
+                const auto rproj_out = mem.elements(M * ne);
+                Batch batch(rt, "Part E M=8 router proj");
+                launch(rt, pipes.get<moe_router_proj_batch>(), MoEParams{M, H, ne, TopK, I, SI, 1u, 0u},
+                       {ceil_div(ne, 8u)}, tg128, groups, {input, rw.buffer, rproj_out}, false);
+                (void)batch.finish();
+                std::vector<float> rp_ref(M * ne);
+                cpu_ref::matmul2d(x_ref, rw.ref, rp_ref, M, ne, H, H, H, ne, false, true);
+                check.compare(rp_ref, mapped<float>(rt, rproj_out), 2);
+            }
+
+            for (const bool use_q3 : {true, false}) {
+                const auto streams = upload(mem, streams_init);
+                const auto sq_out = mem.elements(M * S, true);
+                const MoEParams mp{M, H, ne, TopK, I, SI, 1u, 0u};
+                auto mp_gu = mp;
+                mp_gu.reserved = moe_flag_interleaved_gate_up;
+                auto mp_dr = mp;
+                mp_dr.reserved = moe_flag_fuse_hc_inject | moe_flag_accum_stream_sq;
+                {
+                    Batch batch(rt, use_q3 ? "Part E M=8 Q3 dedup MoE" : "Part E M=8 Q4 dedup MoE");
+                    launch(rt, pipes.get<moe_dedup_plan>(), mp, {1}, tg256, groups,
+                           {rlogits, topk_idx, topk_w, u_cnt, u_ids, u_mask, u_smap, ind_args});
+                    launch(rt, use_q3 ? pipes.get<moe_q3_gu_dedup>() : pipes.get<moe_q4_gu_dedup>(), mp_gu,
+                           {ceil_div(I, 16u), TopK * M + 1}, tg256, groups,
+                           {input, u_cnt, u_ids, u_mask, u_smap, use_q3 ? gu_q3.buffer : gu_q4.buffer,
+                            sg.buffer, su.buffer, sw.buffer, inter, sh_w});
+                    launch(rt, use_q3 ? pipes.get<moe_q3_dr_dedup>() : pipes.get<moe_q4_dr_dedup>(), mp_dr,
+                           {ceil_div(H, 4u)}, Grid{64}, groups,
+                           {inter, u_cnt, u_ids, u_mask, u_smap, topk_w, sh_w,
+                            use_q3 ? dn_q3.buffer : dn_q4.buffer, sd.buffer, streams, inject, sq_out}, false);
+                    (void)batch.finish();
+                }
+                const std::uint32_t u_got = *mapped<const std::uint32_t>(rt, u_cnt);
+                check.require(u_got > 40u && u_got <= max_spec_unique_experts,
+                              "expected U > 40 for M=8 dedup MoE, got " + std::to_string(u_got));
+                const auto& gu_ref = use_q3 ? gu_q3.ref : gu_q4.ref;
+                const auto& dn_ref = use_q3 ? dn_q3.ref : dn_q4.ref;
+                std::vector<float> y_all(M * H, 0.0f), inter_f(I), tmp(H);
+                for (std::uint32_t m = 0; m < M; ++m) {
+                    const auto x_row = std::span(x_ref).subspan(m * H, H);
+                    const auto rl = std::span(rlogits_ref).subspan(m * ne, ne);
+                    std::array<std::int32_t, ne> order{};
+                    std::iota(order.begin(), order.end(), 0);
+                    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return rl[a] > rl[b]; });
+                    const float max_l = rl[order[0]];
+                    float denom = 0.0f;
+                    for (std::uint32_t k = 0; k < TopK; ++k) denom += std::exp(rl[order[k]] - max_l);
+                    std::vector<float> gv(SI), uv(SI);
+                    cpu_ref::matmul2d(x_row, sg.ref, gv, 1, SI, H, H, H, SI, false, true);
+                    cpu_ref::matmul2d(x_row, su.ref, uv, 1, SI, H, H, H, SI, false, true);
+                    for (std::uint32_t j = 0; j < SI; ++j) inter_f[j] = static_cast<Half>(gv[j] * sigmoid(gv[j]) * uv[j]);
+                    const float sh_c = sigmoid(std::inner_product(x_row.begin(), x_row.end(), sw.ref.begin(), 0.0f));
+                    cpu_ref::matmul2d(inter_f, sd.ref, tmp, 1, H, SI, SI, SI, H, false, true);
+                    for (std::uint32_t j = 0; j < H; ++j) y_all[m * H + j] = sh_c * tmp[j];
+                    for (std::uint32_t k = 0; k < TopK; ++k) {
+                        const std::size_t e = static_cast<std::size_t>(order[k]);
+                        for (std::uint32_t j = 0; j < I; ++j) {
+                            const auto gw = std::span(gu_ref).subspan((e * 2 * I + 2 * j) * H, H);
+                            const auto uw = std::span(gu_ref).subspan((e * 2 * I + 2 * j + 1) * H, H);
+                            const float g = std::inner_product(x_row.begin(), x_row.end(), gw.begin(), 0.0f);
+                            const float u = std::inner_product(x_row.begin(), x_row.end(), uw.begin(), 0.0f);
+                            inter_f[j] = static_cast<Half>(g * sigmoid(g) * u);
+                        }
+                        const float pw = std::exp(rl[order[k]] - max_l) / denom;
+                        cpu_ref::matmul2d(inter_f, std::span(dn_ref).subspan(e * H * I, H * I), tmp, 1, H, I, I, I, H, false, true);
+                        for (std::uint32_t j = 0; j < H; ++j) y_all[m * H + j] += pw * tmp[j];
+                    }
+                }
+                auto s_ref = streams_init;
+                cpu_ref::hyper_connection_inject(s_ref, y_all, inject_ref, M);
+                std::vector<float> sq_ref(M * S, 0.0f);
+                for (std::uint32_t m = 0; m < M; ++m)
+                    for (std::uint32_t s = 0; s < S; ++s)
+                        for (std::uint32_t j = 0; j < H; ++j)
+                            sq_ref[m * S + s] += s_ref[(m * S + s) * H + j] * s_ref[(m * S + s) * H + j];
+                check.compare(s_ref, mapped<float>(rt, streams), 4);
+                check.compare(sq_ref, mapped<float>(rt, sq_out), 4);
+            }
+        }
+
+        // 2b: M=8 DeltaNet verify + rollback (committed=5 & committed=1) vs sequential M=1 ground truth.
+        {
+            const auto x_v = floats(rng, M * H, 0.30f);
+            const auto x_buf = upload(mem, x_v);
+            const auto wqkv = affine_q4(mem, rng, DQKV, H, 64, 0x1p-12f);
+            const auto wz = affine_q4(mem, rng, DV, H, 64, 0x1p-12f);
+            const auto wa = affine_q4(mem, rng, DH, H, 64, 0x1p-12f);
+            const auto wb = affine_q4(mem, rng, DH, H, 64, 0x1p-12f);
+            const auto conv_w = half_random(mem, rng, std::size_t{DQKV} * C, 0.20f);
+            const auto a_log = half_random(mem, rng, DH, 0.30f);
+            const auto dt_bias = half_random(mem, rng, DH, 0.25f);
+            const auto norm_w = half_random(mem, rng, DVD, 0.10f, 1.0f);
+            const auto conv_init = half_random(mem, rng, std::size_t{DQKV} * C, 0.20f);
+            const auto rec_init_v = floats(rng, std::size_t{DH} * DKD * DVD, 0.12f);
+
+            const auto conv_m8 = mem.elements<Half>(std::size_t{DQKV} * C);
+            const auto conv_bak = mem.elements<Half>(std::size_t{DQKV} * C);
+            const auto rec_in = upload(mem, rec_init_v);
+            const auto rec_out = mem.elements(std::size_t{DH} * DKD * DVD);
+            const auto v_conv = mem.elements(std::size_t{M} * DQKV);
+            const auto v_z = mem.elements(std::size_t{M} * DV);
+            const auto v_a = mem.elements(std::size_t{M} * DH);
+            const auto v_b = mem.elements(std::size_t{M} * DH);
+            const auto v_raw = mem.elements<Half>(std::size_t{M} * DQKV);
+            const auto out_m8 = mem.elements<Half>(std::size_t{M} * DV);
+            std::memcpy(mapped<Half>(rt, conv_m8), mapped<const Half>(rt, conv_init.buffer), std::size_t{DQKV} * C * sizeof(Half));
+
+            constexpr std::uint32_t total_proj_rows = DQKV + DV + 2 * DH;
+            {
+                Batch batch(rt, "Part E M=8 DeltaNet verify");
+                const auto dp = delta_params(M);
+                launch(rt, pipes.get<dn_in_proj_conv_batch>(), dp, {ceil_div(total_proj_rows, 8u), 1u}, tg128, groups,
+                       {x_buf, wqkv.buffer, wz.buffer, wa.buffer, wb.buffer, conv_m8, conv_bak, conv_w.buffer,
+                        v_conv, v_z, v_a, v_b, v_raw});
+                launch(rt, pipes.get<dn_regtiled_verify>(), dp, {DH, 1u}, Grid{512}, groups,
+                       {v_conv, v_z, v_a, v_b, a_log.buffer, dt_bias.buffer, norm_w.buffer, rec_in, rec_out, out_m8}, false);
+                (void)batch.finish();
+            }
+
+            // Roll back to committed = 5 and compare against 5 sequential M=1 steps!
+            constexpr std::uint32_t committed = 5;
+            {
+                auto dp_rb = delta_params(committed);
+                dp_rb.reserved = M;
+                Batch batch(rt, "Part E M=8 DeltaNet rollback");
+                const auto dp_buf = constant(rt, dp_rb);
+                launch(rt, pipes.get<dn_regtiled_commit>(), dp_buf, {DH, 1u}, Grid{512}, groups,
+                       {v_conv, v_a, v_b, a_log.buffer, dt_bias.buffer, rec_in, rec_out}, false);
+                launch(rt, pipes.get<dn_conv_rollback>(), dp_buf, {ceil_div(DQKV, 256u), 1u}, tg256, groups,
+                       {conv_bak, v_raw, conv_m8}, false);
+                (void)batch.finish();
+            }
+            const auto conv_m1 = mem.elements<Half>(std::size_t{DQKV} * C);
+            std::memcpy(mapped<Half>(rt, conv_m1), mapped<const Half>(rt, conv_init.buffer), std::size_t{DQKV} * C * sizeof(Half));
+            const auto rec_m1 = upload(mem, rec_init_v);
+            const auto c1 = mem.elements(DQKV), z1 = mem.elements(DV), a1 = mem.elements(DH), b1 = mem.elements(DH);
+            const auto out_m1 = mem.elements<Half>(DV);
+            std::vector<float> out_m1_all(std::size_t{committed} * DV);
+            for (std::uint32_t step = 0; step < committed; ++step) {
+                Batch batch(rt, "Part E M=1 DeltaNet ref");
+                const auto dp1 = delta_params(1);
+                launch(rt, pipes.get<dn_in_proj_conv>(), dp1, {ceil_div(total_proj_rows, 8u), 1u}, tg128, groups,
+                       {sub_slice(x_buf, std::uint64_t{step} * H * sizeof(float), H * sizeof(float)),
+                        wqkv.buffer, wz.buffer, wa.buffer, wb.buffer, conv_m1, conv_w.buffer, c1, z1, a1, b1});
+                launch(rt, pipes.get<dn_regtiled>(), dp1, {DH, 1u}, Grid{512}, groups,
+                       {c1, z1, a1, b1, a_log.buffer, dt_bias.buffer, norm_w.buffer, rec_m1, out_m1}, false);
+                (void)batch.finish();
+                const auto* o1 = mapped<const Half>(rt, out_m1);
+                for (std::uint32_t j = 0; j < DV; ++j) out_m1_all[step * DV + j] = static_cast<float>(o1[j]);
+            }
+            check.compare(out_m1_all, mapped<Half>(rt, out_m8), 4);
+            std::vector<float> conv_m1_f(std::size_t{DQKV} * C);
+            const auto* cm1 = mapped<const Half>(rt, conv_m1);
+            for (std::size_t i = 0; i < conv_m1_f.size(); ++i) conv_m1_f[i] = static_cast<float>(cm1[i]);
+            check.compare(conv_m1_f, mapped<Half>(rt, conv_m8), 1);
+            check.compare({mapped<const float>(rt, rec_m1), std::size_t{DH} * DKD * DVD}, mapped<float>(rt, rec_out), 4);
+        }
+
+        // 2c: M=8 QSA Q4KV verify + ring rollback (pos=2098 -> kv_len=2106, crosses 2 groups; rollback to committed=3).
+        {
+            constexpr std::uint32_t pos = 2098, cap = 2200, committed = 3;
+            constexpr std::uint32_t group_cap = ceil_div(cap, indexer_compress_ratio);
+            constexpr std::uint32_t total_qsa_rows = 2 * Q + 2 * KV + indexer_qk_dim;
+            constexpr std::uint64_t hb = qsa_q4_head_bytes(head_dim);
+            auto st_m8 = qsa_state(mem, cap, true);
+            auto st_m1 = qsa_state(mem, cap, true);
+            st_m8.raw_keys_backup = mem.elements<Half>((indexer_compress_ratio + M) * qsa_raw_slot_elems, true);
+
+            const auto wq = affine_q4(mem, rng, 2 * Q, H, 64, 0x1p-12f);
+            const auto wk = affine_q4(mem, rng, KV, H, 64, 0x1p-12f);
+            const auto wv = affine_q4(mem, rng, KV, H, 64, 0x1p-12f);
+            const auto wiq = affine_q4(mem, rng, indexer_qk_dim, H, 64, 0x1p-12f);
+            const auto qn = half_random(mem, rng, head_dim, 0.06f);
+            const auto kn = half_random(mem, rng, head_dim, 0.06f);
+            const auto iqn = half_random(mem, rng, indexer_head_dim, 0.07f);
+            const auto ikn = half_random(mem, rng, indexer_head_dim, 0.07f);
+
+            // Seed identical initial Q4KV + group_keys + 2-slot raw_keys tail (2098 % 4 == 2).
+            for (std::uint32_t p_i = 0; p_i < pos; ++p_i) {
+                for (std::uint32_t kh = 0; kh < num_key_value_heads; ++kh) {
+                    const std::size_t off = (std::size_t{p_i} * num_key_value_heads + kh) * hb;
+                    auto* kp = mapped<std::uint8_t>(rt, st_m8.keys) + off;
+                    auto* vp = mapped<std::uint8_t>(rt, st_m8.values) + off;
+                    for (std::uint32_t g = 0; g < head_dim / 32u; ++g) {
+                        const Half s0 = static_cast<Half>(0.02f), s1 = static_cast<Half>(0.02f);
+                        std::memcpy(kp + head_dim / 2u + g * 2u, &s0, 2);
+                        std::memcpy(vp + head_dim / 2u + g * 2u, &s1, 2);
+                        for (std::uint32_t e = 0; e < 16u; ++e) {
+                            kp[g * 16u + e] = static_cast<std::uint8_t>(rng.next() & 0xFFu);
+                            vp[g * 16u + e] = static_cast<std::uint8_t>(rng.next() & 0xFFu);
+                        }
+                    }
+                }
+            }
+            const auto init_groups = pos / indexer_compress_ratio;
+            for (std::size_t i = 0; i < std::size_t{init_groups} * indexer_head_dim; ++i)
+                mapped<Half>(rt, st_m8.group_keys)[i] = static_cast<Half>(0.35f * rng.symmetric());
+            for (std::size_t i = 0; i < 2u * qsa_raw_slot_elems; ++i)
+                mapped<Half>(rt, st_m8.raw_keys)[i] = static_cast<Half>(0.30f * rng.symmetric());
+            std::memcpy(rt.map_shared(st_m1.keys).data(), rt.map_shared(st_m8.keys).data(), st_m8.keys.size_bytes);
+            std::memcpy(rt.map_shared(st_m1.values).data(), rt.map_shared(st_m8.values).data(), st_m8.values.size_bytes);
+            std::memcpy(rt.map_shared(st_m1.group_keys).data(), rt.map_shared(st_m8.group_keys).data(), st_m8.group_keys.size_bytes);
+            std::memcpy(rt.map_shared(st_m1.raw_keys).data(), rt.map_shared(st_m8.raw_keys).data(), st_m8.raw_keys.size_bytes);
+
+            const auto x8_v = floats(rng, M * H, 0.30f);
+            const auto x8 = upload(mem, x8_v);
+            const auto st8_buf = mem.take(sizeof(DecodeStepState));
+            *mapped<DecodeStepState>(rt, st8_buf) = make_decode_step_state(pos, cap, M);
+            const auto qg8 = mem.elements(M * 2 * Q), k8 = mem.elements(M * KV), v8 = mem.elements(M * KV), iqk8 = mem.elements(M * indexer_qk_dim);
+            const auto q8 = mem.elements<Half>(M * Q), g8 = mem.elements<Half>(M * Q), iq8 = mem.elements<Half>(M * indexer_n_heads * indexer_head_dim);
+            const auto sc8 = mem.elements(M * group_cap), sel8 = mem.elements<std::int32_t>(M * indexer_max_selected);
+            const auto po8 = mem.elements(std::uint64_t{M} * num_attention_heads * SpecVerifyPlan::qsa_partitions * head_dim);
+            const auto pml8 = mem.elements(std::uint64_t{M} * num_attention_heads * SpecVerifyPlan::qsa_partitions * 2);
+            const auto oh8 = mem.elements<Half>(M * Q);
+            const QSAParams qp8{1, M, pos + M, cap, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim, 0,
+                                rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))};
+            {
+                Batch batch(rt, "Part E M=8 QSA Q4KV verify + rollback");
+                launch(rt, pipes.get<qsa_qkv_idx_proj_batch>(), qp8, {ceil_div(total_qsa_rows, 16u), 1u}, tg128, groups,
+                       {x8, wq.buffer, wk.buffer, wv.buffer, wiq.buffer, qg8, k8, v8, iqk8});
+                launch(rt, pipes.get<qsa_norm_rope_batch_q4kv>(), st8_buf, {19, 1u}, tg256, groups,
+                       {qg8, k8, v8, iqk8, qn.buffer, kn.buffer, iqn.buffer, ikn.buffer,
+                        q8, g8, st_m8.keys, st_m8.values, iq8, st_m8.raw_keys, st_m8.group_keys, st_m8.raw_keys_backup});
+                launch(rt, pipes.get<qsa_idx_score_batch>(), st8_buf, {SpecVerifyPlan::idx_score_tgs, M, 1u}, tg256, groups,
+                       {iq8, st_m8.group_keys, sc8});
+                launch(rt, pipes.get<qsa_idx_topk_batch>(), st8_buf, {1, M}, tg256, groups, {sc8, sel8});
+                launch(rt, pipes.get<qsa_sparse_flash_batch_q4kv>(), st8_buf, {4, SpecVerifyPlan::qsa_partitions, M}, tg256, groups,
+                       {q8, st_m8.keys, st_m8.values, sel8, po8, pml8});
+                launch(rt, pipes.get<qsa_sparse_combine_batch>(), st8_buf, {num_attention_heads, M, 1u}, tg256, groups,
+                       {po8, pml8, g8, oh8, constant(rt, SpecVerifyPlan::qsa_partitions)});
+                launch(rt, pipes.get<qsa_ring_rollback>(), st8_buf, {1}, tg256, groups,
+                       {st_m8.raw_keys_backup, st_m8.raw_keys, constant(rt, committed)}, false);
+                (void)batch.finish();
+            }
+            // Run `committed` sequential M=1 steps on st_m1 and compare output & rolled-back raw_keys ring!
+            const auto st1_buf = mem.take(sizeof(DecodeStepState));
+            const auto oh1 = mem.elements<Half>(Q);
+            std::vector<float> oh1_all(std::size_t{committed} * Q);
+            for (std::uint32_t step = 0; step < committed; ++step) {
+                *mapped<DecodeStepState>(rt, st1_buf) = make_decode_step_state(pos + step, cap, 1);
+                const QSAParams qp1{1, 1, pos + step + 1, cap, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim, 0,
+                                    rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))};
+                Batch batch(rt, "Part E M=1 QSA Q4KV ref");
+                launch(rt, pipes.get<qsa_qkv_idx_proj>(), qp1, {ceil_div(total_qsa_rows, 8u), 1u}, tg128, groups,
+                       {sub_slice(x8, std::uint64_t{step} * H * sizeof(float), H * sizeof(float)),
+                        wq.buffer, wk.buffer, wv.buffer, wiq.buffer, qg8, k8, v8, iqk8});
+                launch(rt, pipes.get<qsa_norm_rope_fused_q4kv>(), st1_buf, {19, 1u}, tg256, groups,
+                       {qg8, k8, v8, iqk8, qn.buffer, kn.buffer, iqn.buffer, ikn.buffer,
+                        q8, g8, st_m1.keys, st_m1.values, iq8, st_m1.raw_keys, st_m1.group_keys});
+                launch(rt, pipes.get<qsa_idx_score_decode>(), st1_buf, {FusedDecodePlan::idx_score_tgs, 1u}, tg256, groups,
+                       {iq8, st_m1.group_keys, sc8});
+                launch(rt, pipes.get<qsa_idx_topk_fast>(), st1_buf, {1}, tg256, groups, {sc8, sel8});
+                launch(rt, pipes.get<qsa_sparse_flash_q4kv>(), st1_buf, {4, FusedDecodePlan::qsa_partitions, 1u}, tg256, groups,
+                       {q8, st_m1.keys, st_m1.values, sel8, po8, pml8});
+                launch(rt, pipes.get<qsa_sparse_combine>(), st1_buf, {num_attention_heads, 1u}, tg256, groups,
+                       {po8, pml8, g8, oh1, constant(rt, FusedDecodePlan::qsa_partitions)}, false);
+                (void)batch.finish();
+                const auto* h1 = mapped<const Half>(rt, oh1);
+                for (std::uint32_t j = 0; j < Q; ++j) oh1_all[step * Q + j] = static_cast<float>(h1[j]);
+            }
+            check.compare(oh1_all, mapped<Half>(rt, oh8), 4);
+            // Active ring tail after pos+committed = 2101 has (2101 % 4) = 1 slot (slot 0)!
+            const std::uint32_t tail_slots = (pos + committed) % indexer_compress_ratio;
+            std::vector<float> ring_m1_f(std::size_t{tail_slots} * qsa_raw_slot_elems);
+            const auto* r1 = mapped<const Half>(rt, st_m1.raw_keys);
+            for (std::size_t i = 0; i < ring_m1_f.size(); ++i) ring_m1_f[i] = static_cast<float>(r1[i]);
+            check.compare(ring_m1_f, mapped<Half>(rt, st_m8.raw_keys), 2);
+        }
+
+        // 2d: M=8 PLE batch + history rollback (committed=5) vs 5 sequential M=1 PLE steps.
+        {
+            constexpr std::uint32_t committed = 5;
+            const auto s_init = floats(rng, M * SH, 0.20f);
+            const auto k_v = floats(rng, M * SH, 0.25f);
+            const auto v_v = floats(rng, M * H, 0.25f);
+            const auto hist_init = floats(rng, std::size_t{SH} * ple_conv_history, 0.15f);
+            const auto nk = half_random(mem, rng, SH, 0.08f);
+            const auto nq = half_random(mem, rng, SH, 0.08f);
+            const auto nc = half_random(mem, rng, SH, 0.08f);
+            const auto cw = half_random(mem, rng, std::size_t{SH} * ple_conv_kernel_size, 0.15f);
+
+            const auto s_m8 = upload(mem, s_init), k_buf = upload(mem, k_v), v_buf = upload(mem, v_v);
+            const auto hist_m8 = upload(mem, hist_init);
+            const auto hist_bak = mem.elements(std::size_t{SH} * ple_conv_history);
+            const auto sq8 = mem.elements(M * S);
+            {
+                Batch batch(rt, "Part E M=8 PLE + rollback");
+                launch(rt, pipes.get<ple_fp32_batch>(), ple_params(M), {S, 1u}, tg256, groups,
+                       {s_m8, k_buf, v_buf, nk.buffer, nq.buffer, nc.buffer, cw.buffer, hist_m8, hist_bak, sq8});
+                launch(rt, pipes.get<ple_history_rollback>(), ple_params(M), {ceil_div(SH, 256u)}, tg256, groups,
+                       {hist_bak, hist_m8, constant(rt, committed)}, false);
+                (void)batch.finish();
+            }
+            const auto s_m1 = upload(mem, s_init), hist_m1 = upload(mem, hist_init), sq1 = mem.elements(S);
+            for (std::uint32_t step = 0; step < committed; ++step) {
+                Batch batch(rt, "Part E M=1 PLE ref");
+                launch(rt, pipes.get<ple_fp32>(), ple_params(1), {S, 1u}, tg256, groups,
+                       {sub_slice(s_m1, std::uint64_t{step} * SH * sizeof(float), SH * sizeof(float)),
+                        sub_slice(k_buf, std::uint64_t{step} * SH * sizeof(float), SH * sizeof(float)),
+                        sub_slice(v_buf, std::uint64_t{step} * H * sizeof(float), H * sizeof(float)),
+                        nk.buffer, nq.buffer, nc.buffer, cw.buffer, hist_m1, sq1}, false);
+                (void)batch.finish();
+            }
+            check.compare({mapped<const float>(rt, s_m1), std::size_t{committed} * SH}, mapped<float>(rt, s_m8), 2);
+            check.compare({mapped<const float>(rt, hist_m1), std::size_t{SH} * ple_conv_history}, mapped<float>(rt, hist_m8), 2);
+        }
+    });
+
+    // 3. Part E DFlash2 5-layer draft + lm_head top-16 + CandidateSelector parity.
+    vr.test("Part E DFlash2 5-layer draft + lm_head top-16 + CandidateSelector parity", [&](Comparison& check) {
+        check.require(pipes.has_mpp, "M5 MPP matmul2d pipelines not available on this device");
+        Arena mem(rt);
+
+        // 3a: q4e_scatter_tap parity (M=8, 5 tap planes).
+        {
+            constexpr std::uint32_t M = 8;
+            const auto taps_gpu = mem.elements(std::uint64_t{M} * dflash2_fc_in_dim, true);
+            std::vector<std::vector<float>> planes(5);
+            std::vector<BufferSlice> plane_bufs(5);
+            for (std::uint32_t k = 0; k < 5u; ++k) {
+                planes[k] = floats(rng, M * H, 0.50f);
+                plane_bufs[k] = upload(mem, planes[k]);
+            }
+            {
+                Batch batch(rt, "Part E scatter_tap");
+                for (std::uint32_t k = 0; k < 5u; ++k) encode_scatter_tap(rt, pipes, plane_bufs[k], taps_gpu, M, k);
+                (void)batch.finish();
+            }
+            std::vector<float> taps_ref(std::size_t{M} * dflash2_fc_in_dim);
+            for (std::uint32_t m = 0; m < M; ++m)
+                for (std::uint32_t k = 0; k < 5u; ++k)
+                    std::copy_n(planes[k].data() + m * H, H, taps_ref.data() + (m * 5u + k) * H);
+            check.compare(taps_ref, mapped<float>(rt, taps_gpu), 1);
+        }
+
+        // 3b: DFlash2 5-layer forward parity (BOTH Q4_G64 and FP16 modes; prefill C=10, Split-KV wrap-around at pos=2048,
+        //     and short-context C=0 single-dispatch!).
+        constexpr std::uint32_t kv_dim = dflash2_num_kv_heads * dflash2_head_dim; // 256
+        auto cpu_qwen3_rmsnorm = [](const float* x, const std::vector<float>& w, float* out,
+                                    std::uint32_t rows, std::uint32_t width) {
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                const float* xr = x + std::size_t{r} * width;
+                float* yr = out + std::size_t{r} * width;
+                double sq = 0.0;
+                for (std::uint32_t i = 0; i < width; ++i) sq += double(xr[i]) * double(xr[i]);
+                const float inv = 1.0f / std::sqrt(static_cast<float>(sq / double(width)) + 1e-6f);
+                for (std::uint32_t i = 0; i < width; ++i) yr[i] = (xr[i] * inv) * w[i];
+            }
+        };
+        auto cpu_neox_rope_head = [](float* v, std::uint32_t pos) {
+            constexpr std::uint32_t d = dflash2_head_dim, half_d = d / 2u;
+            for (std::uint32_t i = 0; i < half_d; ++i) {
+                const double freq = 1.0 / std::pow(1e7, double(2u * i) / double(d));
+                const double ang = double(pos) * freq;
+                const float c = static_cast<float>(std::cos(ang));
+                const float s = static_cast<float>(std::sin(ang));
+                const float a = v[i], b = v[i + half_d];
+                v[i] = a * c - b * s;
+                v[i + half_d] = b * c + a * s;
+            }
+        };
+        auto cpu_dynconv = [](const std::vector<float>& x, const std::vector<float>& dyn,
+                              const std::vector<float>& base, const std::vector<float>* res,
+                              std::vector<float>& out, std::uint32_t Llen, std::uint32_t stage) {
+            constexpr std::uint32_t gs = dflash2_conv_group_size, ng = H / gs;
+            out.resize(std::size_t{Llen} * H);
+            for (std::uint32_t t = 0; t < Llen; ++t) {
+                const float* d0 = dyn.data() + (t * 4u + stage * 2u) * ng;
+                const float* d1 = d0 + ng;
+                const float* b0 = base.data() + (stage * 2u) * H;
+                const float* b1 = b0 + H;
+                for (std::uint32_t c = 0; c < H; ++c) {
+                    const std::uint32_t g = c / gs;
+                    float acc = (b0[c] + d0[g]) * x[t * H + c];
+                    if (t > 0u) acc += (b1[c] + d1[g]) * x[(t - 1u) * H + c];
+                    if (res) acc += (*res)[t * H + c];
+                    out[t * H + c] = acc;
+                }
+            }
+        };
+
+        // Shared non-linear FP16 weights for 1 synthetic layer (bound across all 5 layers so verify stays snappy).
+        const auto hidden_norm = half_random(mem, rng, H, 0.08f, 1.0f);
+        const auto out_norm_w = half_random(mem, rng, H, 0.08f, 1.0f);
+        const auto hid_proj = half_random(mem, rng, dflash2_selector_rank * H, 0.02f);
+        const auto in_norm = half_random(mem, rng, H, 0.08f, 1.0f);
+        const auto post_norm = half_random(mem, rng, H, 0.08f, 1.0f);
+        const auto attn_base = half_random(mem, rng, 4u * H, 0.15f, 0.25f);
+        const auto mlp_base = half_random(mem, rng, 4u * H, 0.15f, 0.25f);
+        const auto q_norm = half_random(mem, rng, dflash2_head_dim, 0.08f, 1.0f);
+        const auto k_norm = half_random(mem, rng, dflash2_head_dim, 0.08f, 1.0f);
+
+        for (const bool is_q4 : {true, false}) {
+            Arena sub_mem(rt);
+            // Build 1-layer weight set in Q4_G64 or FP16.
+            struct MatW { BufferSlice buf; std::vector<float> ref; DType dt; };
+            auto make_w = [&](std::uint32_t rows, std::uint32_t cols, float amp) -> MatW {
+                if (is_q4) {
+                    auto q = affine_q4(sub_mem, rng, rows, cols, 64, amp);
+                    return {q.buffer, std::move(q.ref), DType::Q4_G64};
+                }
+                auto h = half_random(sub_mem, rng, std::size_t{rows} * cols, amp * 32.0f);
+                return {h.buffer, std::move(h.ref), DType::FP16};
+            };
+            const auto fc_w = make_w(H, dflash2_fc_in_dim, 0x1p-13f);
+            const auto attn_kp = make_w(dflash2_conv_proj_out, H, 0x1p-12f);
+            const auto q_w = make_w(H, H, 0x1p-12f);
+            const auto k_w = make_w(kv_dim, H, 0x1p-12f);
+            const auto v_w = make_w(kv_dim, H, 0x1p-12f);
+            const auto o_w = make_w(H, H, 0x1p-12f);
+            const auto mlp_kp = make_w(dflash2_conv_proj_out, H, 0x1p-12f);
+            const auto gate_w = make_w(dflash2_intermediate_size, H, 0x1p-12f);
+            const auto up_w = make_w(dflash2_intermediate_size, H, 0x1p-12f);
+            const auto dn_w = make_w(H, dflash2_intermediate_size, 0x1p-12f);
+
+            DFlash2Cache df2{};
+            df2.fc = {fc_w.buf, fc_w.dt};
+            df2.hidden_norm = {hidden_norm.buffer, DType::FP16};
+            df2.norm = {out_norm_w.buffer, DType::FP16};
+            df2.hidden_proj = {hid_proj.buffer, DType::FP16};
+            df2.is_q4 = is_q4;
+            df2.loaded = true;
+            for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                auto& L = df2.layers[l];
+                L.in_norm = {in_norm.buffer, DType::FP16};
+                L.post_norm = {post_norm.buffer, DType::FP16};
+                L.attn_base = {attn_base.buffer, DType::FP16};
+                L.attn_kproj = {attn_kp.buf, attn_kp.dt};
+                L.q_proj = {q_w.buf, q_w.dt};
+                L.k_proj = {k_w.buf, k_w.dt};
+                L.v_proj = {v_w.buf, v_w.dt};
+                L.o_proj = {o_w.buf, o_w.dt};
+                L.q_norm = {q_norm.buffer, DType::FP16};
+                L.k_norm = {k_norm.buffer, DType::FP16};
+                L.mlp_base = {mlp_base.buffer, DType::FP16};
+                L.mlp_kproj = {mlp_kp.buf, mlp_kp.dt};
+                L.gate_proj = {gate_w.buf, gate_w.dt};
+                L.up_proj = {up_w.buf, up_w.dt};
+                L.down_proj = {dn_w.buf, dn_w.dt};
+            }
+
+            // Build synthetic Q4_G64 LM head (V_test=4096) for Top-16 kernel test inside the same step!
+            constexpr std::uint32_t V_test = 4096;
+            const auto lm_q4_w = affine_q4(sub_mem, rng, V_test, H, 64, 0x1p-12f);
+            ModelCache mc_fake{};
+            mc_fake.pipes = pipes;
+            mc_fake.lm_head = {pipes, {lm_q4_w.buffer, DType::Q4_G64}};
+
+            Sequence seq(rt);
+            constexpr std::uint64_t kv_elems = std::uint64_t{dflash2_sliding_window} * kv_dim;
+            for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                seq.dflash2_k_cache[l] = seq.mtp_arena.elements(kv_elems, true);
+                seq.dflash2_v_cache[l] = seq.mtp_arena.elements(kv_elems, true);
+            }
+            DFlash2Plan plan(rt);
+            plan.target_proj = plan.arena.elements(16u * H);
+            plan.h_buf = plan.arena.elements(dflash2_block_size * H);
+            plan.h_norm = plan.arena.elements(dflash2_block_size * H);
+            plan.h_conv = plan.arena.elements(dflash2_block_size * H);
+            plan.dyn_buf = plan.arena.elements(dflash2_block_size * dflash2_conv_proj_out);
+            plan.q_buf = plan.arena.elements(dflash2_block_size * H);
+            plan.k_ctx = plan.arena.elements(16u * kv_dim);
+            plan.v_ctx = plan.arena.elements(16u * kv_dim);
+            plan.k_noise_f32 = plan.arena.elements(dflash2_block_size * kv_dim);
+            plan.v_noise_f32 = plan.arena.elements(dflash2_block_size * kv_dim);
+            plan.k_noise = plan.arena.elements(dflash2_block_size * kv_dim);
+            plan.v_noise = plan.arena.elements(dflash2_block_size * kv_dim);
+            plan.attn_out = plan.arena.elements(dflash2_block_size * H);
+            plan.attn_partial_o = plan.arena.elements(std::uint64_t{DFlash2Plan::splitkv_parts} * dflash2_block_size * H);
+            plan.attn_partial_ml = plan.arena.elements(std::uint64_t{DFlash2Plan::splitkv_parts} * dflash2_block_size * dflash2_num_q_heads * 2u);
+            plan.o_out = plan.arena.elements(dflash2_block_size * H);
+            plan.mlp_inter = plan.arena.elements(dflash2_block_size * dflash2_intermediate_size);
+            plan.mlp_down = plan.arena.elements(dflash2_block_size * H);
+            plan.out_norm = plan.arena.elements(dflash2_block_size * H);
+            plan.proj_h = plan.arena.elements(7u * dflash2_selector_rank);
+            plan.topk_partial_vals = plan.arena.elements(std::uint64_t{DFlash2Plan::topk_groups_full} * 7u * 16u);
+            plan.topk_partial_ids = plan.arena.elements<std::uint32_t>(std::uint64_t{DFlash2Plan::topk_groups_full} * 7u * 16u);
+            plan.topk_out_vals = plan.arena.elements(7u * 16u);
+            plan.topk_out_ids = plan.arena.elements<std::uint32_t>(7u * 16u);
+            plan.dummy = plan.arena.take(16, "df2 verify dummy", true);
+
+            // CPU mirror of 5-layer sliding ring KV cache
+            std::array<std::vector<float>, dflash2_num_layers> cpu_kc, cpu_vc;
+            for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                cpu_kc[l].assign(kv_elems, 0.0f);
+                cpu_vc[l].assign(kv_elems, 0.0f);
+            }
+            auto cpu_project_ctx = [&](const std::vector<float>& taps, std::uint32_t C_cnt, std::uint32_t start_pos) {
+                if (!C_cnt) return;
+                std::vector<float> tproj(std::size_t{C_cnt} * H);
+                cpu_ref::matmul2d(taps, fc_w.ref, tproj, C_cnt, H, dflash2_fc_in_dim, dflash2_fc_in_dim, dflash2_fc_in_dim, H, false, true);
+                cpu_qwen3_rmsnorm(tproj.data(), hidden_norm.ref, tproj.data(), C_cnt, H);
+                std::vector<float> kc(std::size_t{C_cnt} * kv_dim), vc(std::size_t{C_cnt} * kv_dim);
+                cpu_ref::matmul2d(tproj, k_w.ref, kc, C_cnt, kv_dim, H, H, H, kv_dim, false, true);
+                cpu_ref::matmul2d(tproj, v_w.ref, vc, C_cnt, kv_dim, H, H, H, kv_dim, false, true);
+                for (std::uint32_t i = 0; i < C_cnt; ++i) {
+                    const std::uint32_t p_abs = start_pos + i;
+                    const std::uint32_t slot = p_abs % dflash2_sliding_window;
+                    for (std::uint32_t h = 0; h < dflash2_num_kv_heads; ++h) {
+                        float* k_ptr = kc.data() + (i * dflash2_num_kv_heads + h) * dflash2_head_dim;
+                        cpu_qwen3_rmsnorm(k_ptr, k_norm.ref, k_ptr, 1u, dflash2_head_dim);
+                        cpu_neox_rope_head(k_ptr, p_abs);
+                        for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                            std::copy_n(k_ptr, dflash2_head_dim,
+                                        cpu_kc[l].data() + (slot * dflash2_num_kv_heads + h) * dflash2_head_dim);
+                            std::copy_n(vc.data() + (i * dflash2_num_kv_heads + h) * dflash2_head_dim, dflash2_head_dim,
+                                        cpu_vc[l].data() + (slot * dflash2_num_kv_heads + h) * dflash2_head_dim);
+                        }
+                    }
+                }
+            };
+            auto cpu_forward_5l = [&](const std::vector<float>& taps, std::uint32_t C_cnt, std::uint32_t ctx_start,
+                                      const std::vector<float>& noise_in, std::uint32_t Llen,
+                                      std::vector<float>& out_h, std::vector<float>& out_proj) {
+                cpu_project_ctx(taps, C_cnt, ctx_start);
+                const std::uint32_t noise_start = ctx_start + C_cnt;
+                std::vector<float> h = noise_in, hn(Llen * H), dyn(Llen * dflash2_conv_proj_out), hc;
+                std::vector<float> q(Llen * H), kn(Llen * kv_dim), vn(Llen * kv_dim), att(Llen * H), o(Llen * H);
+                std::vector<float> mg(Llen * dflash2_intermediate_size), mu(Llen * dflash2_intermediate_size), md(Llen * H);
+                const float inv_sqrt_d = 1.0f / std::sqrt(float(dflash2_head_dim));
+                for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                    cpu_qwen3_rmsnorm(h.data(), in_norm.ref, hn.data(), Llen, H);
+                    cpu_ref::matmul2d(hn, attn_kp.ref, dyn, Llen, dflash2_conv_proj_out, H, H, H, dflash2_conv_proj_out, false, true);
+                    cpu_dynconv(hn, dyn, attn_base.ref, nullptr, hc, Llen, 0u);
+                    cpu_ref::matmul2d(hc, q_w.ref, q, Llen, H, H, H, H, H, false, true);
+                    cpu_ref::matmul2d(hc, k_w.ref, kn, Llen, kv_dim, H, H, H, kv_dim, false, true);
+                    cpu_ref::matmul2d(hc, v_w.ref, vn, Llen, kv_dim, H, H, H, kv_dim, false, true);
+                    for (std::uint32_t t = 0; t < Llen; ++t) {
+                        for (std::uint32_t qh = 0; qh < dflash2_num_q_heads; ++qh) {
+                            float* qp = q.data() + (t * dflash2_num_q_heads + qh) * dflash2_head_dim;
+                            cpu_qwen3_rmsnorm(qp, q_norm.ref, qp, 1u, dflash2_head_dim);
+                            cpu_neox_rope_head(qp, noise_start + t);
+                        }
+                        for (std::uint32_t kh = 0; kh < dflash2_num_kv_heads; ++kh) {
+                            float* kp = kn.data() + (t * dflash2_num_kv_heads + kh) * dflash2_head_dim;
+                            cpu_qwen3_rmsnorm(kp, k_norm.ref, kp, 1u, dflash2_head_dim);
+                            cpu_neox_rope_head(kp, noise_start + t);
+                        }
+                    }
+                    // Sliding-window causal GQA attention
+                    constexpr std::uint32_t gqa = dflash2_num_q_heads / dflash2_num_kv_heads;
+                    for (std::uint32_t t = 0; t < Llen; ++t) {
+                        const std::uint32_t pq = noise_start + t;
+                        const std::uint32_t p_min = pq >= dflash2_sliding_window ? (pq - dflash2_sliding_window + 1u) : 0u;
+                        for (std::uint32_t qh = 0; qh < dflash2_num_q_heads; ++qh) {
+                            const std::uint32_t kh = qh / gqa;
+                            const float* qp = q.data() + (t * dflash2_num_q_heads + qh) * dflash2_head_dim;
+                            float m_acc = -std::numeric_limits<float>::infinity();
+                            std::vector<float> scores;
+                            scores.reserve((noise_start > p_min ? noise_start - p_min : 0u) + t + 1u);
+                            for (std::uint32_t pk = p_min; pk < noise_start; ++pk) {
+                                const std::uint32_t sl = pk % dflash2_sliding_window;
+                                const float* kp = cpu_kc[l].data() + (sl * dflash2_num_kv_heads + kh) * dflash2_head_dim;
+                                float d = 0.0f;
+                                for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) d += qp[i] * kp[i];
+                                d *= inv_sqrt_d;
+                                m_acc = std::max(m_acc, d);
+                                scores.push_back(d);
+                            }
+                            for (std::uint32_t nt = 0; nt <= t; ++nt) {
+                                const float* kp = kn.data() + (nt * dflash2_num_kv_heads + kh) * dflash2_head_dim;
+                                float d = 0.0f;
+                                for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) d += qp[i] * kp[i];
+                                d *= inv_sqrt_d;
+                                m_acc = std::max(m_acc, d);
+                                scores.push_back(d);
+                            }
+                            float denom = 0.0f;
+                            float* ap = att.data() + (t * dflash2_num_q_heads + qh) * dflash2_head_dim;
+                            std::fill_n(ap, dflash2_head_dim, 0.0f);
+                            std::size_t idx = 0;
+                            for (std::uint32_t pk = p_min; pk < noise_start; ++pk) {
+                                const float w = std::exp(scores[idx++] - m_acc);
+                                denom += w;
+                                const std::uint32_t sl = pk % dflash2_sliding_window;
+                                const float* vp = cpu_vc[l].data() + (sl * dflash2_num_kv_heads + kh) * dflash2_head_dim;
+                                for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) ap[i] += w * vp[i];
+                            }
+                            for (std::uint32_t nt = 0; nt <= t; ++nt) {
+                                const float w = std::exp(scores[idx++] - m_acc);
+                                denom += w;
+                                const float* vp = vn.data() + (nt * dflash2_num_kv_heads + kh) * dflash2_head_dim;
+                                for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) ap[i] += w * vp[i];
+                            }
+                            const float inv_l = denom > 0.0f ? (1.0f / denom) : 0.0f;
+                            for (std::uint32_t i = 0; i < dflash2_head_dim; ++i) ap[i] *= inv_l;
+                        }
+                    }
+                    cpu_ref::matmul2d(att, o_w.ref, o, Llen, H, H, H, H, H, false, true);
+                    cpu_dynconv(o, dyn, attn_base.ref, &h, hn, Llen, 1u);
+                    h.swap(hn);
+                    cpu_qwen3_rmsnorm(h.data(), post_norm.ref, hn.data(), Llen, H);
+                    cpu_ref::matmul2d(hn, mlp_kp.ref, dyn, Llen, dflash2_conv_proj_out, H, H, H, dflash2_conv_proj_out, false, true);
+                    cpu_dynconv(hn, dyn, mlp_base.ref, nullptr, hc, Llen, 0u);
+                    cpu_ref::matmul2d(hc, gate_w.ref, mg, Llen, dflash2_intermediate_size, H, H, H, dflash2_intermediate_size, false, true);
+                    cpu_ref::matmul2d(hc, up_w.ref, mu, Llen, dflash2_intermediate_size, H, H, H, dflash2_intermediate_size, false, true);
+                    for (std::size_t i = 0; i < mg.size(); ++i) mg[i] = mg[i] * sigmoid(mg[i]) * mu[i];
+                    cpu_ref::matmul2d(mg, dn_w.ref, md, Llen, H, dflash2_intermediate_size, dflash2_intermediate_size, dflash2_intermediate_size, H, false, true);
+                    cpu_dynconv(md, dyn, mlp_base.ref, &h, hn, Llen, 1u);
+                    h.swap(hn);
+                }
+                out_h.resize(std::size_t{Llen} * H);
+                cpu_qwen3_rmsnorm(h.data(), out_norm_w.ref, out_h.data(), Llen, H);
+                out_proj.resize(std::size_t{Llen - 1u} * dflash2_selector_rank);
+                cpu_ref::matmul2d(std::span(out_h).subspan(H), hid_proj.ref, out_proj,
+                                  Llen - 1u, dflash2_selector_rank, H, H, H, dflash2_selector_rank, false, true);
+            };
+
+            // Populate shortlist_ids with 512 valid IDs inside [0, V_test) so encode_dflash2_draft_step
+            // exercises the FULL 1-CB pipeline (5 layers + sel_proj + lm_head top-16) without needing 248K weights!
+            constexpr std::uint32_t sl_test = 512u;
+            plan.shortlist_ids = plan.arena.elements<std::uint32_t>(sl_test);
+            std::vector<std::uint32_t> sl_vec(sl_test);
+            for (std::uint32_t i = 0; i < sl_test; ++i) sl_vec[i] = (i * 7u + 5u) % V_test;
+            std::memcpy(mapped<std::uint32_t>(rt, plan.shortlist_ids), sl_vec.data(), sl_test * sizeof(std::uint32_t));
+
+            // Case 1: Prefill C=10 (exercises df2_prefill_q4 / df2_prefill_f16!) at start_pos=0,
+            //         then C=0, L=6 short-context draft step at pos=10 (exercises C==0 & single-dispatch df2_attn!).
+            {
+                const auto taps_pre = floats(rng, 10u * dflash2_fc_in_dim, 0.20f);
+                const auto taps_pre_buf = upload(sub_mem, taps_pre);
+                const auto noise_v = floats(rng, 6u * H, 0.25f);
+                std::memcpy(mapped<float>(rt, plan.h_buf), noise_v.data(), noise_v.size() * sizeof(float));
+                {
+                    Batch batch(rt, "Part E DFlash2 prefill C=10 + C=0 short-ctx", ResidencyGroup::mtp);
+                    encode_dflash2_prefill_kv_chunk(rt, pipes, df2, seq, taps_pre_buf,
+                                                    plan.target_proj, plan.k_ctx, plan.v_ctx, 10u, 0u, true);
+                    encode_dflash2_draft_step(rt, mc_fake, df2, seq, plan, plan.dummy, 0u, 6u, 10u, sl_test);
+                    (void)batch.finish();
+                }
+                cpu_project_ctx(taps_pre, 10u, 0u);
+                std::vector<float> ref_h, ref_proj;
+                cpu_forward_5l({}, 0u, 10u, noise_v, 6u, ref_h, ref_proj);
+                check.compare(ref_h, mapped<float>(rt, plan.out_norm), is_q4 ? 12.0f : 4.0f);
+                check.compare(ref_proj, mapped<float>(rt, plan.proj_h), is_q4 ? 12.0f : 4.0f);
+            }
+
+            // Case 2: Ring wrap-around + Split-KV (ctx_start_pos=2045, C=3 -> noise_start_pos=2048 >= 128, L=8)!
+            {
+                // Seed slots 1900..2044 into both GPU and CPU sliding-window ring caches.
+                for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                    auto* gk = mapped<float>(rt, seq.dflash2_k_cache[l]);
+                    auto* gv = mapped<float>(rt, seq.dflash2_v_cache[l]);
+                    for (std::uint32_t p = 0; p < dflash2_sliding_window; ++p) {
+                        for (std::uint32_t j = 0; j < kv_dim; ++j) {
+                            const float vk = 0.20f * rng.symmetric();
+                            const float vv = 0.20f * rng.symmetric();
+                            const std::size_t idx = std::size_t{p} * kv_dim + j;
+                            gk[idx] = vk; cpu_kc[l][idx] = vk;
+                            gv[idx] = vv; cpu_vc[l][idx] = vv;
+                        }
+                    }
+                }
+                const auto taps_step = floats(rng, 3u * dflash2_fc_in_dim, 0.20f);
+                const auto taps_step_buf = upload(sub_mem, taps_step);
+                const auto noise_v = floats(rng, 8u * H, 0.25f);
+                std::memcpy(mapped<float>(rt, plan.h_buf), noise_v.data(), noise_v.size() * sizeof(float));
+                {
+                    Batch batch(rt, "Part E DFlash2 Split-KV wrap-around 2048", ResidencyGroup::mtp);
+                    encode_dflash2_draft_step(rt, mc_fake, df2, seq, plan, taps_step_buf, 3u, 8u, 2045u, sl_test);
+                    (void)batch.finish();
+                }
+                std::vector<float> ref_h, ref_proj;
+                cpu_forward_5l(taps_step, 3u, 2045u, noise_v, 8u, ref_h, ref_proj);
+                check.compare(ref_h, mapped<float>(rt, plan.out_norm), is_q4 ? 12.0f : 4.0f);
+                check.compare(ref_proj, mapped<float>(rt, plan.proj_h), is_q4 ? 12.0f : 4.0f);
+
+                // 3c: Verify BOTH full-vocab (V_test=4096) AND shortlist (512) LM Head Top-16 bit-exact!
+                if (is_q4) {
+                    const float* out_gpu_p = mapped<const float>(rt, plan.out_norm);
+                    std::vector<float> hid7(7u * H);
+                    std::copy_n(out_gpu_p + H, 7u * H, hid7.begin());
+                    std::vector<float> full_logits(7u * V_test);
+                    cpu_ref::matmul2d(hid7, lm_q4_w.ref, full_logits, 7u, V_test, H, H, H, V_test, false, true);
+
+                    // Check shortlist Top-16 already produced inside the 1-CB draft step above!
+                    const float* sl_v = mapped<const float>(rt, plan.topk_out_vals);
+                    const std::uint32_t* sl_i = mapped<const std::uint32_t>(rt, plan.topk_out_ids);
+                    for (std::uint32_t m = 0; m < 7u; ++m) {
+                        std::vector<std::pair<float, std::uint32_t>> row(sl_test);
+                        for (std::uint32_t s = 0; s < sl_test; ++s) row[s] = {full_logits[m * V_test + sl_vec[s]], sl_vec[s]};
+                        std::partial_sort(row.begin(), row.begin() + 16, row.end(), [](auto a, auto b) {
+                            return a.first > b.first || (a.first == b.first && a.second < b.second);
+                        });
+                        std::array<float, 16> rv{};
+                        for (std::uint32_t k = 0; k < 16u; ++k) {
+                            check.require(sl_i[m * 16u + k] == row[k].second, "DFlash2 shortlist top-16 ID mismatch");
+                            rv[k] = row[k].first;
+                        }
+                        check.compare(rv, sl_v + m * 16u, 2);
+                    }
+
+                    // Check full-vocab Top-16 (shortlist_size=0, num_tgs=32) on V_test=4096!
+                    constexpr std::uint32_t ntgs_full = 32u;
+                    const DFlash2TopKParams tp_full{7u, H, V_test, 1u, 0u, ntgs_full, 0u, 0u};
+                    {
+                        Batch batch(rt, "Part E DFlash2 full Top-16", ResidencyGroup::mtp);
+                        launch(rt, pipes.get<df2_topk16_s1>(), tp_full, {ntgs_full}, tg256, groups,
+                               {plan.out_norm, lm_q4_w.buffer, plan.dummy, plan.topk_partial_vals, plan.topk_partial_ids});
+                        launch(rt, pipes.get<df2_topk16_s2>(), tp_full, {7u}, tg256, groups,
+                               {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_out_vals, plan.topk_out_ids}, false);
+                        (void)batch.finish();
+                    }
+                    const float* fv = mapped<const float>(rt, plan.topk_out_vals);
+                    const std::uint32_t* fi = mapped<const std::uint32_t>(rt, plan.topk_out_ids);
+                    for (std::uint32_t m = 0; m < 7u; ++m) {
+                        std::vector<std::pair<float, std::uint32_t>> row(V_test);
+                        for (std::uint32_t v = 0; v < V_test; ++v) row[v] = {full_logits[m * V_test + v], v};
+                        std::partial_sort(row.begin(), row.begin() + 16, row.end(), [](auto a, auto b) {
+                            return a.first > b.first || (a.first == b.first && a.second < b.second);
+                        });
+                        std::array<float, 16> rv{};
+                        for (std::uint32_t k = 0; k < 16u; ++k) {
+                            check.require(fi[m * 16u + k] == row[k].second, "DFlash2 full top-16 ID mismatch");
+                            rv[k] = row[k].first;
+                        }
+                        check.compare(rv, fv + m * 16u, 2);
+                    }
+
+                    // 3d: Verify CPU CandidateSelector::select parity against exact FP64 reference!
+                    constexpr std::uint32_t cb_vocab = 256u;
+                    std::vector<Half> pred_cb(cb_vocab * dflash2_selector_rank);
+                    std::vector<Half> succ_cb(cb_vocab * dflash2_selector_rank);
+                    for (auto& h : pred_cb) h = static_cast<Half>(0.35f * rng.symmetric());
+                    for (auto& h : succ_cb) h = static_cast<Half>(0.35f * rng.symmetric());
+                    std::vector<float> unary_v(7u * 16u);
+                    std::vector<std::uint32_t> cand_v(7u * 16u);
+                    for (std::uint32_t pos = 0; pos < 7u; ++pos) {
+                        for (std::uint32_t k = 0; k < 16u; ++k) {
+                            unary_v[pos * 16u + k] = 2.0f * rng.symmetric();
+                            cand_v[pos * 16u + k] = (pos * 23u + k * 11u + 7u) % cb_vocab;
+                        }
+                    }
+                    const std::uint32_t anchor = 19u;
+                    std::array<TokenId, 7> got_path{};
+                    std::array<float, 7 * 16> got_scores{};
+                    dflash2_cpu_candidate_select(pred_cb.data(), succ_cb.data(),
+                                                 mapped<const float>(rt, plan.proj_h),
+                                                 unary_v.data(), cand_v.data(), anchor, 7u,
+                                                 got_path.data(), got_scores.data());
+                    std::vector<float> ref_scores(7u * 16u);
+                    std::uint32_t pred = anchor;
+                    const float* ph = mapped<const float>(rt, plan.proj_h);
+                    for (std::uint32_t pos = 0; pos < 7u; ++pos) {
+                        double best_sc = -1e30;
+                        std::uint32_t best_k = 0;
+                        for (std::uint32_t k = 0; k < 16u; ++k) {
+                            const std::uint32_t cid = cand_v[pos * 16u + k];
+                            double dot = 0.0;
+                            for (std::uint32_t r = 0; r < dflash2_selector_rank; ++r) {
+                                dot += double(float(pred_cb[pred * dflash2_selector_rank + r])) *
+                                       double(ph[pos * dflash2_selector_rank + r]) *
+                                       double(float(succ_cb[cid * dflash2_selector_rank + r]));
+                            }
+                            const double sc = double(unary_v[pos * 16u + k]) + dot;
+                            ref_scores[pos * 16u + k] = static_cast<float>(sc);
+                            if (sc > best_sc) { best_sc = sc; best_k = k; }
+                        }
+                        pred = cand_v[pos * 16u + best_k];
+                        check.require(got_path[pos] == pred, "DFlash2 CandidateSelector path mismatch at pos " + std::to_string(pos));
+                    }
+                    check.compare(ref_scores, got_scores.data(), 1);
+                }
+            }
+        }
+    });
+}
+
 } // namespace
 
 VerifyReport Qwen4Engine::Impl::verify(const VerifyOptions& opts) {
@@ -8239,6 +10121,7 @@ VerifyReport Qwen4Engine::Impl::verify(const VerifyOptions& opts) {
     verify_wave2c_fused(rt, pipes, vr, rng);
     verify_part_c(rt, pipes, vr, rng);
     verify_part_d(rt, pipes, vr, rng);
+    verify_part_e(rt, pipes, vr, rng);
     // Use a separate transient runtime so verify_all() can be called twice and
     // does not change the model's loaded pipelines or live sequence state.
     Metal4Runtime mpp({options.runtime.device_registry_id});

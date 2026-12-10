@@ -252,7 +252,9 @@ class EngineBackend:
             "--prefill-chunk", str(self.args.prefill_chunk),
             "--spec", self.args.spec,
         ]
-        if self.args.mtp is not None and self.args.spec == "mtp":
+        if self.args.dflash2 is not None and self.args.spec == "dflash2":
+            cmd.extend(["--dflash2", str(self.args.dflash2), "--draft-k", str(self.args.draft_k)])
+        elif self.args.mtp is not None and self.args.spec == "mtp":
             cmd.extend(["--mtp", str(self.args.mtp), "--draft-k", str(self.args.draft_k)])
         elif self.args.spec == "ngram":
             cmd.extend(["--draft-k", str(self.args.draft_k)])
@@ -714,6 +716,14 @@ def default_serve_mtp(weights_path):
     return None
 
 
+def default_serve_dflash2():
+    if run_a3b.DEFAULT_DFLASH2_Q4.is_file():
+        return run_a3b.DEFAULT_DFLASH2_Q4
+    if run_a3b.DEFAULT_DFLASH2_F16.is_file():
+        return run_a3b.DEFAULT_DFLASH2_F16
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
@@ -721,21 +731,28 @@ def main():
     parser.add_argument("--weights", type=Path, default=default_serve_weights())
     parser.add_argument("--engram", type=Path, default=run_a3b.default_engram_path())
     parser.add_argument("--mtp", type=Path, default=None)
+    parser.add_argument("--dflash2", type=Path, default=None)
     parser.add_argument("--mlx-dir", type=Path, default=run_a3b.default_mlx_dir())
     parser.add_argument("--engine", type=Path, default=ROOT / "build/qwen4_m5")
-    parser.add_argument("--spec", choices=("none", "ngram", "mtp"), default="mtp")
-    parser.add_argument("--draft-k", type=int, default=2)
+    parser.add_argument("--spec", choices=("none", "ngram", "mtp", "dflash2"), default="dflash2")
+    parser.add_argument("--draft-k", type=int, default=None)
     parser.add_argument("--shortlist", type=int, default=32768)
     parser.add_argument("--kv-cache", choices=("q4", "fp16"), default="q4")
     parser.add_argument("--max-context", type=int, default=131072)
-    parser.add_argument("--prefill-chunk", type=int, default=256)
+    parser.add_argument("--prefill-chunk", type=int, default=512)
     parser.add_argument("--default-max-tokens", type=int, default=4096)
     args = parser.parse_args()
 
+    if args.dflash2 is None:
+        args.dflash2 = default_serve_dflash2()
     if args.mtp is None:
         args.mtp = default_serve_mtp(args.weights)
+    if args.spec == "dflash2" and (args.dflash2 is None or not args.dflash2.is_file()):
+        args.spec = "mtp"
     if args.spec == "mtp" and (args.mtp is None or not args.mtp.is_file()):
         args.spec = "none"
+    if args.draft_k is None:
+        args.draft_k = 3 if args.spec == "dflash2" else 2
 
     backend = EngineBackend(args)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))

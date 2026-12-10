@@ -21,6 +21,8 @@ DEFAULT_WEIGHTS_V1 = ROOT / "models/qwen4_a3b_4bit.q4m5"
 DEFAULT_ENGRAM_V1 = ROOT / "models/qwen4_a3b_4bit.engram"
 DEFAULT_MTP_4BIT = ROOT / "models/qwen4_a3b_4bit_mtp.q4m5"
 DEFAULT_MTP_Q2E = ROOT / "models/qwen4_a3b_4bit_mtp_q2e.q4m5"
+DEFAULT_DFLASH2_F16 = ROOT / "models/qwen4_a3b_dflash2_f16.q4m5"
+DEFAULT_DFLASH2_Q4 = ROOT / "models/qwen4_a3b_dflash2_q4.q4m5"
 CONTRACTION = re.compile(r"'(?:s|t|re|ve|m|ll|d)", re.IGNORECASE)
 ENGINE_RATES = re.compile(r"\b(prefill_tps|decode_wall_tps|decode_gpu_tps)=([0-9]+(?:\.[0-9]+)?|n/a)(?=\s|$)")
 
@@ -196,6 +198,8 @@ def run_engine(args, prompt_ids):
         cmd.extend(["--prefill-chunk", str(args.prefill_chunk)])
     if args.mtp is not None:
         cmd.extend(["--mtp", str(args.mtp)])
+    if args.dflash2 is not None:
+        cmd.extend(["--dflash2", str(args.dflash2)])
     if args.spec is not None:
         cmd.extend(["--spec", str(args.spec)])
     if args.draft_k is not None:
@@ -228,9 +232,24 @@ def format_rate(rates, key):
 
 
 def run_chat(args, tokenizer):
-    mtp_path = args.mtp if args.mtp is not None else (DEFAULT_MTP_Q2E if DEFAULT_MTP_Q2E.is_file() else None)
-    spec_mode = args.spec if args.spec is not None else ("mtp" if mtp_path is not None else "none")
-    draft_k = args.draft_k if args.draft_k is not None else 2
+    dflash2_path = args.dflash2
+    if dflash2_path is None and args.mtp is None and args.spec in (None, "dflash2"):
+        if DEFAULT_DFLASH2_Q4.is_file():
+            dflash2_path = DEFAULT_DFLASH2_Q4
+        elif DEFAULT_DFLASH2_F16.is_file():
+            dflash2_path = DEFAULT_DFLASH2_F16
+    mtp_path = args.mtp if args.mtp is not None else (
+        None if dflash2_path is not None else (DEFAULT_MTP_Q2E if DEFAULT_MTP_Q2E.is_file() else None)
+    )
+    if args.spec is not None:
+        spec_mode = args.spec
+    elif dflash2_path is not None:
+        spec_mode = "dflash2"
+    elif mtp_path is not None:
+        spec_mode = "mtp"
+    else:
+        spec_mode = "none"
+    draft_k = args.draft_k if args.draft_k is not None else (3 if spec_mode == "dflash2" else 2)
     max_ctx = args.max_context if args.max_context is not None else 2048
     cmd = [str(args.engine), "serve", "--weights", str(args.weights), "--engram", str(args.engram),
            "--steps", str(args.steps), "--max-context", str(max_ctx), "--spec", spec_mode]
@@ -238,8 +257,12 @@ def run_chat(args, tokenizer):
         cmd.extend(["--kv-cache", str(args.kv_cache)])
     if args.prefill_chunk is not None:
         cmd.extend(["--prefill-chunk", str(args.prefill_chunk)])
-    if mtp_path is not None:
+    if dflash2_path is not None and spec_mode == "dflash2":
+        cmd.extend(["--dflash2", str(dflash2_path), "--draft-k", str(draft_k)])
+    elif mtp_path is not None and spec_mode == "mtp":
         cmd.extend(["--mtp", str(mtp_path), "--draft-k", str(draft_k)])
+    elif spec_mode == "ngram":
+        cmd.extend(["--draft-k", str(draft_k)])
     if args.shortlist is not None:
         cmd.extend(["--shortlist", str(args.shortlist)])
     if args.ignore_eos:
@@ -327,13 +350,14 @@ def main():
     parser.add_argument("--kv-cache", choices=("q4", "fp16"), default=None,
                         help="QSA KV cache format (default: engine q4)")
     parser.add_argument("--prefill-chunk", type=int, default=None,
-                        help="prefill chunk size in tokens (default: engine 128)")
+                        help="prefill chunk size in tokens (default: engine 256)")
     parser.add_argument("--mtp", type=Path, default=None, help="optional 4-bit MTP checkpoint (.q4m5)")
-    parser.add_argument("--spec", choices=("none", "ngram", "mtp"), default=None,
-                        help="speculative decoding mode (none, ngram, mtp)")
-    parser.add_argument("--draft-k", type=int, default=None, help="speculative draft tokens K in 1..4")
+    parser.add_argument("--dflash2", type=Path, default=None, help="optional DFlash2 draft checkpoint (.q4m5)")
+    parser.add_argument("--spec", choices=("none", "ngram", "mtp", "dflash2"), default=None,
+                        help="speculative decoding mode (none, ngram, mtp, dflash2)")
+    parser.add_argument("--draft-k", type=int, default=None, help="speculative draft tokens K in 1..7")
     parser.add_argument("--shortlist", type=int, default=None,
-                        help="MTP draft-only vocab shortlist size (default 32768; 0 = full 248K)")
+                        help="draft-only vocab shortlist size (default 32768; 0 = full 248K)")
     parser.add_argument("--ignore-eos", action="store_true", help="continue generating past EOS")
     parser.add_argument("--profile", action="store_true", help="enable and show native engine profiling")
     args = parser.parse_args()
@@ -345,8 +369,8 @@ def main():
         parser.error("--max-context must be a positive 32-bit integer")
     if args.prefill_chunk is not None and not 1 <= args.prefill_chunk <= 0xFFFFFFFF:
         parser.error("--prefill-chunk must be a positive 32-bit integer")
-    if args.draft_k is not None and not 1 <= args.draft_k <= 4:
-        parser.error("--draft-k must be in 1..4")
+    if args.draft_k is not None and not 1 <= args.draft_k <= 7:
+        parser.error("--draft-k must be in 1..7")
     if args.shortlist is not None and not 0 <= args.shortlist <= 248320:
         parser.error("--shortlist must be in 0..248320")
     try:
