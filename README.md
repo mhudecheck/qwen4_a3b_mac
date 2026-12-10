@@ -4,57 +4,60 @@ A custom bare-metal C++20 / Objective-C++ / Metal 4 inference engine for **Qwen4
 
 ---
 
-**Verification modes:** By default, draft acceptance uses the same one-token target as greedy decode. For throughput instead, pass `--parallel-verify` to the native CLI or Python wrappers. It verifies several candidates per target pass and can return different tokens from greedy. The historical speculative throughput figures below used batched verification; they are not default-mode speeds. See [current measurements](docs/BENCHMARKS.md).
+**Verification modes:** By default, draft acceptance uses the canonical single-token target (`verifier=greedy`) for bit-for-bit greedy parity with `--spec none` (no throughput speedup). For speculative throughput (**`103–177+ tok/s`**), pass `--parallel-verify` to the native CLI, `tools/run_a3b.py`, or `tools/serve_openai.py`; batched verification is repeatable per mode but can differ at near-ties from `M=1`. See [Benchmark methodology](docs/BENCHMARKS.md) and [release checks](docs/RELEASE_CHECKS.md).
 
 ## Benchmarks on Apple M5 Pro (307 GB/s)
 
-### Reported engine results (128K configured capacity, not measured prompt length)
+### Measured M5 Pro (24 GiB) Summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 
-| Workload / Setup | Engine & Optimization | RAM | Generation Speed | Prompt Processing (Prefill) |
+Measured cleanly on Apple M5 Pro (16-core GPU, 24 GiB unified memory, macOS 26.6.2, Apple clang 21.0.0, CLT SDK 26.5, no thermal throttling recorded via `pmset -g therm`) with `qwen4_a3b_hybrid_q3e.q4m5` + `qwen4_a3b_4bit_v2.engram` + `--kv-cache q4 --max-context 131072 --prefill-chunk 512` (`unified_residency=1` throughout; **83/83 `verify` PASS across seeds 0–3**, `check_decode_parity.sh` PASS, `test-mtp-parity` PASS):
+
+| Workload / Setup | Engine & Mode | RAM | Generation Speed | Prompt Processing (Prefill) |
 |---|---|---:|---:|---:|
-| **Structured Reasoning / Math (128K capacity)** | **This engine (`hybrid_q3e` + DFlash2 Q4 `K=5..7` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **189.6 wall / 196.0 GPU tok/s** *(7.08 tok/c)* | **829–921 wall / 1,002–1,127 GPU tok/s** |
-| **Coding (Speculative, 128K capacity)** | **This engine (`hybrid_q3e` + DFlash2 Q4 / 4-bit MTP + `Q4_0` KV)** | **24 GB** | **145.9–158.7 wall / 155.2–166.4 GPU tok/s** | **829–921 wall / 1,002–1,127 GPU tok/s** |
-| **General / Prose (Speculative, 128K capacity)** | **This engine (`hybrid_q3e` + 4-bit MTP `K=2` / DFlash2 `K=3` + `Q4_0` KV)** | **24 GB** | **123.3 wall / 131.4 GPU tok/s** *(MTP)* / **98.5 wall** *(DFlash2)* | **829–921 wall / 1,002–1,127 GPU tok/s** |
-| **No Speculation (`M=1`, 128K capacity)** | **This engine (`hybrid_q3e` + `Q4_0` KV + NVMe Engram)** | **24 GB** | **97.0 wall / 99.5 GPU tok/s** | **829–921 wall / 1,002–1,127 GPU tok/s** |
+| **Structured Math (`--parallel-verify`, 128K cap)** | `hybrid_q3e` + DFlash2 Q4 `K=7 SL=0` + `Q4_0` KV | **24 GB** | **171.2 wall / 177.4 GPU tok/s** *(6.54 tok/c)* | **713–898 wall / 951–1,127 GPU tok/s** |
+| **Coding Refactor (`--parallel-verify`, 128K cap)** | `hybrid_q3e` + 4-bit MTP `K=2` / DFlash2 `K=3` | **24 GB** | **127.1–132.3 wall / 132.7–141.0 GPU tok/s** | **713–898 wall / 951–1,127 GPU tok/s** |
+| **General / Prose (`--parallel-verify`, 128K cap)** | `hybrid_q3e` + 4-bit MTP `K=2` / DFlash2 `K=3` | **24 GB** | **96.4–103.3 wall / 102.7–110.7 GPU tok/s** | **713–898 wall / 951–1,127 GPU tok/s** |
+| **No Speculation (`M=1`, deterministic, 128K cap)** | `hybrid_q3e` + `Q4_0` KV + NVMe Engram | **24 GB** | **92.3–92.8 wall / 94.8–95.6 GPU tok/s** | **738–888 wall / 952–1,127 GPU tok/s** |
+| **Default Greedy-Equivalent (`verifier=greedy`)** | `hybrid_q3e` + DFlash2 Q4 `K=3` *(exact `M=1` IDs)* | **24 GB** | **81.7–87.7 wall / 86.4–90.5 GPU tok/s** | **713–898 wall / 951–1,122 GPU tok/s** |
 
-> **24 GiB RAM + NVMe Engram:** Async `pread` Engram prefetching overlaps Layer-2 table reads with GPU execution, adding only **`~0.47–2.2 ms` total stall across 255 generated tokens (`< 0.1%` overhead)** while keeping peak Metal allocation at **`16.52 GB` (`DFlash2 Q4`) / `16.89 GB` (`4-bit MTP`) at 128K context** (`unified_residency=1`, zero macOS wired-memory spikes).
+> **24 GiB RAM + NVMe Engram:** Async `pread` Engram prefetching overlaps Layer-2 table reads with GPU execution, adding only **`~0.68–3.07 ms` total stall across 255 generated tokens (`< 0.15%` overhead)** while keeping peak Metal allocation at **`16.52 GB` (`DFlash2 Q4`) / `16.89 GB` (`4-bit MTP`) at 128K capacity** (`unified_residency=1`, zero macOS wired-memory spikes).
 
-For exact workload definitions, repeatable commands, and the limits of the historical numbers, see [Benchmark methodology](docs/BENCHMARKS.md). For validation and the baseline parity correction, see [release checks](docs/RELEASE_CHECKS.md).
+For exact workload definitions, SHA-256 artifact hashes, repeatable commands, and the parity gate correction, see [Benchmark methodology](docs/BENCHMARKS.md) and [release checks](docs/RELEASE_CHECKS.md).
 
 ---
 
-### Detailed Verified M5 Pro (24 GiB) Matrix
+### Detailed Verified M5 Pro (24 GiB) Matrix (`b1095d6`)
 
-Measured on Apple M5 Pro (16-core GPU, 24 GiB unified memory, macOS 26.6.2) with `qwen4_a3b_hybrid_q3e.q4m5` + `qwen4_a3b_4bit_v2.engram` + `--kv-cache q4 --max-context 131072 --prefill-chunk 512` (`unified_residency=1` throughout, **83/83 `verify` PASS**):
-
-#### 1. Prefill (Chunkwise WY Parallel DeltaNet + 8:1 GQA/MPP32 QSA + M5 MPP Dense/MoE)
-| Prompt Tokens | Chunk | Draft Model | Wall ms | Wall `prefill_tps` | GPU ms | GPU `prefill_tps` | Metal Alloc |
-|---:|---:|---|---:|---:|---:|---:|---:|
-| 1,024 | 512 | `none` | 1578.1 | 648.9 tok/s | 909.0 | **1,126.55 tok/s** | 16.35 GB |
-| 1,024 | 512 | `dflash2_q4` | 1235.7 | **828.72 tok/s** | 915.7 | **1,118.28 tok/s** | 16.52 GB |
-| 4,096 | 512 | `none` | 4445.1 | **921.47 tok/s** | 4086.7 | **1,002.27 tok/s** | 16.35 GB |
-| 7,712 | 512 | `none` | 8771.5 | **879.21 tok/s** | 8414.9 | **916.47 tok/s** | 16.35 GB |
-| 7,712 | 512 | `dflash2_q4` | 8912.3 | **865.33 tok/s** | 8404.5 | **917.60 tok/s** | 16.52 GB |
+#### 1. Prefill (Chunkwise WY Parallel DeltaNet + 8:1 GQA/MPP32 QSA + M5 MPP Dense/MoE, `--prefill-chunk 512`)
+| Prompt Tokens | Chunk | Draft Model | Wall `prefill_tps` | GPU `prefill_tps` | Metal Alloc | Unified |
+|---:|---:|---|---:|---:|---:|:---:|
+| 1,024 | 512 | `none` | **737.62 tok/s** | **1,127.05 tok/s** | 16.35 GB | `1` |
+| 1,024 | 512 | `dflash2_q4` | **713.16 tok/s** | **1,122.14 tok/s** | 16.52 GB | `1` |
+| 4,096 | 512 | `none` | **887.70 tok/s** | **1,037.78 tok/s** | 16.35 GB | `1` |
+| 4,096 | 512 | `dflash2_q4` | **898.46 tok/s** | **1,033.31 tok/s** | 16.52 GB | `1` |
+| 7,712 | 512 | `none` | **883.80 tok/s** | **952.46 tok/s** | 16.35 GB | `1` |
+| 7,712 | 512 | `dflash2_q4` | **877.99 tok/s** | **950.77 tok/s** | 16.52 GB | `1` |
 
 *(Standalone kernel speedups vs. naive prefill: 30L WY Parallel DeltaNet **11.2×** `108.1 ms -> 9.63 ms` @ `T=256`; 10L QSA Q4KV **33.9–44.6×** dense `MPP32` and **10.1–10.3×** sparse `GQA8`; Fast MPP Indexer **11.0–13.1×**.)*
 
-#### 2. Decode (255 tokens, `131,072` configured capacity, `Q4_0` KV Cache)
-| Workload | Mode | Accept Rate | Avg Toks/Cycle | Wall TPS | GPU TPS | Engram Stall | Metal Alloc |
+#### 2. Decode (`255` decoded tokens, `131,072` configured capacity, `Q4_0` KV Cache, `--prefill-chunk 512`)
+| Workload (Prompt Len) | Mode & Verifier | Accept Rate | Avg Toks/Cycle | Wall TPS | GPU TPS | Engram Stall | Metal Alloc |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `math_exact` *(EXACT 256/256 vs M=1)* | `dflash2_q4 K=7 SL=0` | 87.95% | **7.08** | **189.62** | **195.11** | 0.47 ms | 16.52 GB |
-| `math_exact` *(EXACT 256/256 vs M=1)* | `dflash2_q4 K=5 SL=32k` | 88.09% | 5.31 | **189.15** | **195.96** | 0.73 ms | 16.52 GB |
-| `math_long_2300` *(past 2048 ring wrap)* | `dflash2_q4 K=5 SL=32k` | 90.04% | 5.43 | **180.30** | **186.01** | — | 16.52 GB |
-| `serve` multi-turn coding (cold 461 tok) | `dflash2_q4 K=3 SL=32k` | 84.26% | 3.53 | **158.70** | **166.35** | — | 16.52 GB |
-| `code_edit` (Python refactor) | `mtp K=2 SL=32k` | 79.59% | 2.58 | **145.88** | **155.15** | 2.17 ms | 16.89 GB |
-| `code_impl` (C++20 SPSC ring buffer) | `dflash2_q4 K=4 SL=32k` | 57.98% | 3.31 | **131.96** | **137.43** | — | 16.52 GB |
-| `general` (prose) | `mtp K=2 SL=32k` | 60.17% | 2.20 | **123.30** | **131.35** | 2.89 ms | 16.89 GB |
-| `general` (prose) | `dflash2_q4 K=3 SL=32k` | 40.53% | 2.20 | **98.48** | **103.66** | 2.23 ms | 16.52 GB |
-| `general` (no speculation) | `none (M=1)` | — | 1.00 | **97.02** | **99.51** | 8.59 ms | 16.35 GB |
+| `math` (`55` tok) | `dflash2_q4 K=7 SL=0` (`--parallel-verify`) | 79.12% | **6.54** | **171.18** | **177.43** | 0.68 ms | 16.52 GB |
+| `math` (`55` tok) | `dflash2_q4 K=5 SL=32k` (`--parallel-verify`) | 68.64% | 4.40 | **151.72** | **157.85** | 1.06 ms | 16.52 GB |
+| `math` (`55` tok) | `dflash2_q4 K=3 SL=32k` (`greedy`, 256/256 exact) | 77.39% | 3.31 | **87.65** | **90.52** | 6.13 ms | 16.52 GB |
+| `math` (`55` tok) | `none (M=1)` | — | 1.00 | **92.35** | **94.84** | 5.01 ms | 16.35 GB |
+| `code_edit` (`107` tok) | `mtp K=2 SL=32k` (`--parallel-verify`) | 74.51% | 2.48 | **132.29** | **140.97** | 2.69 ms | 16.89 GB |
+| `code_edit` (`107` tok) | `dflash2_q4 K=3 SL=32k` (`--parallel-verify`) | 62.17% | 2.87 | **127.13** | **132.69** | 1.74 ms | 16.52 GB |
+| `code_edit` (`107` tok) | `none (M=1)` | — | 1.00 | **92.32** | **94.91** | 5.06 ms | 16.35 GB |
+| `code_impl` (`47` tok) | `dflash2_q4 K=4 SL=32k` (`--parallel-verify`) | 45.56% | 2.80 | **109.16** | **114.20** | 1.64 ms | 16.52 GB |
+| `general` (`35` tok) | `mtp K=2 SL=32k` (`--parallel-verify`) | 46.95% | 1.93 | **103.29** | **110.74** | 3.07 ms | 16.89 GB |
+| `general` (`35` tok) | `dflash2_q4 K=3 SL=32k` (`--parallel-verify`) | 40.94% | 2.22 | **96.39** | **102.69** | 2.93 ms | 16.52 GB |
+| `general` (`35` tok) | `none (M=1)` | — | 1.00 | **92.81** | **95.60** | 5.19 ms | 16.35 GB |
+| `general` (`35` tok) | `dflash2_q4 K=3 SL=32k` (`greedy`, exact `M=1`) | 33.07% | 1.98 | **81.67** | **86.44** | 4.54 ms | 16.52 GB |
 
-*(Pure 4-bit `qwen4_a3b_4bit_v2.q4m5` with `--kv-cache q4 --max-context 32768 --spec none` runs at `18.74 GB` unified residency, **93.35 tok/s wall / 96.25 tok/s GPU**.)*
-
-#### 3. End-to-End Coding Agent (Pi CLI, `--thinking high`, 7.7K system+tools prompt, `DFlash2 Q4 K=3`)
-- **Cold 7,712-token turn + tool call + formatted reply:** **`13.35s` total wall time** (`prefill_tps=830.12 tok/s` cold, `729.19 tok/s` tool continuation, `decode_wall_tps=133.51 tok/s` / `140.64 tok/s` GPU, `72.95%` accept, `3.19 tok/cycle`, `1.29 ms` Engram stall).
+#### 3. End-to-End Coding Agent (Pi CLI, `--thinking high`, 7.7K system+tools prompt, `--parallel-verify`)
+- **4-hour live Pi session (up to `113,597` live context tokens):** Sustained `478–830 tok/s` prefill and `85–134 tok/s` decode with zero OOMs, including a `27,830`-token prefill at `762.1 tok/s` followed by a `5,656`-token generation at `123.2 tok/s` wall / `128.2 tok/s` GPU (`40.96 ms` total Engram stall).
 - **Follow-up Pi turn (2-slot host-RAM DFlash2-aware prefix checkpoint):** `7,686/7,710` tokens restored instantaneously — **`0.97s` total end-to-end latency**.
 
 ---
@@ -148,16 +151,16 @@ python3 tools/run_a3b.py \
   --kv-cache q4 --max-context 131072 --prefill-chunk 512 \
   --steps 256
 
-# For historical throughput-mode settings, add --parallel-verify and use --draft-k 5 or 7,
-# or --spec mtp --mtp models/qwen4_a3b_4bit_mtp.q4m5 --draft-k 2 for prose-heavy workloads.
+# Pass --parallel-verify for full batched speculative throughput (127–177+ tok/s; --draft-k 5 or 7 on math/code,
+# or --spec mtp --mtp models/qwen4_a3b_4bit_mtp.q4m5 --draft-k 2 for prose-heavy workloads).
 ```
 
 ### 6. Run OpenAI-Compatible Server (for Pi CLI / OpenAI Clients)
 
-Start the local server (defaults to `hybrid_q3e.q4m5`, `dflash2_q4.q4m5`, `--draft-k 3`, `131,072` context, `Q4_0` KV cache, `--prefill-chunk 512`, and 2-slot host-RAM prefix checkpointing):
+Start the local server (defaults to `hybrid_q3e.q4m5`, `dflash2_q4.q4m5`, `--draft-k 3`, `131,072` context, `Q4_0` KV cache, `--prefill-chunk 512`, and 2-slot host-RAM prefix checkpointing; add `--parallel-verify` for high-throughput batched speculative decoding):
 
 ```sh
-python3 -u tools/serve_openai.py
+python3 -u tools/serve_openai.py --parallel-verify
 # Listening on http://127.0.0.1:8080/v1 (health check: curl http://127.0.0.1:8080/health)
 ```
 

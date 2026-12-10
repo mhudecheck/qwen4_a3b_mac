@@ -1,6 +1,6 @@
 # Measuring prefill and decode on M5
 
-The README matrix is historical. `--max-context 131072` reserves capacity; it does not mean 131,072 tokens were supplied. The recorded prefill prompts were 1,024, 4,096 and 7,712 tokens. The actual starting length is not recorded for every decode row. Their original token lists, repetitions, cache state and thermal measurements are not available here. Do not infer sustained speed at a full window or compare those figures to other engines without matching workloads.
+The README matrix was rerun on commit `b1095d6` under clean thermal conditions (`pmset -g therm`). `--max-context 131072` reserves capacity; it does not mean 131,072 tokens were supplied (actual prompt lengths are listed in each row: 1,024 / 4,096 / 7,712 tokens for prefill, and 35 / 47 / 55 / 107 tokens + 255 decoded tokens for decode). Do not infer sustained speed at a full window or compare those figures to other engines without matching workloads.
 
 ## Repeatable reference workload
 
@@ -8,16 +8,16 @@ From the repository root, build and pack the three checkpoints as described in t
 
 The prompt is token `846` repeated 256 times, context capacity 512, prefill chunk 32, Q4 KV, 24 requested outputs, EOS ignored. Prefill yields the first token; the CLI times **23** subsequent decoded outputs. Compare `none` against `dflash2` (K=3, shortlist 32,768). This intentionally repetitive case is a reproducibility check, **not** a proxy for coding or prose throughput. Use separate prompt files for those claims. To reproduce a partial-rejection stress case replace `--tokens` in a saved command with `248045,846`; see the parity correction in [release checks](RELEASE_CHECKS.md).
 
-### Example measured rows (default greedy-equivalent verification)
+### Example measured rows (default greedy-equivalent verification, `b1095d6`)
 
-Apple M5 Pro, macOS 26.6.2, Apple clang 21, build SDK 26.5 (`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`; `xcrun --show-sdk-version` alone reported 27.0), one unreported warm-up followed by three runs per mode. Range is min–max, not a confidence interval. Prefill GPU TPS is `256000 / gpu_ms`; wall TPS includes host work. Load time is separate. Thermal state was not recorded.
+Apple M5 Pro, macOS 26.6.2, Apple clang 21.0.0, build SDK 26.5 (`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`; `xcrun --show-sdk-version` alone reported 27.0), thermal clean (`pmset -g therm`: no thermal or performance warning recorded), one unreported warm-up followed by three runs per mode (`bash tools/benchmark_tokens.sh`). Range is min–max, not a confidence interval. Prefill GPU TPS is `256000 / gpu_ms`; wall TPS includes host work. Load time is separate.
 
 | Mode | Actual prompt / capacity | Prefill wall tok/s | Prefill GPU tok/s | Decode wall tok/s | Decode GPU tok/s |
 |---|---|---:|---:|---:|---:|
-| none | 256 / 512 | 390.82–391.24 | 573.5–575.1 | 89.52–94.77 | 93.03–97.68 |
-| DFlash2 | 256 / 512 | 273.78–383.83 | 566.5–569.4 | 88.88–94.56 | 92.10–97.38 |
+| none | 256 / 512 | 389.57–391.45 | 571.2–573.5 | 93.29–95.21 | 96.44–97.67 |
+| DFlash2 (`greedy`) | 256 / 512 | 376.78–385.00 | 554.3–568.6 | 89.00–89.51 | 92.45–92.97 |
 
-The older README speculative figures used a batched target. Add `--parallel-verify` to opt into that execution strategy; it can produce different IDs. Do not use it for the exact-parity gate.
+The README `131,072`-capacity matrix was freshly rerun on commit `b1095d6` under the same clean thermal state, comparing both `verifier=greedy` (default) and `--parallel-verify` (high-throughput batched verification; repeatable per mode, may differ from `M=1` at near-ties). Do not use `--parallel-verify` for the exact-parity gate.
 
 Exact packed artifacts (SHA-256; upstream download revisions were not recorded):
 
