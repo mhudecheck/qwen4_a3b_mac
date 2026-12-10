@@ -8,11 +8,15 @@ struct TempEngram {
     std::filesystem::path dir, file;
     TempEngram() {
         auto s = (std::filesystem::temp_directory_path() / "qwen4-engram-XXXXXX").string();
-        if (!mkdtemp(s.data())) throw std::runtime_error("cannot create Engram benchmark directory");
+        if (!mkdtemp(s.data()))
+            throw std::runtime_error("cannot create Engram benchmark directory");
         dir = s;
         file = dir / "bench.engram";
     }
-    ~TempEngram() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    ~TempEngram() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
 };
 
 std::vector<engram::HeadRows> hash_tokens(std::span<const TokenId> ids, std::uint64_t seed) {
@@ -24,7 +28,7 @@ std::vector<engram::HeadRows> hash_tokens(std::span<const TokenId> ids, std::uin
     return result;
 }
 
-}
+} // namespace
 void run_benchmarks(bool full_footprint, bool engram_nocache) {
     EngineOptions opts;
     opts.max_context_tokens = 64;
@@ -36,7 +40,8 @@ void run_benchmarks(bool full_footprint, bool engram_nocache) {
     std::cout << std::fixed << std::setprecision(3);
     TempEngram temp;
     std::vector<TokenId> ids(46);
-    for (std::uint32_t i = 0; i < ids.size(); ++i) ids[i] = (i * 1931u + 1723u) % config::vocab_size;
+    for (std::uint32_t i = 0; i < ids.size(); ++i)
+        ids[i] = (i * 1931u + 1723u) % config::vocab_size;
     const auto rows = hash_tokens(ids, 0);
     // The second prefill starts with an empty history; materialize that working set too.
     auto materialized = rows;
@@ -48,10 +53,11 @@ void run_benchmarks(bool full_footprint, bool engram_nocache) {
     std::cout << "Loading " << weight_bytes << " synthetic weight bytes\n" << std::flush;
     engine.load_synthetic({mode, 0, temp.file});
     bench_detail::print_memory("full stack loaded");
-    const auto report = [](std::string_view label, const DecodeResult& r, std::uint32_t count) {
+    const auto report = [](std::string_view label, const DecodeResult &r, std::uint32_t count) {
         std::cout << label << " new_tokens=" << count << " wall_ms=" << r.wall_ms
                   << " tokens/s=" << 1000 * count / r.wall_ms << " engram_encode_stall_ms=" << last_engram_stall_ms();
-        if (r.gpu_ms) std::cout << " gpu_ms=" << *r.gpu_ms;
+        if (r.gpu_ms)
+            std::cout << " gpu_ms=" << *r.gpu_ms;
         std::cout << '\n' << std::flush;
     };
     report("40-layer prefill M=4 (base, not MTP)", engine.prefill(std::span(ids).first(4)), 4);
@@ -62,4 +68,4 @@ void run_benchmarks(bool full_footprint, bool engram_nocache) {
     bench_detail::print_memory("full stack benchmark");
 }
 
-}
+} // namespace qwen4

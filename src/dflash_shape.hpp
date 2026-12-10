@@ -14,4 +14,4 @@ constexpr std::uint32_t dflash2_selector_top_k = 16;
 constexpr std::uint32_t dflash2_conv_group_size = 16;
 constexpr std::uint32_t dflash2_conv_proj_out = 512;
 constexpr std::uint32_t dflash2_fc_in_dim = 5 * config::hidden_size;
-}
+} // namespace qwen4::dflash_shape
