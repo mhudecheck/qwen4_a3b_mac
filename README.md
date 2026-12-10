@@ -157,7 +157,7 @@ python3 tools/run_a3b.py \
 
 ### 6. Run OpenAI-Compatible Server (for Pi CLI / OpenAI Clients)
 
-Start the local server (defaults to `hybrid_q3e.q4m5`, `dflash2_q4.q4m5`, `--draft-k 3`, `131,072` context, `Q4_0` KV cache, `--prefill-chunk 512`, and 2-slot host-RAM prefix checkpointing; add `--parallel-verify` for high-throughput batched speculative decoding):
+Start the local server (defaults to `hybrid_q3e.q4m5`, `dflash2_q4.q4m5`, `--draft-k 3`, `262,144` (`256K`) context, `Q4_0` KV cache, `--prefill-chunk 512`, and 2-slot host-RAM prefix checkpointing; add `--parallel-verify` for high-throughput batched speculative decoding):
 
 ```sh
 python3 -u tools/serve_openai.py --parallel-verify
@@ -188,7 +188,7 @@ To use with **Pi CLI**, add the provider to `~/.pi/agent/models.json`:
           "reasoning": true,
           "input": ["text"],
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-          "contextWindow": 131072,
+          "contextWindow": 262144,
           "maxTokens": 8192
         }
       ]

@@ -741,7 +741,7 @@ def main():
     parser.add_argument("--draft-k", type=int, default=None)
     parser.add_argument("--shortlist", type=int, default=32768)
     parser.add_argument("--kv-cache", choices=("q4", "fp16"), default="q4")
-    parser.add_argument("--max-context", type=int, default=131072)
+    parser.add_argument("--max-context", type=int, default=262144)
     parser.add_argument("--prefill-chunk", type=int, default=512)
     parser.add_argument("--default-max-tokens", type=int, default=4096)
     args = parser.parse_args()
