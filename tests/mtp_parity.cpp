@@ -32,4 +32,16 @@ int main(int argc, char** argv) {
             return 1;
     }
     std::cout << "PASS: MTP public result tokens, context and full logits through context limit\n";
+    (void)engine.prefill(prompt);
+    engine.save_prefix_checkpoint(0);
+    constexpr std::array<qwen4::TokenId, 1> suffix{271};
+    const auto expected = engine.prefill_continue(suffix);
+    engine.save_prefix_checkpoint(1);
+    constexpr std::array<qwen4::TokenId, 4> extended{248045, 846, 271, 198};
+    if (engine.restore_prefix_checkpoint(extended, 0) != prompt.size()) return 1;
+    if (engine.prefill_continue(suffix).logits != expected.logits) return 1;
+    if (engine.restore_prefix_checkpoint(extended, 1) != 0) return 1;
+    engine.reset_sequence();
+    if (engine.restore_prefix_checkpoint(extended, 0) != 0) return 1;
+    std::cout << "PASS: live prefix restore reproduces logits and expired slots miss\n";
 }

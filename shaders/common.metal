@@ -3069,4 +3069,440 @@ kernel void mtp_fc_proj_sq_q4_g64_kernel(constant HyperConnParams& p [[buffer(0)
         }
     }
 }
+
+// ============================================================================
+// Penalized Top-K (K <= 64) Batched M=1..8 1x-Weight-Read Q4_G64 LM Head
+// ============================================================================
+struct alignas(16) LmHeadTopKParams {
+    uint rows;              // M in 1..8
+    uint hidden_size;       // H (multiple of 64)
+    uint vocab_size;        // V
+    uint first_row;         // row offset into hidden
+    uint top_k;             // K in 1..64
+    uint num_tgs;           // Stage-1 grid.x
+    float presence_penalty; // flat logit subtraction for seen tokens
+    float repeat_penalty;   // multiplicative penalty (> 0) for seen tokens
+    uint shortlist_size;    // 0 = full vocab [0..vocab_size); >0 = gather via shortlist_ids
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+};
+
+namespace {
+inline bool lm_topk_better(float va, uint ia, float vb, uint ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+inline float lm_apply_penalty(float val, uchar seen, float presence_penalty, float repeat_penalty) {
+    if (seen != 0u) {
+        val -= presence_penalty;
+        if (repeat_penalty != 1.0f) {
+            val = (val > 0.0f) ? (val / repeat_penalty) : (val * repeat_penalty);
+        }
+    }
+    return val;
+}
+
+inline void lm_topk_insert(threadgroup float* tv, threadgroup uint* ti,
+                           uint top_k, float val, uint id,
+                           thread uint& count, thread float& min_v,
+                           thread uint& min_id, thread uint& min_slot,
+                           thread uint& my_nan) {
+    if (is_nonfinite_bits(val)) {
+        my_nan = 1u;
+        return;
+    }
+    if (count < top_k) {
+        tv[count] = val;
+        ti[count] = id;
+        if (count == 0u || lm_topk_better(min_v, min_id, val, id)) {
+            min_v = val;
+            min_id = id;
+            min_slot = count;
+        }
+        ++count;
+        return;
+    }
+    if (!lm_topk_better(val, id, min_v, min_id)) return;
+    tv[min_slot] = val;
+    ti[min_slot] = id;
+    float wv = tv[0];
+    uint wi = ti[0];
+    uint ws = 0u;
+    for (uint k = 1u; k < top_k; ++k) {
+        const float vk = tv[k];
+        const uint ik = ti[k];
+        if (lm_topk_better(wv, wi, vk, ik)) {
+            wv = vk;
+            wi = ik;
+            ws = k;
+        }
+    }
+    min_v = wv;
+    min_id = wi;
+    min_slot = ws;
+}
+
+inline void lm_bitonic_merge32(thread float& v, thread uint& id, uint lane) {
+    #pragma clang loop unroll(full)
+    for (uint s = 16u; s >= 1u; s >>= 1) {
+        const float pv = simd_shuffle_xor(v, s);
+        const uint pid = simd_shuffle_xor(id, s);
+        const bool want_better = (lane & s) == 0u;
+        const bool p_is_better = lm_topk_better(pv, pid, v, id);
+        if (want_better == p_is_better) {
+            v = pv;
+            id = pid;
+        }
+    }
+}
+
+inline void lm_bitonic_merge64_step(thread float& v0, thread uint& id0,
+                                    thread float& v1, thread uint& id1,
+                                    float inc0_v, uint inc0_id,
+                                    float inc1_v, uint inc1_id,
+                                    uint lane) {
+    if (lm_topk_better(inc0_v, inc0_id, v0, id0)) { v0 = inc0_v; id0 = inc0_id; }
+    if (lm_topk_better(inc1_v, inc1_id, v1, id1)) { v1 = inc1_v; id1 = inc1_id; }
+    if (lm_topk_better(v1, id1, v0, id0)) {
+        const float tv = v0; v0 = v1; v1 = tv;
+        const uint ti = id0; id0 = id1; id1 = ti;
+    }
+    lm_bitonic_merge32(v0, id0, lane);
+    lm_bitonic_merge32(v1, id1, lane);
+}
+
+template <uint M>
+inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
+                                        device const float* hidden,
+                                        device const uchar* lm_head_q4_g64,
+                                        device const uchar* token_seen,
+                                        device const uint* shortlist_ids,
+                                        device float* partial_vals,
+                                        device uint* partial_ids,
+                                        device uint* partial_has_nan,
+                                        threadgroup float sg_top_v[4][8][65],
+                                        threadgroup uint sg_top_id[4][8][65],
+                                        threadgroup uint sg_nan[4][8],
+                                        uint group, uint grid, uint lane, uint sg, uint simd_count) {
+    const uint k = p.hidden_size;
+    const uint top_k = clamp(p.top_k, 1u, 64u);
+    const bool use_shortlist = p.shortlist_size > 0u;
+    const uint scan_len = use_shortlist ? p.shortlist_size : p.vocab_size;
+    const uint stride = q4_row_bytes<64>(k);
+    device const float* x_base = hidden + ulong(p.first_row) * k;
+    const bool x_aligned = ((reinterpret_cast<ulong>(x_base) | ulong(k * 4u)) & 15ul) == 0ul;
+    const bool w_aligned = ((ulong(stride) | reinterpret_cast<ulong>(lm_head_q4_g64)) & 15ul) == 0ul;
+    const bool fast_aligned = k >= 1024u && x_aligned && w_aligned;
+    const float pres = p.presence_penalty;
+    const float rep = p.repeat_penalty;
+
+    const BatchAlignedFloatIn ax{reinterpret_cast<device const float4*>(x_base), k / 4u};
+    const BatchUnalignedFloatIn ux{x_base, k};
+
+    if (lane < M) {
+        for (uint j = 0u; j < top_k; ++j) {
+            sg_top_v[sg][lane][j] = -INFINITY;
+            sg_top_id[sg][lane][j] = ~0u;
+        }
+    }
+    uint count = 0u;
+    float min_v = -INFINITY;
+    uint min_id = ~0u;
+    uint min_slot = 0u;
+    uint my_nan = 0u;
+
+    if (!use_shortlist) {
+        const uint tile_rows = simd_count * 4u;
+        const uint num_tiles = scan_len == 0u ? 0u : (scan_len + tile_rows - 1u) / tile_rows;
+        const uint t_begin = uint((ulong(group) * num_tiles) / grid);
+        const uint t_end = uint((ulong(group + 1u) * num_tiles) / grid);
+        for (uint t = t_begin; t < t_end; ++t) {
+            const uint col0 = t * tile_rows + sg * 4u;
+            if (col0 >= scan_len) break;
+            if (fast_aligned && col0 + 4u <= scan_len) {
+                device const uchar* w0 = lm_head_q4_g64 + ulong(col0) * stride;
+                float v0[M], v1[M], v2[M], v3[M];
+                q4_dot_batch_4row_h<64, M>(ax, w0, stride, k, lane, v0, v1, v2, v3);
+                if (lane < M) {
+                    const uchar s0 = token_seen[col0 + 0u];
+                    const uchar s1 = token_seen[col0 + 1u];
+                    const uchar s2 = token_seen[col0 + 2u];
+                    const uchar s3 = token_seen[col0 + 3u];
+                    const float r0 = q4_pick_m<M>(v0, lane);
+                    const float r1 = q4_pick_m<M>(v1, lane);
+                    const float r2 = q4_pick_m<M>(v2, lane);
+                    const float r3 = q4_pick_m<M>(v3, lane);
+                    if (is_nonfinite_bits(r0)) my_nan = 1u;
+                    else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
+                                        lm_apply_penalty(r0, s0, pres, rep), col0 + 0u,
+                                        count, min_v, min_id, min_slot, my_nan);
+                    if (is_nonfinite_bits(r1)) my_nan = 1u;
+                    else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
+                                        lm_apply_penalty(r1, s1, pres, rep), col0 + 1u,
+                                        count, min_v, min_id, min_slot, my_nan);
+                    if (is_nonfinite_bits(r2)) my_nan = 1u;
+                    else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
+                                        lm_apply_penalty(r2, s2, pres, rep), col0 + 2u,
+                                        count, min_v, min_id, min_slot, my_nan);
+                    if (is_nonfinite_bits(r3)) my_nan = 1u;
+                    else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
+                                        lm_apply_penalty(r3, s3, pres, rep), col0 + 3u,
+                                        count, min_v, min_id, min_slot, my_nan);
+                }
+            } else {
+                for (uint d = 0u; d < 4u && col0 + d < scan_len; ++d) {
+                    float v[M];
+                    const uint id = col0 + d;
+                    device const uchar* w = lm_head_q4_g64 + ulong(id) * stride;
+                    if (fast_aligned) q4_dot_batch_1row<64, M, 32, 1, true>(ax, w, k, lane, v);
+                    else q4_dot_batch_fallback<64, M>(ux, w, k, lane, v);
+                    if (lane < M) {
+                        const float r = q4_pick_m<M>(v, lane);
+                        if (is_nonfinite_bits(r)) my_nan = 1u;
+                        else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
+                                            lm_apply_penalty(r, token_seen[id], pres, rep), id,
+                                            count, min_v, min_id, min_slot, my_nan);
+                    }
+                }
+            }
+        }
+    } else {
+        const uint tile_rows = simd_count * 2u;
+        const uint num_tiles = scan_len == 0u ? 0u : (scan_len + tile_rows - 1u) / tile_rows;
+        const uint t_begin = uint((ulong(group) * num_tiles) / grid);
+        const uint t_end = uint((ulong(group + 1u) * num_tiles) / grid);
+        for (uint t = t_begin; t < t_end; ++t) {
+            const uint s0 = t * tile_rows + sg * 2u;
+            if (s0 >= scan_len) break;
+            const bool has_s1 = (s0 + 1u) < scan_len;
+            const uint id0 = shortlist_ids[s0];
+            const uint id1 = has_s1 ? shortlist_ids[s0 + 1u] : id0;
+            device const uchar* w0 = lm_head_q4_g64 + ulong(id0) * stride;
+            device const uchar* w1 = has_s1 ? (lm_head_q4_g64 + ulong(id1) * stride) : w0;
+            float v0[M], v1[M];
+            if (fast_aligned) {
+                if (has_s1) q4_dot_batch_2row<64, M, 1>(ax, w0, w1, k, lane, v0, v1);
+                else q4_dot_batch_1row<64, M, 32, 1, true>(ax, w0, k, lane, v0);
+            } else {
+                q4_dot_batch_fallback<64, M>(ux, w0, k, lane, v0);
+                if (has_s1) q4_dot_batch_fallback<64, M>(ux, w1, k, lane, v1);
+            }
+            if (lane < M) {
+                const float r0 = q4_pick_m<M>(v0, lane);
+                if (is_nonfinite_bits(r0)) my_nan = 1u;
+                else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
+                                    lm_apply_penalty(r0, token_seen[id0], pres, rep), id0,
+                                    count, min_v, min_id, min_slot, my_nan);
+                if (has_s1) {
+                    const float r1 = q4_pick_m<M>(v1, lane);
+                    if (is_nonfinite_bits(r1)) my_nan = 1u;
+                    else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
+                                        lm_apply_penalty(r1, token_seen[id1], pres, rep), id1,
+                                        count, min_v, min_id, min_slot, my_nan);
+                }
+            }
+        }
+    }
+
+    if (lane < M) sg_nan[sg][lane] = my_nan;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint m = sg; m < M; m += simd_count) {
+        if (lane == 0u) {
+            uint gnan = 0u;
+            for (uint s = 0u; s < simd_count; ++s) gnan |= sg_nan[s][m];
+            partial_has_nan[ulong(group) * M + m] = gnan;
+        }
+        float cv[8];
+        uint ci[8];
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 8u; ++c) {
+            const uint idx = c * 32u + lane;
+            const uint src_sg = idx >> 6;
+            const uint src_k = idx & 63u;
+            if (src_sg < simd_count && src_k < top_k) {
+                cv[c] = sg_top_v[src_sg][m][src_k];
+                ci[c] = sg_top_id[src_sg][m][src_k];
+            } else {
+                cv[c] = -INFINITY;
+                ci[c] = ~0u;
+            }
+        }
+        const ulong out_base = (ulong(group) * M + m) * ulong(top_k);
+        for (uint out_k = 0u; out_k < top_k; ++out_k) {
+            float lv = cv[0];
+            uint li = ci[0];
+            uint lc = 0u;
+            #pragma clang loop unroll(full)
+            for (uint c = 1u; c < 8u; ++c) {
+                if (lm_topk_better(cv[c], ci[c], lv, li)) {
+                    lv = cv[c];
+                    li = ci[c];
+                    lc = c;
+                }
+            }
+            const float gmax = simd_max(lv);
+            const uint gid = simd_min((lv == gmax) ? li : ~0u);
+            if (lane == 0u) {
+                partial_vals[out_base + out_k] = gmax;
+                partial_ids[out_base + out_k] = gid;
+            }
+            if (lv == gmax && li == gid && gid != ~0u) {
+                if (lc == 0u) { cv[0] = -INFINITY; ci[0] = ~0u; }
+                else if (lc == 1u) { cv[1] = -INFINITY; ci[1] = ~0u; }
+                else if (lc == 2u) { cv[2] = -INFINITY; ci[2] = ~0u; }
+                else if (lc == 3u) { cv[3] = -INFINITY; ci[3] = ~0u; }
+                else if (lc == 4u) { cv[4] = -INFINITY; ci[4] = ~0u; }
+                else if (lc == 5u) { cv[5] = -INFINITY; ci[5] = ~0u; }
+                else if (lc == 6u) { cv[6] = -INFINITY; ci[6] = ~0u; }
+                else { cv[7] = -INFINITY; ci[7] = ~0u; }
+            }
+        }
+    }
+}
+} // namespace
+
+// Stage 1: 1x-weight-read Penalized Q4_G64 LM Head Top-K (M=1..8, K<=64, NaN-safe).
+// Buffers:
+//   0: constant LmHeadTopKParams& p
+//   1: device const float* hidden         ([first_row + M, hidden_size], FP32)
+//   2: device const uchar* lm_head_q4_g64 ([vocab_size, q4_g64_row_bytes(hidden_size)])
+//   3: device const uchar* token_seen     ([vocab_size], uint8: 0=unseen, nonzero=seen)
+//   4: device const uint* shortlist_ids   ([shortlist_size]; unused when shortlist_size==0)
+//   5: device float* partial_vals         ([num_tgs, M, top_k], FP32 sorted desc)
+//   6: device uint* partial_ids           ([num_tgs, M, top_k], uint32 global vocab IDs, ~0u sentinel)
+//   7: device uint* partial_has_nan       ([num_tgs, M], uint32 0 or 1)
+// Grid: {num_tgs} (recommended {256} full vocab, {128} shortlist)
+// Threadgroup: {128} (4 SIMDs/TG; must have simd_count <= 4)
+kernel void lm_head_topk_penalized_q4_g64_batch_kernel(constant LmHeadTopKParams& p [[buffer(0)]],
+                                                       device const float* hidden [[buffer(1)]],
+                                                       device const uchar* lm_head_q4_g64 [[buffer(2)]],
+                                                       device const uchar* token_seen [[buffer(3)]],
+                                                       device const uint* shortlist_ids [[buffer(4)]],
+                                                       device float* partial_vals [[buffer(5)]],
+                                                       device uint* partial_ids [[buffer(6)]],
+                                                       device uint* partial_has_nan [[buffer(7)]],
+                                                       uint group [[threadgroup_position_in_grid]],
+                                                       uint grid [[threadgroups_per_grid]],
+                                                       uint lane [[thread_index_in_simdgroup]],
+                                                       uint sg [[simdgroup_index_in_threadgroup]],
+                                                       uint simd_count [[simdgroups_per_threadgroup]]) {
+    if (p.rows == 0u || p.rows > 8u || p.hidden_size == 0u || (p.hidden_size % 64u) != 0u ||
+        simd_count == 0u || simd_count > 4u) return;
+
+    threadgroup float sg_top_v[4][8][65];
+    threadgroup uint sg_top_id[4][8][65];
+    threadgroup uint sg_nan[4][8];
+
+    switch (p.rows) {
+        case 1u: lm_head_topk_penalized_impl<1>(p, hidden, lm_head_q4_g64, token_seen, shortlist_ids,
+            partial_vals, partial_ids, partial_has_nan, sg_top_v, sg_top_id, sg_nan,
+            group, grid, lane, sg, simd_count); break;
+        case 2u: lm_head_topk_penalized_impl<2>(p, hidden, lm_head_q4_g64, token_seen, shortlist_ids,
+            partial_vals, partial_ids, partial_has_nan, sg_top_v, sg_top_id, sg_nan,
+            group, grid, lane, sg, simd_count); break;
+        case 3u: lm_head_topk_penalized_impl<3>(p, hidden, lm_head_q4_g64, token_seen, shortlist_ids,
+            partial_vals, partial_ids, partial_has_nan, sg_top_v, sg_top_id, sg_nan,
+            group, grid, lane, sg, simd_count); break;
+        case 4u: lm_head_topk_penalized_impl<4>(p, hidden, lm_head_q4_g64, token_seen, shortlist_ids,
+            partial_vals, partial_ids, partial_has_nan, sg_top_v, sg_top_id, sg_nan,
+            group, grid, lane, sg, simd_count); break;
+        case 5u: lm_head_topk_penalized_impl<5>(p, hidden, lm_head_q4_g64, token_seen, shortlist_ids,
+            partial_vals, partial_ids, partial_has_nan, sg_top_v, sg_top_id, sg_nan,
+            group, grid, lane, sg, simd_count); break;
+        case 6u: lm_head_topk_penalized_impl<6>(p, hidden, lm_head_q4_g64, token_seen, shortlist_ids,
+            partial_vals, partial_ids, partial_has_nan, sg_top_v, sg_top_id, sg_nan,
+            group, grid, lane, sg, simd_count); break;
+        case 7u: lm_head_topk_penalized_impl<7>(p, hidden, lm_head_q4_g64, token_seen, shortlist_ids,
+            partial_vals, partial_ids, partial_has_nan, sg_top_v, sg_top_id, sg_nan,
+            group, grid, lane, sg, simd_count); break;
+        default: lm_head_topk_penalized_impl<8>(p, hidden, lm_head_q4_g64, token_seen, shortlist_ids,
+            partial_vals, partial_ids, partial_has_nan, sg_top_v, sg_top_id, sg_nan,
+            group, grid, lane, sg, simd_count); break;
+    }
+}
+
+// Stage 2: Exact 6-step SIMD32 bitonic Top-K (K <= 64) merge + NaN reduction across num_tgs blocks.
+// Buffers:
+//   0: constant LmHeadTopKParams& p      (rows=M, top_k in 1..64, num_tgs=Stage-1 grid.x)
+//   1: device const float* partial_vals  ([num_tgs, M, top_k], FP32 sorted desc)
+//   2: device const uint* partial_ids    ([num_tgs, M, top_k], uint32)
+//   3: device const uint* partial_has_nan ([num_tgs, M], uint32)
+//   4: device float* out_vals            ([M, top_k], FP32 exact global top-K sorted desc)
+//   5: device uint* out_ids              ([M, top_k], uint32)
+//   6: device uint* out_has_nan          ([M], uint32 0 or 1)
+// Grid: {M}
+// Threadgroup: {256} (8 SIMDs/TG; must have simd_count <= 8)
+kernel void lm_head_topk_merge_batch_kernel(constant LmHeadTopKParams& p [[buffer(0)]],
+                                            device const float* partial_vals [[buffer(1)]],
+                                            device const uint* partial_ids [[buffer(2)]],
+                                            device const uint* partial_has_nan [[buffer(3)]],
+                                            device float* out_vals [[buffer(4)]],
+                                            device uint* out_ids [[buffer(5)]],
+                                            device uint* out_has_nan [[buffer(6)]],
+                                            uint m [[threadgroup_position_in_grid]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg [[simdgroup_index_in_threadgroup]],
+                                            uint simd_count [[simdgroups_per_threadgroup]]) {
+    if (m >= p.rows || simd_count == 0u || simd_count > 8u) return;
+    const uint top_k = clamp(p.top_k, 1u, 64u);
+    const uint min_lane = (top_k <= 32u) ? (top_k - 1u) : (top_k - 33u);
+
+    float v0 = -INFINITY, v1 = -INFINITY;
+    uint id0 = ~0u, id1 = ~0u;
+    uint my_nan = 0u;
+
+    for (uint g = sg; g < p.num_tgs; g += simd_count) {
+        if (partial_has_nan[ulong(g) * p.rows + m] != 0u) my_nan = 1u;
+        const ulong base = (ulong(g) * p.rows + m) * ulong(top_k);
+        const float inc_max_v = partial_vals[base];
+        const uint inc_max_id = partial_ids[base];
+        const float cur_min_v = (top_k <= 32u) ? simd_broadcast(v0, min_lane) : simd_broadcast(v1, min_lane);
+        const uint cur_min_id = (top_k <= 32u) ? simd_broadcast(id0, min_lane) : simd_broadcast(id1, min_lane);
+        if (lm_topk_better(inc_max_v, inc_max_id, cur_min_v, cur_min_id)) {
+            const uint r0 = 63u - lane;
+            const uint r1 = 31u - lane;
+            const float inc0_v = (r0 < top_k) ? partial_vals[base + r0] : -INFINITY;
+            const uint inc0_id = (r0 < top_k) ? partial_ids[base + r0] : ~0u;
+            const float inc1_v = (r1 < top_k) ? partial_vals[base + r1] : -INFINITY;
+            const uint inc1_id = (r1 < top_k) ? partial_ids[base + r1] : ~0u;
+            lm_bitonic_merge64_step(v0, id0, v1, id1, inc0_v, inc0_id, inc1_v, inc1_id, lane);
+        }
+    }
+
+    threadgroup float tg_v[8][64];
+    threadgroup uint tg_id[8][64];
+    threadgroup uint tg_nan[8];
+    tg_v[sg][lane] = v0;
+    tg_id[sg][lane] = id0;
+    tg_v[sg][32u + lane] = v1;
+    tg_id[sg][32u + lane] = id1;
+    if (lane == 0u) tg_nan[sg] = my_nan;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint gnan = tg_nan[0];
+        for (uint s = 1u; s < simd_count; ++s) {
+            gnan |= tg_nan[s];
+            const uint r0 = 63u - lane;
+            const uint r1 = 31u - lane;
+            lm_bitonic_merge64_step(v0, id0, v1, id1,
+                                    tg_v[s][r0], tg_id[s][r0],
+                                    tg_v[s][r1], tg_id[s][r1], lane);
+        }
+        const ulong out_base = ulong(m) * ulong(top_k);
+        if (lane < top_k) {
+            out_vals[out_base + lane] = v0;
+            out_ids[out_base + lane] = id0;
+        }
+        if (32u + lane < top_k) {
+            out_vals[out_base + 32u + lane] = v1;
+            out_ids[out_base + 32u + lane] = id1;
+        }
+        if (lane == 0u) {
+            out_has_nan[m] = gnan;
+        }
+    }
+}
 #endif // QWEN4_Q4_HELPERS_ONLY

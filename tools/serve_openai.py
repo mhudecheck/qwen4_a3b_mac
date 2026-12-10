@@ -263,6 +263,19 @@ class EngineBackend:
             cmd.append("--parallel-verify")
         if self.args.shortlist is not None:
             cmd.extend(["--shortlist", str(self.args.shortlist)])
+        cmd.extend([
+            "--temp", str(self.args.temp),
+            "--top-k", str(self.args.top_k),
+            "--top-p", str(self.args.top_p),
+            "--presence-penalty", str(self.args.presence_penalty),
+            "--repeat-penalty", str(self.args.repeat_penalty),
+            "--repeat-last-n", str(self.args.repeat_last_n),
+            "--seed", str(self.args.seed),
+        ])
+        if self.args.think_loop_guard:
+            cmd.append("--think-loop-guard")
+        if self.args.max_think_tokens > 0:
+            cmd.extend(["--max-think-tokens", str(self.args.max_think_tokens)])
 
         print(f"[serve_openai] launching: {' '.join(cmd)}", file=sys.stderr, flush=True)
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -272,7 +285,10 @@ class EngineBackend:
             raise RuntimeError(f"qwen4_m5 serve failed to start (got {ready!r})")
         print(f"[serve_openai] engine READY on http://{self.args.host}:{self.args.port}/v1 "
               f"(model={self.model_id}, ctx={self.args.max_context}, kv={self.args.kv_cache}, "
-              f"chunk={self.args.prefill_chunk}, spec={self.args.spec})",
+              f"chunk={self.args.prefill_chunk}, spec={self.args.spec}, temp={self.args.temp}, "
+              f"top_k={self.args.top_k}, top_p={self.args.top_p}, pres={self.args.presence_penalty}, "
+              f"rep={self.args.repeat_penalty}, think_guard={self.args.think_loop_guard}, "
+              f"max_think={self.args.max_think_tokens})",
               file=sys.stderr, flush=True)
         return proc
 
@@ -339,13 +355,18 @@ class EngineBackend:
             ids = ids[:keep_head] + ids[-keep_tail:]
         return ids
 
-    def generate_stream(self, prompt_ids, max_tokens):
+    def generate_stream(self, prompt_ids, max_tokens, sampling=None):
         """Yields ('tok', [ids]) chunks, then ('stats', stats_str)."""
         with self.lock:
             if self.proc.poll() is not None:
                 self.proc = self._start_engine()
             avail = self.max_context - len(prompt_ids)
             n = max(1, min(int(max_tokens), avail))
+            if sampling is not None:
+                self.proc.stdin.write(
+                    f"SAMPLE {sampling['temp']} {sampling['top_k']} {sampling['top_p']} "
+                    f"{sampling['presence_penalty']} {sampling['repeat_penalty']} {sampling['seed']}\n"
+                )
             self.proc.stdin.write(f"{n} {','.join(map(str, prompt_ids))}\n")
             self.proc.stdin.flush()
             while True:
@@ -409,6 +430,17 @@ def make_handler(backend):
                     "kv_cache": backend.args.kv_cache,
                     "prefill_chunk": backend.args.prefill_chunk,
                     "spec": backend.args.spec,
+                    "sampling": {
+                        "temperature": backend.args.temp,
+                        "top_k": backend.args.top_k,
+                        "top_p": backend.args.top_p,
+                        "presence_penalty": backend.args.presence_penalty,
+                        "repeat_penalty": backend.args.repeat_penalty,
+                        "repeat_last_n": backend.args.repeat_last_n,
+                        "seed": backend.args.seed,
+                    },
+                    "think_loop_guard": backend.args.think_loop_guard,
+                    "max_think_tokens": backend.args.max_think_tokens,
                 })
             else:
                 self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
@@ -457,13 +489,30 @@ def make_handler(backend):
             created = int(time.time())
             req_model = req.get("model") or backend.model_id
 
+            req_temp = req.get("temperature")
+            req_top_k = req.get("top_k")
+            req_top_p = req.get("top_p")
+            req_pres = req.get("presence_penalty")
+            req_rep = req.get("repetition_penalty")
+            if req_rep is None:
+                req_rep = req.get("repeat_penalty")
+            req_seed = req.get("seed")
+            sampling = {
+                "temp": max(0.0, float(backend.args.temp if req_temp is None else req_temp)),
+                "top_k": max(0, int(backend.args.top_k if req_top_k is None else req_top_k)),
+                "top_p": min(1.0, max(1e-6, float(backend.args.top_p if req_top_p is None else req_top_p))),
+                "presence_penalty": float(backend.args.presence_penalty if req_pres is None else req_pres),
+                "repeat_penalty": max(1e-4, float(backend.args.repeat_penalty if req_rep is None else req_rep)),
+                "seed": int(backend.args.seed if req_seed is None else req_seed) & 0xFFFFFFFFFFFFFFFF,
+            }
+
             try:
                 if stream:
                     self._handle_stream(cid, created, req_model, prompt_ids, int(max_tokens),
-                                        tools, stop_seqs, include_usage)
+                                        tools, stop_seqs, include_usage, sampling)
                 else:
                     self._handle_non_stream(cid, created, req_model, prompt_ids, int(max_tokens),
-                                            tools, stop_seqs)
+                                            tools, stop_seqs, sampling)
             except BrokenPipeError:
                 pass
             except Exception as exc:
@@ -476,7 +525,7 @@ def make_handler(backend):
             self.wfile.write(data)
             self.wfile.flush()
 
-        def _handle_stream(self, cid, created, model, prompt_ids, max_tokens, tools, stop_seqs, include_usage):
+        def _handle_stream(self, cid, created, model, prompt_ids, max_tokens, tools, stop_seqs, include_usage, sampling):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -499,108 +548,159 @@ def make_handler(backend):
             emitted_think_len = 0
             emitted_content_len = 0
             hit_stop = False
-            stats_str = ""
+            stats_parts = []
 
-            # Run generator in a worker thread so we can send SSE keepalives during long prefills.
-            ev_q = queue.Queue()
+            def run_stream_pass(pass_prompt_ids, pass_max_tokens, pass_sampling):
+                nonlocal in_think, in_tool_call, emitted_think_len, emitted_content_len, hit_stop
+                ev_q = queue.Queue()
+                pass_stats = ""
 
-            def producer():
-                try:
-                    for item in backend.generate_stream(prompt_ids, max_tokens):
-                        ev_q.put(item)
-                    ev_q.put(("eof", None))
-                except Exception as exc:
-                    ev_q.put(("err", str(exc)))
+                def producer():
+                    try:
+                        for item in backend.generate_stream(pass_prompt_ids, pass_max_tokens, sampling=pass_sampling):
+                            ev_q.put(item)
+                        ev_q.put(("eof", None))
+                    except Exception as exc:
+                        ev_q.put(("err", str(exc)))
 
-            threading.Thread(target=producer, daemon=True).start()
+                threading.Thread(target=producer, daemon=True).start()
 
-            while True:
-                try:
-                    kind, payload = ev_q.get(timeout=3.0)
-                except queue.Empty:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    continue
-                if kind == "eof":
-                    break
-                if kind == "err":
-                    self._write_sse({
-                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                        "choices": [{"index": 0, "delta": {"content": f"\n[engine error: {payload}]"}, "finish_reason": None}],
-                    })
-                    self._write_sse({
-                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    })
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-                    return
-                if kind == "stats":
-                    stats_str = payload
-                    continue
-                for tid in payload:
-                    if tid in backend.stop_ids:
-                        hit_stop = True
+                while True:
+                    try:
+                        kind, payload = ev_q.get(timeout=3.0)
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        continue
+                    if kind == "eof":
                         break
-                    all_ids.append(tid)
-                    if tid == backend.think_start_id:
-                        in_think = True
+                    if kind == "err":
+                        self._write_sse({
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                            "choices": [{"index": 0, "delta": {"content": f"\n[engine error: {payload}]"}, "finish_reason": None}],
+                        })
+                        self._write_sse({
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        })
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        return None
+                    if kind == "stats":
+                        pass_stats = payload
                         continue
-                    if tid == backend.think_end_id:
-                        # Flush any remaining reasoning text
-                        if think_ids:
-                            full_t = backend.tokenizer.decode(think_ids)
-                            delta_t = full_t[emitted_think_len:]
-                            if delta_t:
-                                self._write_sse({
-                                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                                    "choices": [{"index": 0, "delta": {"reasoning_content": delta_t}, "finish_reason": None}],
-                                })
-                                emitted_think_len = len(full_t)
-                        in_think = False
-                        continue
-                    if tools and tid == backend.tool_start_id:
-                        in_tool_call = True
-                        tool_ids.append(tid)
-                        continue
-                    if in_tool_call:
-                        tool_ids.append(tid)
-                        continue
-                    if in_think:
-                        think_ids.append(tid)
-                    else:
-                        content_ids.append(tid)
+                    for tid in payload:
+                        if tid in backend.stop_ids:
+                            hit_stop = True
+                            break
+                        all_ids.append(tid)
+                        if tid == backend.think_start_id:
+                            in_think = True
+                            continue
+                        if tid == backend.think_end_id:
+                            if think_ids:
+                                full_t = backend.tokenizer.decode(think_ids)
+                                delta_t = full_t[emitted_think_len:]
+                                if delta_t:
+                                    self._write_sse({
+                                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                                        "choices": [{"index": 0, "delta": {"reasoning_content": delta_t}, "finish_reason": None}],
+                                    })
+                                    emitted_think_len = len(full_t)
+                            in_think = False
+                            continue
+                        if tools and tid == backend.tool_start_id:
+                            in_tool_call = True
+                            tool_ids.append(tid)
+                            continue
+                        if in_tool_call:
+                            tool_ids.append(tid)
+                            continue
+                        if in_think:
+                            think_ids.append(tid)
+                        else:
+                            content_ids.append(tid)
 
-                # Emit incremental UTF-8-safe deltas for reasoning or content
-                if in_think and think_ids:
+                    if in_think and think_ids:
+                        full_t = backend.tokenizer.decode(think_ids)
+                        safe_t = full_t[:-1] if full_t.endswith("\ufffd") else full_t
+                        delta_t = safe_t[emitted_think_len:]
+                        if delta_t:
+                            self._write_sse({
+                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                                "choices": [{"index": 0, "delta": {"reasoning_content": delta_t}, "finish_reason": None}],
+                            })
+                            emitted_think_len = len(safe_t)
+                    elif not in_tool_call and content_ids:
+                        full_c = backend.tokenizer.decode(content_ids)
+                        safe_c = full_c[:-1] if full_c.endswith("\ufffd") else full_c
+                        for s in stop_seqs:
+                            pos = safe_c.find(s)
+                            if pos != -1:
+                                safe_c = safe_c[:pos]
+                                hit_stop = True
+                                break
+                        delta_c = safe_c[emitted_content_len:]
+                        if delta_c:
+                            self._write_sse({
+                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                                "choices": [{"index": 0, "delta": {"content": delta_c}, "finish_reason": None}],
+                            })
+                            emitted_content_len = len(safe_c)
+                return pass_stats
+
+            stats_p1 = run_stream_pass(prompt_ids, max_tokens, sampling)
+            if stats_p1 is None:
+                return
+            stats_parts.append(stats_p1)
+
+            # Seamless <think> repetition-loop breaker -> close </think>\n + instant prefill_continue!
+            if "loop_break=1" in stats_p1 and in_think and not hit_stop:
+                if think_ids:
                     full_t = backend.tokenizer.decode(think_ids)
-                    safe_t = full_t[:-1] if full_t.endswith("\ufffd") else full_t
-                    delta_t = safe_t[emitted_think_len:]
+                    delta_t = full_t[emitted_think_len:]
                     if delta_t:
                         self._write_sse({
                             "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                             "choices": [{"index": 0, "delta": {"reasoning_content": delta_t}, "finish_reason": None}],
                         })
-                        emitted_think_len = len(safe_t)
-                elif not in_tool_call and content_ids:
-                    full_c = backend.tokenizer.decode(content_ids)
-                    safe_c = full_c[:-1] if full_c.endswith("\ufffd") else full_c
-                    # Trim if caller supplied stop sequence
-                    for s in stop_seqs:
-                        pos = safe_c.find(s)
-                        if pos != -1:
-                            safe_c = safe_c[:pos]
-                            hit_stop = True
-                            break
-                    delta_c = safe_c[emitted_content_len:]
-                    if delta_c:
-                        self._write_sse({
-                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                            "choices": [{"index": 0, "delta": {"content": delta_c}, "finish_reason": None}],
-                        })
-                        emitted_content_len = len(safe_c)
+                        emitted_think_len = len(full_t)
+                self._write_sse({
+                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                    "choices": [{"index": 0, "delta": {"reasoning_content": "\n[stopped repetitive thinking]"}, "finish_reason": None}],
+                })
+                in_think = False
+                close_ids = backend.tokenizer.encode("</think>\n")
+                all_ids.extend(close_ids)
+                rem_tokens = max_tokens - len(all_ids)
+                if rem_tokens > 0:
+                    cont_sampling = dict(sampling)
+                    if cont_sampling["seed"]:
+                        cont_sampling["seed"] = (cont_sampling["seed"] + 1) & 0xFFFFFFFFFFFFFFFF
+                    stats_p2 = run_stream_pass(prompt_ids + all_ids, rem_tokens, cont_sampling)
+                    if stats_p2 is None:
+                        return
+                    stats_parts.append(f"cont[{stats_p2}]")
+
+            stats_str = " ".join(p for p in stats_parts if p)
 
             # Final flush of any held-back bytes or parsed tool calls
+            if not in_tool_call and content_ids:
+                full_c = backend.tokenizer.decode(content_ids)
+                for s in stop_seqs:
+                    pos = full_c.find(s)
+                    if pos != -1:
+                        full_c = full_c[:pos]
+                        hit_stop = True
+                        break
+                delta_c = full_c[emitted_content_len:]
+                if delta_c:
+                    self._write_sse({
+                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                        "choices": [{"index": 0, "delta": {"content": delta_c}, "finish_reason": None}],
+                    })
+                    emitted_content_len = len(full_c)
+
             finish_reason = "stop" if (hit_stop or len(all_ids) < max_tokens) else "length"
             emitted_calls = []
             if tool_ids:
@@ -642,19 +742,43 @@ def make_handler(backend):
             print(f"[serve_openai] stream prompt={len(prompt_ids)} max_tok={max_tokens} gen={len(all_ids)} finish={finish_reason} {stats_str}",
                   file=sys.stderr, flush=True)
 
-        def _handle_non_stream(self, cid, created, model, prompt_ids, max_tokens, tools, stop_seqs):
+        def _handle_non_stream(self, cid, created, model, prompt_ids, max_tokens, tools, stop_seqs, sampling):
             all_ids = []
             hit_stop = False
-            stats_str = ""
-            for kind, payload in backend.generate_stream(prompt_ids, max_tokens):
+            stats_parts = []
+            stats_p1 = ""
+            for kind, payload in backend.generate_stream(prompt_ids, max_tokens, sampling=sampling):
                 if kind == "stats":
-                    stats_str = payload
+                    stats_p1 = payload
                     continue
                 for tid in payload:
                     if tid in backend.stop_ids:
                         hit_stop = True
                         break
                     all_ids.append(tid)
+            stats_parts.append(stats_p1)
+
+            if ("loop_break=1" in stats_p1 and not hit_stop and
+                    backend.think_end_id is not None and backend.think_end_id not in all_ids):
+                all_ids.extend(backend.tokenizer.encode("</think>\n"))
+                rem_tokens = max_tokens - len(all_ids)
+                if rem_tokens > 0:
+                    cont_sampling = dict(sampling)
+                    if cont_sampling["seed"]:
+                        cont_sampling["seed"] = (cont_sampling["seed"] + 1) & 0xFFFFFFFFFFFFFFFF
+                    stats_p2 = ""
+                    for kind, payload in backend.generate_stream(prompt_ids + all_ids, rem_tokens, sampling=cont_sampling):
+                        if kind == "stats":
+                            stats_p2 = payload
+                            continue
+                        for tid in payload:
+                            if tid in backend.stop_ids:
+                                hit_stop = True
+                                break
+                            all_ids.append(tid)
+                    stats_parts.append(f"cont[{stats_p2}]")
+
+            stats_str = " ".join(p for p in stats_parts if p)
 
             raw_text = backend.tokenizer.decode(all_ids)
             reasoning = ""
@@ -746,6 +870,16 @@ def main():
     parser.add_argument("--max-context", type=int, default=262144)
     parser.add_argument("--prefill-chunk", type=int, default=512)
     parser.add_argument("--default-max-tokens", type=int, default=4096)
+    parser.add_argument("--temp", type=float, default=0.6)
+    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--presence-penalty", type=float, default=1.0)
+    parser.add_argument("--repeat-penalty", type=float, default=1.05)
+    parser.add_argument("--repeat-last-n", type=int, default=256)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--max-think-tokens", type=int, default=0)
+    parser.add_argument("--think-loop-guard", action="store_true", default=True)
+    parser.add_argument("--no-think-loop-guard", dest="think_loop_guard", action="store_false")
     args = parser.parse_args()
 
     if args.model_id is None:

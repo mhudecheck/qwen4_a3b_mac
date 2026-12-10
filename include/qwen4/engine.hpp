@@ -59,6 +59,19 @@ struct MtpStepResult {
     bool draft_accepted; // True iff draft_token was also committed to the sequence.
 };
 
+struct SamplingOptions {
+    float temperature = 0.0f;         // 0 = greedy argmax; >0 = top-k/top-p softmax sampling
+    std::uint32_t top_k = 20;         // 0 or >64 clamped to 64 when temperature > 0 (GPU top-K)
+    float top_p = 0.95f;              // nucleus sampling threshold in (0, 1]
+    float presence_penalty = 0.0f;    // OpenAI-style flat logit subtraction for seen generated tokens
+    float repeat_penalty = 1.0f;      // llama.cpp/HF multiplicative penalty (>= 1.0) for seen generated tokens
+    std::uint32_t repeat_last_n = 256;// sliding window of recent generated tokens (0 = all generated in turn)
+    std::uint64_t seed = 0;           // 0 = random seed per session; nonzero = deterministic PRNG
+    [[nodiscard]] bool active() const noexcept {
+        return temperature > 0.0f || presence_penalty != 0.0f || repeat_penalty != 1.0f;
+    }
+};
+
 enum class SpeculativeMode : std::uint32_t { none = 0, ngram = 1, mtp = 2, dflash2 = 3 };
 struct SpeculativeOptions {
     SpeculativeMode mode = SpeculativeMode::none;
@@ -122,6 +135,8 @@ public:
     [[nodiscard]] bool mtp_available() const noexcept;
     [[nodiscard]] bool dflash2_available() const noexcept;
     void reset_sequence();
+    void set_sampling(const SamplingOptions& options);
+    void reset_sampling_history();
 
     // Replace sequence state with a nonempty prompt. Only compute/return the
     // final prompt row's logits. prefill_continue appends to live caches without

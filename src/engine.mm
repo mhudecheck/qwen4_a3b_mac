@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
@@ -26,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <sys/mman.h>
@@ -182,6 +184,8 @@ constexpr auto df2_attn_combine = "dflash2_sliding_gqa_combine_kernel"sv;
 constexpr auto df2_sel_proj = "dflash2_selector_hidden_proj_kernel"sv;
 constexpr auto df2_topk16_s1 = "dflash2_lm_head_topk16_q4_g64_kernel"sv;
 constexpr auto df2_topk16_s2 = "dflash2_topk16_merge_kernel"sv;
+constexpr auto lm_topk_penalized_batch = "lm_head_topk_penalized_q4_g64_batch_kernel"sv;
+constexpr auto lm_topk_merge_batch = "lm_head_topk_merge_batch_kernel"sv;
 constexpr std::array kernels{rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kernel, lm_q4,
     linear_q4, linear_q4_inject, lm_q4_g64, hc_q4_down, hc_q4_up, argmax1, argmax2, moe_q4_gu, moe_q4_dr,
     dn_conv, dn_fast, qsa_norm_cache, idx_norm_cache,
@@ -204,6 +208,7 @@ constexpr std::array kernels{rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kern
     dn_prefill_conv_prep, dn_prefill_out_norm, qsa_sparse_prefill_q4kv_gqa,
     df2_rmsnorm, df2_lin_f16, df2_mlp_f16, df2_dynconv, df2_q_rope, df2_kv_rope,
     df2_attn, df2_attn_splitkv, df2_attn_combine, df2_sel_proj, df2_topk16_s1, df2_topk16_s2,
+    lm_topk_penalized_batch, lm_topk_merge_batch,
     lm_q3, linear_q3, router_kernel, moe_decode, moe_q3, moe_prefill, dn_decode, dn_prefill, dn_out,
     qkv_kernel, idx_proj, idx_compress, idx_bounds, idx_score, index_kernel, sparse_kernel, qsa_out, ple_kernel};
 constexpr std::array mpp_prefill_kernels{
@@ -251,6 +256,371 @@ struct alignas(16) DFlash2TopKParams {
     std::uint32_t m, hidden_size, vocab_size, first_row;
     std::uint32_t shortlist_size, num_tgs, reserved0, reserved1;
 };
+struct alignas(16) LmHeadTopKParams {
+    std::uint32_t rows, hidden_size, vocab_size, first_row;
+    std::uint32_t top_k, num_tgs;
+    float presence_penalty, repeat_penalty;
+    std::uint32_t shortlist_size, reserved0, reserved1, reserved2;
+};
+static_assert(std::is_trivial_v<LmHeadTopKParams> && std::is_standard_layout_v<LmHeadTopKParams> &&
+              alignof(LmHeadTopKParams) == 16 && sizeof(LmHeadTopKParams) == 48);
+
+constexpr std::uint32_t max_gpu_top_k = 64u;
+
+inline float apply_logit_penalty_cpu(float val, bool seen, float presence_penalty, float repeat_penalty) noexcept {
+    if (!seen) return val;
+    val -= presence_penalty;
+    if (repeat_penalty != 1.0f) {
+        val = (val > 0.0f) ? (val / repeat_penalty) : (val * repeat_penalty);
+    }
+    return val;
+}
+
+inline std::uint32_t effective_top_k(const SamplingOptions& opts, std::uint32_t batch_m = 1u) noexcept {
+    if (opts.temperature > 0.0f) {
+        return (opts.top_k == 0u || opts.top_k > max_gpu_top_k) ? max_gpu_top_k : opts.top_k;
+    }
+    const std::uint32_t min_k = (batch_m > 1u) ? std::max<std::uint32_t>(batch_m + 8u, 16u) : 1u;
+    const std::uint32_t req = opts.top_k > 0u ? std::min(opts.top_k, max_gpu_top_k) : max_gpu_top_k;
+    return std::clamp(std::max(min_k, req), 1u, max_gpu_top_k);
+}
+
+struct TopKDist {
+    std::uint32_t count = 0;
+    std::array<TokenId, max_gpu_top_k> ids{};
+    std::array<double, max_gpu_top_k> probs{};
+
+    [[nodiscard]] double prob_of(TokenId tok) const noexcept {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (ids[i] == tok) return probs[i];
+        }
+        return 0.0;
+    }
+};
+
+struct DraftProposal {
+    TokenId token = 0;
+    TopKDist q{};
+};
+
+TokenId sample_from_dist(const TopKDist& dist, double u) {
+    if (dist.count == 0u) throw std::runtime_error("sampling distribution is empty");
+    double acc = 0.0;
+    for (std::uint32_t i = 0; i < dist.count; ++i) {
+        acc += dist.probs[i];
+        if (u < acc) return dist.ids[i];
+    }
+    return dist.ids[dist.count - 1u];
+}
+
+TopKDist build_target_probs(const float* vals, const std::uint32_t* ids, std::uint32_t k,
+                            const SamplingOptions& opts,
+                            std::span<const TokenId> extra_penalized = {}) {
+    std::array<std::pair<float, TokenId>, max_gpu_top_k> items{};
+    std::uint32_t n = 0;
+    const bool apply_extra = !extra_penalized.empty() &&
+                             (opts.presence_penalty != 0.0f || opts.repeat_penalty != 1.0f);
+    for (std::uint32_t i = 0; i < k && n < max_gpu_top_k; ++i) {
+        if (ids[i] >= V || !std::isfinite(vals[i])) continue;
+        float v = vals[i];
+        if (apply_extra) {
+            for (const TokenId ep : extra_penalized) {
+                if (ep == ids[i]) {
+                    v = apply_logit_penalty_cpu(v, true, opts.presence_penalty, opts.repeat_penalty);
+                    break;
+                }
+            }
+        }
+        items[n++] = {v, ids[i]};
+    }
+    if (n == 0u) throw std::runtime_error("GPU top-K returned no valid token");
+    if (apply_extra) {
+        std::sort(items.begin(), items.begin() + n, [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+    }
+    TopKDist dist{};
+    if (opts.temperature <= 0.0f) {
+        dist.count = 1u;
+        dist.ids[0] = items[0].second;
+        dist.probs[0] = 1.0;
+        return dist;
+    }
+    const double inv_t = 1.0 / static_cast<double>(opts.temperature);
+    const double max_v = static_cast<double>(items[0].first);
+    std::array<double, max_gpu_top_k> probs{};
+    double sum_w = 0.0;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const double w = std::exp((static_cast<double>(items[i].first) - max_v) * inv_t);
+        probs[i] = w;
+        sum_w += w;
+    }
+    if (!(sum_w > 0.0) || !std::isfinite(sum_w)) {
+        dist.count = 1u;
+        dist.ids[0] = items[0].second;
+        dist.probs[0] = 1.0;
+        return dist;
+    }
+    for (std::uint32_t i = 0; i < n; ++i) probs[i] /= sum_w;
+
+    std::uint32_t keep = n;
+    if (opts.top_p < 1.0f) {
+        double cumsum = 0.0;
+        keep = 0u;
+        const double p_thresh = static_cast<double>(opts.top_p);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            if (i == 0u || cumsum < p_thresh) {
+                cumsum += probs[i];
+                keep = i + 1u;
+            } else {
+                break;
+            }
+        }
+        if (cumsum > 0.0) {
+            for (std::uint32_t i = 0; i < keep; ++i) probs[i] /= cumsum;
+        }
+    }
+    dist.count = keep;
+    for (std::uint32_t i = 0; i < keep; ++i) {
+        dist.ids[i] = items[i].second;
+        dist.probs[i] = probs[i];
+    }
+    return dist;
+}
+
+struct SamplingTracker {
+    SamplingOptions opts{};
+    std::uint64_t rng_state = 0;
+    bool rng_seeded = false;
+    Arena arena;
+    BufferSlice token_seen_buf{};
+    std::vector<std::uint32_t> counts;
+    std::deque<TokenId> recent;
+
+    explicit SamplingTracker(Metal4Runtime& rt) : arena(rt, false, ResidencyGroup::shared) {}
+
+    void release() noexcept {
+        arena.clear();
+        token_seen_buf = {};
+        counts.clear();
+        recent.clear();
+    }
+
+    void ensure_buffers(Metal4Runtime& rt) {
+        if (!token_seen_buf.buffer.id) {
+            token_seen_buf = arena.take(V, "sampling token_seen", true);
+            counts.assign(V, 0u);
+            recent.clear();
+        }
+    }
+
+    void reseed(bool force_if_zero = false) {
+        if (opts.seed != 0u) {
+            rng_state = engram::splitmix64(opts.seed ^ 0x9e3779b97f4a7c15ull);
+            rng_seeded = true;
+        } else if (!rng_seeded || force_if_zero) {
+            std::random_device rd;
+            const auto t = static_cast<std::uint64_t>(
+                std::chrono::high_resolution_clock::now().time_since_epoch().count());
+            const auto r = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+            rng_state = engram::splitmix64(t ^ r ^ 0xd1b54a32d192ed03ull);
+            rng_seeded = true;
+        }
+    }
+
+    void set_options(const SamplingOptions& next) {
+        if (!std::isfinite(next.temperature) || next.temperature < 0.0f)
+            throw std::invalid_argument("sampling temperature must be finite and >= 0");
+        if (!std::isfinite(next.top_p) || next.top_p <= 0.0f || next.top_p > 1.0f)
+            throw std::invalid_argument("sampling top_p must be in (0, 1]");
+        if (!std::isfinite(next.presence_penalty))
+            throw std::invalid_argument("sampling presence_penalty must be finite");
+        if (!std::isfinite(next.repeat_penalty) || next.repeat_penalty <= 0.0f)
+            throw std::invalid_argument("sampling repeat_penalty must be finite and > 0");
+        opts = next;
+        reseed(false);
+    }
+
+    void reset_history(Metal4Runtime& rt, bool reseed_deterministic = false) {
+        if (token_seen_buf.buffer.id) {
+            auto view = rt.map_shared(token_seen_buf);
+            std::memset(view.data(), 0, V);
+            std::fill(counts.begin(), counts.end(), 0u);
+        }
+        recent.clear();
+        if (reseed_deterministic && opts.seed != 0u) reseed(false);
+    }
+
+    [[nodiscard]] const std::uint8_t* seen_ptr(Metal4Runtime& rt) const {
+        return token_seen_buf.buffer.id ? mapped<const std::uint8_t>(rt, token_seen_buf) : nullptr;
+    }
+
+    void record_token(Metal4Runtime& rt, TokenId tok) {
+        if (!opts.active() || tok >= V) return;
+        ensure_buffers(rt);
+        auto* seen = mapped<std::uint8_t>(rt, token_seen_buf);
+        if (++counts[tok] == 1u) seen[tok] = 1u;
+        if (opts.repeat_last_n > 0u) {
+            recent.push_back(tok);
+            while (recent.size() > opts.repeat_last_n) {
+                const TokenId old = recent.front();
+                recent.pop_front();
+                if (old < V && counts[old] > 0u && --counts[old] == 0u) {
+                    seen[old] = 0u;
+                }
+            }
+        }
+    }
+
+    double next_uniform() noexcept {
+        if (!rng_seeded) reseed(true);
+        rng_state += engram::splitmix_gamma;
+        const std::uint64_t z = engram::splitmix64(rng_state);
+        return static_cast<double>(z >> 11) * 0x1.0p-53;
+    }
+};
+
+TokenId sample_from_full_logits(std::span<const float> logits, SamplingTracker& sampling, Metal4Runtime& rt) {
+    const std::uint32_t k = effective_top_k(sampling.opts, 1u);
+    const std::uint8_t* seen = sampling.seen_ptr(rt);
+    const bool use_pen = seen != nullptr &&
+                         (sampling.opts.presence_penalty != 0.0f || sampling.opts.repeat_penalty != 1.0f);
+    std::array<float, max_gpu_top_k> top_v{};
+    std::array<std::uint32_t, max_gpu_top_k> top_id{};
+    std::uint32_t cnt = 0;
+    float min_v = -std::numeric_limits<float>::infinity();
+    std::uint32_t min_id = ~0u;
+    std::uint32_t min_slot = 0u;
+    const auto better = [](float va, std::uint32_t ia, float vb, std::uint32_t ib) noexcept {
+        return va > vb || (va == vb && ia < ib);
+    };
+    const auto n_vocab = static_cast<std::uint32_t>(logits.size());
+    for (std::uint32_t id = 0; id < n_vocab; ++id) {
+        const float v = use_pen
+            ? apply_logit_penalty_cpu(logits[id], seen[id] != 0u,
+                                      sampling.opts.presence_penalty, sampling.opts.repeat_penalty)
+            : logits[id];
+        if (cnt < k) {
+            top_v[cnt] = v;
+            top_id[cnt] = id;
+            if (cnt == 0u || better(min_v, min_id, v, id)) {
+                min_v = v;
+                min_id = id;
+                min_slot = cnt;
+            }
+            ++cnt;
+        } else if (better(v, id, min_v, min_id)) {
+            top_v[min_slot] = v;
+            top_id[min_slot] = id;
+            float wv = top_v[0];
+            std::uint32_t wi = top_id[0];
+            std::uint32_t ws = 0u;
+            for (std::uint32_t j = 1; j < k; ++j) {
+                if (better(wv, wi, top_v[j], top_id[j])) {
+                    wv = top_v[j];
+                    wi = top_id[j];
+                    ws = j;
+                }
+            }
+            min_v = wv;
+            min_id = wi;
+            min_slot = ws;
+        }
+    }
+    std::array<std::pair<float, std::uint32_t>, max_gpu_top_k> sorted{};
+    for (std::uint32_t i = 0; i < cnt; ++i) sorted[i] = {top_v[i], top_id[i]};
+    std::sort(sorted.begin(), sorted.begin() + cnt, [](const auto& a, const auto& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    });
+    for (std::uint32_t i = 0; i < cnt; ++i) {
+        top_v[i] = sorted[i].first;
+        top_id[i] = sorted[i].second;
+    }
+    const TopKDist dist = build_target_probs(top_v.data(), top_id.data(), cnt, sampling.opts);
+    return (sampling.opts.temperature <= 0.0f) ? dist.ids[0] : sample_from_dist(dist, sampling.next_uniform());
+}
+
+void dflash2_cpu_candidate_select_sampled(const Half* pred_cb, const Half* succ_cb,
+                                          const float* proj_h, const float* unary,
+                                          const std::uint32_t* cand_ids, std::uint32_t anchor_id,
+                                          std::uint32_t k_drafts, const SamplingOptions& opts,
+                                          const std::uint8_t* token_seen,
+                                          SamplingTracker& tracker,
+                                          TokenId* out_path, DraftProposal* out_proposals) {
+    constexpr std::uint32_t R = dflash2_selector_rank, Top = dflash2_selector_top_k;
+    std::uint32_t pred = anchor_id;
+    float query[R];
+    std::array<TokenId, dflash2_block_size> block_seen{};
+    std::uint32_t block_seen_n = 0;
+    const bool use_pen = (opts.presence_penalty != 0.0f || opts.repeat_penalty != 1.0f);
+
+    for (std::uint32_t pos = 0; pos < k_drafts; ++pos) {
+        const Half* p_row = pred_cb + std::uint64_t{pred} * R;
+        const float* h_row = proj_h + std::uint64_t{pos} * R;
+        for (std::uint32_t r = 0; r < R; ++r) query[r] = static_cast<float>(p_row[r]) * h_row[r];
+
+        std::array<float, Top> scores{};
+        float best_sc = -std::numeric_limits<float>::infinity();
+        std::uint32_t best_k = 0;
+        for (std::uint32_t k = 0; k < Top; ++k) {
+            const std::uint32_t cid = cand_ids[pos * Top + k];
+            float sc = -std::numeric_limits<float>::infinity();
+            if (cid < V) {
+                float u_val = unary[pos * Top + k];
+                if (use_pen) {
+                    bool seen = (token_seen && token_seen[cid] != 0u);
+                    if (!seen) {
+                        for (std::uint32_t j = 0; j < block_seen_n; ++j) {
+                            if (block_seen[j] == cid) { seen = true; break; }
+                        }
+                    }
+                    u_val = apply_logit_penalty_cpu(u_val, seen, opts.presence_penalty, opts.repeat_penalty);
+                }
+                const Half* s_row = succ_cb + std::uint64_t{cid} * R;
+                float dot = 0.0f;
+                for (std::uint32_t r = 0; r < R; ++r) dot += query[r] * static_cast<float>(s_row[r]);
+                sc = u_val + dot;
+            }
+            scores[k] = sc;
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_k = k;
+            }
+        }
+
+        DraftProposal prop{};
+        if (opts.temperature > 0.0f) {
+            const double inv_t = 1.0 / static_cast<double>(opts.temperature);
+            const double max_s = static_cast<double>(best_sc);
+            double sum_w = 0.0;
+            for (std::uint32_t k = 0; k < Top; ++k) {
+                const std::uint32_t cid = cand_ids[pos * Top + k];
+                if (cid < V && std::isfinite(scores[k])) {
+                    const double w = std::exp((static_cast<double>(scores[k]) - max_s) * inv_t);
+                    prop.q.ids[prop.q.count] = cid;
+                    prop.q.probs[prop.q.count] = w;
+                    sum_w += w;
+                    ++prop.q.count;
+                }
+            }
+            if (prop.q.count == 0u || !(sum_w > 0.0)) {
+                throw std::runtime_error("DFlash2 CandidateSelector produced empty distribution");
+            }
+            for (std::uint32_t i = 0; i < prop.q.count; ++i) prop.q.probs[i] /= sum_w;
+            prop.token = sample_from_dist(prop.q, tracker.next_uniform());
+        } else {
+            prop.token = cand_ids[pos * Top + best_k];
+            prop.q.count = 1u;
+            prop.q.ids[0] = prop.token;
+            prop.q.probs[0] = 1.0;
+        }
+
+        pred = prop.token;
+        out_path[pos] = pred;
+        out_proposals[pos] = prop;
+        if (block_seen_n < block_seen.size()) block_seen[block_seen_n++] = pred;
+    }
+}
 
 void dflash2_cpu_candidate_select(const Half* pred_cb, const Half* succ_cb,
                                   const float* proj_h, const float* unary,
@@ -2378,6 +2748,7 @@ void write_embed_streams(const ModelCache& model_cache, std::span<const TokenId>
 struct FusedDecodePlan {
     static constexpr std::uint32_t qsa_partitions = 8;
     static constexpr std::uint32_t lm_groups = 1024;
+    static constexpr std::uint32_t topk_groups = 256;
     static constexpr std::uint32_t idx_score_tgs = 64;
 
     Arena arena;
@@ -2400,6 +2771,9 @@ struct FusedDecodePlan {
     BufferSlice ple_embed{}, ple_keys{}, ple_values{};
     // Persistent LM Head + Safe Argmax scratch:
     BufferSlice lm_partial_vals{}, lm_partial_idxs{}, lm_partial_has_nan{}, argmax_out{};
+    // Lazy Penalized Top-K scratch (allocated only when sampling.active()):
+    BufferSlice topk_params{}, topk_partial_vals{}, topk_partial_ids{}, topk_partial_has_nan{};
+    BufferSlice topk_out_vals{}, topk_out_ids{}, topk_out_has_nan{};
     BufferSlice full_logits{};
     BufferSlice dflash2_taps{};
 
@@ -2407,13 +2781,28 @@ struct FusedDecodePlan {
     std::array<ReusableBatchHandle, 2> batch_a{};
     std::array<ReusableBatchHandle, 2> batch_b{};
     std::array<ReusableBatchHandle, 2> batch_b_long{};
+    std::array<ReusableBatchHandle, 2> batch_b_sample{};
+    std::array<ReusableBatchHandle, 2> batch_b_long_sample{};
     bool valid = false;
 
     explicit FusedDecodePlan(Metal4Runtime& rt) : arena(rt) {}
     ~FusedDecodePlan() { release_batches(); }
 
+    void ensure_topk_buffers() {
+        if (topk_params.buffer.id) return;
+        topk_params = arena.take(sizeof(LmHeadTopKParams), "Fused LmHeadTopKParams", true);
+        topk_partial_vals = arena.elements(std::uint64_t{topk_groups} * max_gpu_top_k);
+        topk_partial_ids = arena.elements<std::uint32_t>(std::uint64_t{topk_groups} * max_gpu_top_k);
+        topk_partial_has_nan = arena.elements<std::uint32_t>(topk_groups);
+        topk_out_vals = arena.elements(max_gpu_top_k);
+        topk_out_ids = arena.elements<std::uint32_t>(max_gpu_top_k);
+        topk_out_has_nan = arena.elements<std::uint32_t>(1);
+    }
+
     void release_batches() noexcept {
         for (std::uint32_t bank = 0; bank < 2; ++bank) {
+            if (batch_b_long_sample[bank].id) { try { arena.rt.release_reusable_batch(batch_b_long_sample[bank]); } catch (...) {} batch_b_long_sample[bank] = {}; }
+            if (batch_b_sample[bank].id) { try { arena.rt.release_reusable_batch(batch_b_sample[bank]); } catch (...) {} batch_b_sample[bank] = {}; }
             if (batch_b_long[bank].id) { try { arena.rt.release_reusable_batch(batch_b_long[bank]); } catch (...) {} batch_b_long[bank] = {}; }
             if (batch_b[bank].id) { try { arena.rt.release_reusable_batch(batch_b[bank]); } catch (...) {} batch_b[bank] = {}; }
             if (batch_a[bank].id) { try { arena.rt.release_reusable_batch(batch_a[bank]); } catch (...) {} batch_a[bank] = {}; }
@@ -2427,6 +2816,8 @@ struct MtpPlan {
     static constexpr std::uint32_t qsa_partitions = 8;
     static constexpr std::uint32_t lm_groups = 1024;
     static constexpr std::uint32_t shortlist_groups = 128;
+    static constexpr std::uint32_t topk_groups_full = 256;
+    static constexpr std::uint32_t topk_groups_shortlist = 128;
     static constexpr std::uint32_t idx_score_tgs = 64;
 
     Arena arena;
@@ -2448,15 +2839,35 @@ struct MtpPlan {
     std::uint32_t shortlist_len = 0;
     bool shortlist_valid = false;
     BufferSlice lm_partial_vals{}, lm_partial_idxs{}, lm_partial_has_nan{}, argmax_out{};
+    // Lazy Penalized Top-K scratch (allocated only when sampling.active()):
+    BufferSlice topk_params{}, topk_partial_vals{}, topk_partial_ids{}, topk_partial_has_nan{};
+    BufferSlice topk_out_vals{}, topk_out_ids{}, topk_out_has_nan{};
 
     ReusableBatchHandle draft_batch{};
     std::uint32_t cached_shortlist_len = ~0u;
     bool cached_include_topk = false;
+    ReusableBatchHandle draft_batch_sample{};
+    std::uint32_t cached_sample_shortlist_len = ~0u;
+    bool cached_sample_include_topk = false;
 
     explicit MtpPlan(Metal4Runtime& rt) : arena(rt, false, ResidencyGroup::mtp) {}
     ~MtpPlan() { release_batches(); }
 
+    void ensure_topk_buffers() {
+        if (topk_params.buffer.id) return;
+        topk_params = arena.take(sizeof(LmHeadTopKParams), "MTP LmHeadTopKParams", true);
+        topk_partial_vals = arena.elements(std::uint64_t{topk_groups_full} * max_gpu_top_k);
+        topk_partial_ids = arena.elements<std::uint32_t>(std::uint64_t{topk_groups_full} * max_gpu_top_k);
+        topk_partial_has_nan = arena.elements<std::uint32_t>(topk_groups_full);
+        topk_out_vals = arena.elements(max_gpu_top_k);
+        topk_out_ids = arena.elements<std::uint32_t>(max_gpu_top_k);
+        topk_out_has_nan = arena.elements<std::uint32_t>(1);
+    }
+
     void release_batches() noexcept {
+        if (draft_batch_sample.id) { try { arena.rt.release_reusable_batch(draft_batch_sample); } catch (...) {} draft_batch_sample = {}; }
+        cached_sample_shortlist_len = ~0u;
+        cached_sample_include_topk = false;
         if (draft_batch.id) { try { arena.rt.release_reusable_batch(draft_batch); } catch (...) {} draft_batch = {}; }
         cached_shortlist_len = ~0u;
         cached_include_topk = false;
@@ -2489,12 +2900,15 @@ struct DFlash2Plan {
 struct SpecVerifyPlan {
     static constexpr std::uint32_t qsa_partitions = 8;
     static constexpr std::uint32_t lm_groups = 512;
+    static constexpr std::uint32_t topk_groups = 256;
     static constexpr std::uint32_t idx_score_tgs = 64;
 
     struct BatchSlot {
         ReusableBatchHandle batch_a{};
         ReusableBatchHandle batch_b{};
         ReusableBatchHandle batch_b_long{};
+        ReusableBatchHandle batch_b_sample{};
+        ReusableBatchHandle batch_b_long_sample{};
         BufferSlice bound_engram{};
     };
 
@@ -2519,6 +2933,9 @@ struct SpecVerifyPlan {
     BufferSlice engram_local{}, ple_embed{}, ple_keys{}, ple_values{};
     // Batched LM Head + NaN-safe Argmax scratch:
     BufferSlice lm_partial_vals{}, lm_partial_idxs{}, lm_partial_has_nan{}, argmax_out{};
+    // Lazy Penalized Top-K scratch (allocated only when sampling.active()):
+    BufferSlice topk_params{}, topk_partial_vals{}, topk_partial_ids{}, topk_partial_has_nan{};
+    BufferSlice topk_out_vals{}, topk_out_ids{}, topk_out_has_nan{};
     BufferSlice dflash2_taps{};
 
     // Indexed by [M - 2][state_bank] for M in 2..8 and state_bank in 0..1.
@@ -2527,9 +2944,22 @@ struct SpecVerifyPlan {
     explicit SpecVerifyPlan(Metal4Runtime& rt) : arena(rt) {}
     ~SpecVerifyPlan() { release_batches(); }
 
+    void ensure_topk_buffers() {
+        if (topk_params.buffer.id) return;
+        topk_params = arena.take(sizeof(LmHeadTopKParams), "Spec LmHeadTopKParams", true);
+        topk_partial_vals = arena.elements(std::uint64_t{topk_groups} * max_spec_m * max_gpu_top_k);
+        topk_partial_ids = arena.elements<std::uint32_t>(std::uint64_t{topk_groups} * max_spec_m * max_gpu_top_k);
+        topk_partial_has_nan = arena.elements<std::uint32_t>(std::uint64_t{topk_groups} * max_spec_m);
+        topk_out_vals = arena.elements(std::uint64_t{max_spec_m} * max_gpu_top_k);
+        topk_out_ids = arena.elements<std::uint32_t>(std::uint64_t{max_spec_m} * max_gpu_top_k);
+        topk_out_has_nan = arena.elements<std::uint32_t>(max_spec_m);
+    }
+
     void release_batches() noexcept {
         for (auto& m_slots : slots) {
             for (auto& s : m_slots) {
+                if (s.batch_b_long_sample.id) { try { arena.rt.release_reusable_batch(s.batch_b_long_sample); } catch (...) {} s.batch_b_long_sample = {}; }
+                if (s.batch_b_sample.id) { try { arena.rt.release_reusable_batch(s.batch_b_sample); } catch (...) {} s.batch_b_sample = {}; }
                 if (s.batch_b_long.id) { try { arena.rt.release_reusable_batch(s.batch_b_long); } catch (...) {} s.batch_b_long = {}; }
                 if (s.batch_b.id) { try { arena.rt.release_reusable_batch(s.batch_b); } catch (...) {} s.batch_b = {}; }
                 if (s.batch_a.id) { try { arena.rt.release_reusable_batch(s.batch_a); } catch (...) {} s.batch_a = {}; }
@@ -2712,7 +3142,7 @@ void encode_fused_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, cons
                           const FusedDecodePlan& plan, BufferSlice engram_staged, DType engram_row_format,
                           std::uint32_t state_bank, std::uint32_t max_context, bool norm_topk,
                           bool interleaved_gate_up, bool include_qsa_topk, bool q4_kv, bool want_full_logits,
-                          bool capture_dflash2, StageFn&& on_stage) {
+                          bool capture_dflash2, StageFn&& on_stage, BufferSlice token_seen = {}) {
     const auto& pipes = model_cache.pipes;
     // Layer 1 PLE (C6(a)): FP32-native Engram injection, emits fresh stream_sq[0] directly.
     const auto token_bytes = static_cast<std::uint32_t>(engram_staged.size_bytes);
@@ -2749,8 +3179,15 @@ void encode_fused_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, cons
     // Final HC (reads sq[0], compute_injection=0).
     encode_fused_hc(rt, pipes, plan, model_cache.final_mix, false, 0u, on_stage);
 
-    // Final LM Head (+ NaN-safe fused Argmax for greedy path, or full FP32 logits for public API).
-    if (!want_full_logits) {
+    // Final LM Head (+ NaN-safe fused Argmax for greedy, Penalized Top-K for sampling, or full FP32 logits).
+    if (!want_full_logits && token_seen.buffer.id) {
+        launch(rt, pipes.get<lm_topk_penalized_batch>(), plan.topk_params, {FusedDecodePlan::topk_groups},
+               tg128, groups, {plan.mixed, model_cache.lm_head.slice, token_seen, plan.dummy,
+                               plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan});
+        launch(rt, pipes.get<lm_topk_merge_batch>(), plan.topk_params, {1}, tg256, groups,
+               {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan,
+                plan.topk_out_vals, plan.topk_out_ids, plan.topk_out_has_nan}, false);
+    } else if (!want_full_logits) {
         launch(rt, pipes.get<lm_q4_g64_argmax>(), LmHeadParams{1, H, V, 0}, {FusedDecodePlan::lm_groups, 1},
                tg256, groups, {plan.mixed, model_cache.lm_head.slice, plan.lm_partial_vals,
                                plan.lm_partial_idxs, plan.lm_partial_has_nan});
@@ -2764,7 +3201,8 @@ void encode_fused_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, cons
 // Part C: Encode reusable 1-layer Qwen4 MTP draft step (M=1, with lossless shortlist or full 248K LM head).
 void encode_mtp_draft_step(Metal4Runtime& rt, const ModelCache& model_cache, const MtpCache& mtp,
                            const Sequence& seq, const MtpPlan& plan, std::uint32_t max_context,
-                           std::uint32_t shortlist_len, bool include_topk, bool q4_kv) {
+                           std::uint32_t shortlist_len, bool include_topk, bool q4_kv,
+                           BufferSlice token_seen = {}) {
     const auto& pipes = model_cache.pipes;
     const auto no_stage = [](Stage) {};
     const HyperConnParams pre_p{1, H, S, R, rms_norm_eps, 0, {}};
@@ -2784,8 +3222,18 @@ void encode_mtp_draft_step(Metal4Runtime& rt, const ModelCache& model_cache, con
     encode_fused_moe(rt, pipes, plan, mtp.moe, mtp.norm_topk, mtp.interleaved_gate_up, true, 0u, true, no_stage);
     // 5. MTP Final HC (compute_injection=0, reads plan.streams without mutating it -> plan.mixed [2048]).
     encode_fused_hc(rt, pipes, plan, mtp.final_mix, false, 0u, no_stage);
-    // 6. Shared LM Head: fast lossless shortlist argmax (~0.14 ms @ 32K) or full 248K argmax (~0.97 ms).
-    if (shortlist_len > 0 && shortlist_len < V) {
+    // 6. Shared LM Head: Penalized Top-K when sampling, or fast lossless shortlist/full argmax when greedy.
+    if (token_seen.buffer.id) {
+        const bool use_sl = (shortlist_len > 0 && shortlist_len < V);
+        const std::uint32_t ntgs = use_sl ? MtpPlan::topk_groups_shortlist : MtpPlan::topk_groups_full;
+        launch(rt, pipes.get<lm_topk_penalized_batch>(), plan.topk_params, {ntgs}, tg128, groups,
+               {plan.mixed, model_cache.lm_head.slice, token_seen,
+                use_sl ? plan.shortlist_ids : plan.dummy,
+                plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan});
+        launch(rt, pipes.get<lm_topk_merge_batch>(), plan.topk_params, {1}, tg256, groups,
+               {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan,
+                plan.topk_out_vals, plan.topk_out_ids, plan.topk_out_has_nan}, false);
+    } else if (shortlist_len > 0 && shortlist_len < V) {
         launch(rt, pipes.get<lm_q4_g64_shortlist_argmax>(), LmHeadParams{1, H, shortlist_len, 0},
                {MtpPlan::shortlist_groups, 1}, tg256, groups,
                {plan.mixed, model_cache.lm_head.slice, plan.shortlist_ids,
@@ -2946,7 +3394,7 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
                          const SpecVerifyPlan& plan, BufferSlice engram_staged, DType engram_row_format,
                          std::uint32_t M, std::uint32_t state_bank, std::uint32_t max_context,
                          bool norm_topk, bool interleaved_gate_up, bool include_qsa_topk, bool q4_kv,
-                         bool capture_dflash2) {
+                         bool capture_dflash2, BufferSlice token_seen = {}) {
     const auto& pipes = model_cache.pipes;
     // Layer 1 PLE (1-based Layer 2): FP32-native batched Engram injection + history snapshot + stream_sq[0].
     const auto token_bytes = static_cast<std::uint32_t>(engram_staged.size_bytes / M);
@@ -2984,12 +3432,21 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
     // Final HC (reads plan.streams -> writes plan.mixed; plan.streams retains verify_trunk_h[0..M-1] intact!).
     encode_spec_hc(rt, pipes, plan, model_cache.final_mix, M, false, 0u);
 
-    // Batched 1x-weight-read 248K LM Head + NaN-safe Stage-2 Argmax -> plan.argmax_out [M, 2].
-    launch(rt, pipes.get<lm_q4_g64_argmax_batch>(), LmHeadParams{M, H, V, 0}, {SpecVerifyPlan::lm_groups},
-           tg256, groups, {plan.mixed, model_cache.lm_head.slice, plan.lm_partial_vals,
-                           plan.lm_partial_idxs, plan.lm_partial_has_nan});
-    launch(rt, pipes.get<argmax2_safe_batch>(), SpecVerifyPlan::lm_groups, {M}, tg256, groups,
-           {plan.lm_partial_vals, plan.lm_partial_idxs, plan.lm_partial_has_nan, plan.argmax_out}, false);
+    // Batched 1x-weight-read 248K LM Head: Penalized Top-K when sampling, or NaN-safe Argmax when greedy.
+    if (token_seen.buffer.id) {
+        launch(rt, pipes.get<lm_topk_penalized_batch>(), plan.topk_params, {SpecVerifyPlan::topk_groups},
+               tg128, groups, {plan.mixed, model_cache.lm_head.slice, token_seen, plan.dummy,
+                               plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan});
+        launch(rt, pipes.get<lm_topk_merge_batch>(), plan.topk_params, {M}, tg256, groups,
+               {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan,
+                plan.topk_out_vals, plan.topk_out_ids, plan.topk_out_has_nan}, false);
+    } else {
+        launch(rt, pipes.get<lm_q4_g64_argmax_batch>(), LmHeadParams{M, H, V, 0}, {SpecVerifyPlan::lm_groups},
+               tg256, groups, {plan.mixed, model_cache.lm_head.slice, plan.lm_partial_vals,
+                               plan.lm_partial_idxs, plan.lm_partial_has_nan});
+        launch(rt, pipes.get<argmax2_safe_batch>(), SpecVerifyPlan::lm_groups, {M}, tg256, groups,
+               {plan.lm_partial_vals, plan.lm_partial_idxs, plan.lm_partial_has_nan, plan.argmax_out}, false);
+    }
 }
 
 // Part C: Zero-barrier rollback across all 30 DeltaNet layers, 10 QSA layers, and PLE (called iff committed < M).
@@ -3188,7 +3645,7 @@ struct Qwen4Engine::Impl {
     explicit Impl(EngineOptions opts)
         : options(validated(std::move(opts))), rt(options.runtime), weights(rt),
           mtp_weights(rt, false, ResidencyGroup::mtp), shared_weights(rt, false, ResidencyGroup::shared),
-          decode_work(rt, true), decode_staging(rt) {
+          decode_work(rt, true), decode_staging(rt), sampling(rt) {
         std::vector<std::string_view> entry_points(kernels.begin(), kernels.end());
         if (rt.device_info().supports_mpp_matmul) {
             entry_points.insert(entry_points.end(), mpp_prefill_kernels.begin(), mpp_prefill_kernels.end());
@@ -3209,6 +3666,7 @@ struct Qwen4Engine::Impl {
     std::unique_ptr<Q4M5File> dflash2_checkpoint;
     Metal4Runtime rt;
     Arena weights, mtp_weights, shared_weights, decode_work, decode_staging;
+    SamplingTracker sampling;
     std::vector<BufferHandle> wrapped_weights;
     ModelCache model_cache{};
     MtpCache mtp_cache{};
@@ -3238,6 +3696,7 @@ struct Qwen4Engine::Impl {
         engram_slot0 = {};
         for (auto& cp : prefix_checkpoints) cp = {};
         sequence.reset(); streamer.reset(); dflash2_cache = {}; mtp_cache = {}; model_cache = {};
+        sampling.release();
         decode_staging.clear(); decode_work.clear();
         shared_weights.clear(); mtp_weights.clear(); weights.clear();
         while (!wrapped_weights.empty()) {
@@ -3676,7 +4135,8 @@ struct Qwen4Engine::Impl {
         last_residency_shared_bytes = rt.residency_bytes(ResidencyGroup::shared);
     }
 
-    SpecVerifyPlan::BatchSlot& ensure_spec_batch_slot(std::uint32_t M, std::uint32_t bank, bool need_qsa_topk) {
+    SpecVerifyPlan::BatchSlot& ensure_spec_batch_slot(std::uint32_t M, std::uint32_t bank,
+                                                      bool need_qsa_topk, bool sampled = false) {
         auto& plan = *spec_plan;
         auto& slot = plan.slots[M - 2][bank];
         const auto row_format = streamer ? streamer->header().row_format : DType::Q4_BLOCK32;
@@ -3694,19 +4154,38 @@ struct Qwen4Engine::Impl {
                 encode_spec_batch_a(rt, model_cache, *sequence, plan, M, bank, norm_topk, interleaved_gate_up);
                 slot.batch_a = rt.finish_reusable_batch();
             }
-            if (!need_qsa_topk && !slot.batch_b.id) {
-                rt.begin_reusable_batch("Qwen4 Spec Batch B (Layers 1..39 + LM)");
-                encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
-                                    M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
-                                    options.q4_kv_cache, dflash2_cache.loaded);
-                slot.batch_b = rt.finish_reusable_batch();
-            }
-            if (need_qsa_topk && !slot.batch_b_long.id) {
-                rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx (Layers 1..39 + LM)");
-                encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
-                                    M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
-                                    options.q4_kv_cache, dflash2_cache.loaded);
-                slot.batch_b_long = rt.finish_reusable_batch();
+            if (sampled) {
+                sampling.ensure_buffers(rt);
+                plan.ensure_topk_buffers();
+                if (!need_qsa_topk && !slot.batch_b_sample.id) {
+                    rt.begin_reusable_batch("Qwen4 Spec Batch B Sample (Layers 1..39 + TopK)");
+                    encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
+                                        M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
+                                        options.q4_kv_cache, dflash2_cache.loaded, sampling.token_seen_buf);
+                    slot.batch_b_sample = rt.finish_reusable_batch();
+                }
+                if (need_qsa_topk && !slot.batch_b_long_sample.id) {
+                    rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx Sample (Layers 1..39 + TopK)");
+                    encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
+                                        M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
+                                        options.q4_kv_cache, dflash2_cache.loaded, sampling.token_seen_buf);
+                    slot.batch_b_long_sample = rt.finish_reusable_batch();
+                }
+            } else {
+                if (!need_qsa_topk && !slot.batch_b.id) {
+                    rt.begin_reusable_batch("Qwen4 Spec Batch B (Layers 1..39 + LM)");
+                    encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
+                                        M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
+                                        options.q4_kv_cache, dflash2_cache.loaded);
+                    slot.batch_b = rt.finish_reusable_batch();
+                }
+                if (need_qsa_topk && !slot.batch_b_long.id) {
+                    rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx (Layers 1..39 + LM)");
+                    encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
+                                        M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
+                                        options.q4_kv_cache, dflash2_cache.loaded);
+                    slot.batch_b_long = rt.finish_reusable_batch();
+                }
             }
         } catch (...) {
             rt.cancel_batch();
@@ -3717,10 +4196,13 @@ struct Qwen4Engine::Impl {
 
     // Monotonic capacities avoid moving GPU-resident KV between submissions.
     void reset() {
+        // Snapshots borrow the append-only KV prefix from this sequence's buffers.
+        for (auto& cp : prefix_checkpoints) cp.valid = false;
         spec_plan.reset();
         dflash2_plan.reset();
         mtp_plan.reset();
         fused_plan.reset();
+        sampling.reset_history(rt, true);
         if (!loaded) { sequence.reset(); return; }
         if (sequence) { sequence.reset(); rt.commit_residency(); }
         auto s = std::make_unique<Sequence>(rt);
@@ -4017,6 +4499,8 @@ void Qwen4Engine::load_synthetic(const SyntheticOptions& options) {
 bool Qwen4Engine::mtp_available() const noexcept { return impl_->loaded && impl_->mtp_cache.loaded; }
 bool Qwen4Engine::dflash2_available() const noexcept { return impl_->loaded && impl_->dflash2_cache.loaded; }
 void Qwen4Engine::reset_sequence() { impl_->reset(); }
+void Qwen4Engine::set_sampling(const SamplingOptions& options) { impl_->sampling.set_options(options); }
+void Qwen4Engine::reset_sampling_history() { impl_->sampling.reset_history(impl_->rt, false); }
 
 DecodeResult Qwen4Engine::decode_step(TokenId token) {
     return impl_->forward(std::span(&token, 1), true);
@@ -4094,6 +4578,7 @@ DecodeResult Qwen4Engine::prefill_continue(std::span<const TokenId> tokens) {
         std::ranges::any_of(tokens, [](TokenId t) { return t >= V; }))
         throw std::invalid_argument("prefill_continue tokens invalid or exceed max_context_tokens");
     const auto start = Clock::now();
+    p.sampling.reset_history(p.rt, false);
     DecodeResult result{};
     std::optional<double> total_gpu = 0.0;
     const std::uint32_t old_len = static_cast<std::uint32_t>(p.sequence->tokens.size());
@@ -4163,6 +4648,7 @@ void Qwen4Engine::save_prefix_checkpoint(std::uint32_t slot) {
         throw std::logic_error("no active sequence to checkpoint");
     auto& s = *p.sequence;
     auto& cp = p.prefix_checkpoints[slot];
+    cp.valid = false;
     std::size_t total = s.ple_history.size_bytes;
     for (std::size_t i = 0; i < num_hidden_layers; ++i) {
         if (layer_types[i] == LayerType::linear_attention) {
@@ -4230,12 +4716,17 @@ std::size_t Qwen4Engine::restore_prefix_checkpoint(std::span<const TokenId> toke
     auto& p = *impl_;
     if (slot >= p.prefix_checkpoints.size()) return 0;
     const auto& cp = p.prefix_checkpoints[slot];
-    if (!p.loaded || !p.sequence || !cp.valid || cp.tokens.empty() || tokens.size() <= cp.tokens.size())
+    if (!p.loaded || !p.sequence || !p.sequence->valid || !cp.valid ||
+        cp.tokens.empty() || tokens.size() <= cp.tokens.size())
         return 0;
     if (cp.has_mtp_state != p.mtp_cache.loaded) return 0;
     if (cp.has_dflash2_state != p.dflash2_cache.loaded) return 0;
     if (!std::equal(cp.tokens.begin(), cp.tokens.end(), tokens.begin())) return 0;
     auto& s = *p.sequence;
+    // Replaying a different suffix may overwrite KV used by later snapshots.
+    for (auto& other : p.prefix_checkpoints)
+        if (other.tokens.size() > cp.tokens.size()) other.valid = false;
+    s.valid = false;
     std::size_t off = 0;
     const auto copy_in = [&](BufferSlice slice) {
         const auto view = p.rt.map_shared(slice);
@@ -4266,6 +4757,7 @@ std::size_t Qwen4Engine::restore_prefix_checkpoint(std::span<const TokenId> toke
         s.dflash2_kv_pos = cp.dflash2_kv_pos;
         s.dflash2_pending_count = cp.dflash2_pending_count;
     }
+    if (p.mtp_plan) p.mtp_plan->shortlist_valid = false;
     if (p.dflash2_plan) p.dflash2_plan->shortlist_valid = false;
     s.tokens = cp.tokens;
     s.valid = true;
@@ -4298,6 +4790,7 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
     TicketLease lease{streamer.get()};
     eng_wait_ms = 0;
     DecodeResult result{};
+    const bool do_sample = sampling.opts.active();
 
     if (greedy_only && !profile) {
         // Lazily record bank 1 or long-context Batch B (with QSA Top-512) only when needed.
@@ -4313,31 +4806,69 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
                 throw;
             }
         }
-        if (!need_qsa_topk && !plan.batch_b[bank].id) {
-            try {
-                rt.begin_reusable_batch("Qwen4 Batch B (Layers 1..39 + LM)");
-                encode_fused_batch_b(rt, model_cache, s, plan, plan.engram_slice, row_format, bank,
-                                     options.max_context_tokens, norm_topk, interleaved_gate_up, false,
-                                     options.q4_kv_cache, false, dflash2_cache.loaded, no_stage);
-                plan.batch_b[bank] = rt.finish_reusable_batch();
-            } catch (...) {
-                rt.cancel_batch();
-                throw;
+        std::uint32_t eff_k = 1u;
+        ReusableBatchHandle active_batch_b{};
+        if (do_sample) {
+            sampling.ensure_buffers(rt);
+            plan.ensure_topk_buffers();
+            eff_k = effective_top_k(sampling.opts, 1u);
+            *mapped<LmHeadTopKParams>(rt, plan.topk_params) = LmHeadTopKParams{
+                1u, H, V, 0u, eff_k, FusedDecodePlan::topk_groups,
+                sampling.opts.presence_penalty, sampling.opts.repeat_penalty, 0u, 0u, 0u, 0u};
+            if (!need_qsa_topk && !plan.batch_b_sample[bank].id) {
+                try {
+                    rt.begin_reusable_batch("Qwen4 Batch B Sample (Layers 1..39 + TopK)");
+                    encode_fused_batch_b(rt, model_cache, s, plan, plan.engram_slice, row_format, bank,
+                                         options.max_context_tokens, norm_topk, interleaved_gate_up, false,
+                                         options.q4_kv_cache, false, dflash2_cache.loaded, no_stage,
+                                         sampling.token_seen_buf);
+                    plan.batch_b_sample[bank] = rt.finish_reusable_batch();
+                } catch (...) {
+                    rt.cancel_batch();
+                    throw;
+                }
             }
-        }
-        if (need_qsa_topk && !plan.batch_b_long[bank].id) {
-            try {
-                rt.begin_reusable_batch("Qwen4 Batch B Long-Ctx (Layers 1..39 + LM)");
-                encode_fused_batch_b(rt, model_cache, s, plan, plan.engram_slice, row_format, bank,
-                                     options.max_context_tokens, norm_topk, interleaved_gate_up, true,
-                                     options.q4_kv_cache, false, dflash2_cache.loaded, no_stage);
-                plan.batch_b_long[bank] = rt.finish_reusable_batch();
-            } catch (...) {
-                rt.cancel_batch();
-                throw;
+            if (need_qsa_topk && !plan.batch_b_long_sample[bank].id) {
+                try {
+                    rt.begin_reusable_batch("Qwen4 Batch B Long-Ctx Sample (Layers 1..39 + TopK)");
+                    encode_fused_batch_b(rt, model_cache, s, plan, plan.engram_slice, row_format, bank,
+                                         options.max_context_tokens, norm_topk, interleaved_gate_up, true,
+                                         options.q4_kv_cache, false, dflash2_cache.loaded, no_stage,
+                                         sampling.token_seen_buf);
+                    plan.batch_b_long_sample[bank] = rt.finish_reusable_batch();
+                } catch (...) {
+                    rt.cancel_batch();
+                    throw;
+                }
             }
+            active_batch_b = need_qsa_topk ? plan.batch_b_long_sample[bank] : plan.batch_b_sample[bank];
+        } else {
+            if (!need_qsa_topk && !plan.batch_b[bank].id) {
+                try {
+                    rt.begin_reusable_batch("Qwen4 Batch B (Layers 1..39 + LM)");
+                    encode_fused_batch_b(rt, model_cache, s, plan, plan.engram_slice, row_format, bank,
+                                         options.max_context_tokens, norm_topk, interleaved_gate_up, false,
+                                         options.q4_kv_cache, false, dflash2_cache.loaded, no_stage);
+                    plan.batch_b[bank] = rt.finish_reusable_batch();
+                } catch (...) {
+                    rt.cancel_batch();
+                    throw;
+                }
+            }
+            if (need_qsa_topk && !plan.batch_b_long[bank].id) {
+                try {
+                    rt.begin_reusable_batch("Qwen4 Batch B Long-Ctx (Layers 1..39 + LM)");
+                    encode_fused_batch_b(rt, model_cache, s, plan, plan.engram_slice, row_format, bank,
+                                         options.max_context_tokens, norm_topk, interleaved_gate_up, true,
+                                         options.q4_kv_cache, false, dflash2_cache.loaded, no_stage);
+                    plan.batch_b_long[bank] = rt.finish_reusable_batch();
+                } catch (...) {
+                    rt.cancel_batch();
+                    throw;
+                }
+            }
+            active_batch_b = need_qsa_topk ? plan.batch_b_long[bank] : plan.batch_b[bank];
         }
-        const auto active_batch_b = need_qsa_topk ? plan.batch_b_long[bank] : plan.batch_b[bank];
         // P1.1 + P1.2: Reusable Batch A (Layer 0) overlaps with QD=16 F_NOCACHE Engram reads;
         // Metal's GPU queue gates Batch B (Layers 1..39 + PLE + LM Head) on MTLSharedEvent!
         bool use_event_overlap = false;
@@ -4391,11 +4922,23 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
             (void)streamer->wait(lease.ticket);
             eng_wait_ms += ms_since(wait_start);
         }
-        // C6(b): NaN-safe GPU argmax check.
-        const auto* out = mapped<const std::uint32_t>(rt, plan.argmax_out);
-        if (out[1] != 0u) throw std::runtime_error("nonfinite model logits");
-        if (out[0] >= V) throw std::runtime_error("GPU argmax returned no valid token");
-        result.greedy_token = out[0];
+        if (do_sample) {
+            const auto* has_nan = mapped<const std::uint32_t>(rt, plan.topk_out_has_nan);
+            if (has_nan[0] != 0u) throw std::runtime_error("nonfinite model logits");
+            const TopKDist dist = build_target_probs(
+                mapped<const float>(rt, plan.topk_out_vals),
+                mapped<const std::uint32_t>(rt, plan.topk_out_ids), eff_k, sampling.opts);
+            const TokenId tok = (sampling.opts.temperature <= 0.0f)
+                ? dist.ids[0] : sample_from_dist(dist, sampling.next_uniform());
+            sampling.record_token(rt, tok);
+            result.greedy_token = tok;
+        } else {
+            // C6(b): NaN-safe GPU argmax check.
+            const auto* out = mapped<const std::uint32_t>(rt, plan.argmax_out);
+            if (out[1] != 0u) throw std::runtime_error("nonfinite model logits");
+            if (out[0] >= V) throw std::runtime_error("GPU argmax returned no valid token");
+            result.greedy_token = out[0];
+        }
         last_reusable_timing = {true, timing_a.gpu_ms, timing_b.gpu_ms};
         if (timing_a.gpu_ms && timing_b.gpu_ms) result.gpu_ms = *timing_a.gpu_ms + *timing_b.gpu_ms;
     } else {
@@ -4416,6 +4959,17 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
         }
         const bool want_full_logits = !greedy_only;
         if (want_full_logits && !plan.full_logits.buffer.id) plan.full_logits = plan.arena.elements(V);
+        std::uint32_t eff_k = 1u;
+        BufferSlice seen_slice{};
+        if (!want_full_logits && do_sample) {
+            sampling.ensure_buffers(rt);
+            plan.ensure_topk_buffers();
+            eff_k = effective_top_k(sampling.opts, 1u);
+            *mapped<LmHeadTopKParams>(rt, plan.topk_params) = LmHeadTopKParams{
+                1u, H, V, 0u, eff_k, FusedDecodePlan::topk_groups,
+                sampling.opts.presence_penalty, sampling.opts.repeat_penalty, 0u, 0u, 0u, 0u};
+            seen_slice = sampling.token_seen_buf;
+        }
         const auto row_format = streamer ? streamer->header().row_format : DType::Q4_BLOCK32;
         Batch batch(rt, profile ? "Qwen4 fused profile" : "Qwen4 fused decode");
         auto stage = [&](Stage id) {
@@ -4427,7 +4981,7 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
         encode_fused_batch_a(rt, model_cache, s, plan, bank, norm_topk, interleaved_gate_up, !profile, stage);
         encode_fused_batch_b(rt, model_cache, s, plan, engram_staged, row_format, bank,
                              options.max_context_tokens, norm_topk, interleaved_gate_up, need_qsa_topk,
-                             options.q4_kv_cache, want_full_logits, dflash2_cache.loaded, stage);
+                             options.q4_kv_cache, want_full_logits, dflash2_cache.loaded, stage, seen_slice);
         s.valid = false;
         const auto timing = batch.finish();
         if (profile) profile->record(Stage::lm, timing);
@@ -4436,7 +4990,23 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
             result.logits.assign(data, data + V);
             if (!std::ranges::all_of(result.logits, [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("nonfinite model logits");
-            result.greedy_token = static_cast<TokenId>(std::ranges::max_element(result.logits) - result.logits.begin());
+            if (do_sample) {
+                const TokenId tok = sample_from_full_logits(result.logits, sampling, rt);
+                sampling.record_token(rt, tok);
+                result.greedy_token = tok;
+            } else {
+                result.greedy_token = static_cast<TokenId>(std::ranges::max_element(result.logits) - result.logits.begin());
+            }
+        } else if (do_sample) {
+            const auto* has_nan = mapped<const std::uint32_t>(rt, plan.topk_out_has_nan);
+            if (has_nan[0] != 0u) throw std::runtime_error("nonfinite model logits");
+            const TopKDist dist = build_target_probs(
+                mapped<const float>(rt, plan.topk_out_vals),
+                mapped<const std::uint32_t>(rt, plan.topk_out_ids), eff_k, sampling.opts);
+            const TokenId tok = (sampling.opts.temperature <= 0.0f)
+                ? dist.ids[0] : sample_from_dist(dist, sampling.next_uniform());
+            sampling.record_token(rt, tok);
+            result.greedy_token = tok;
         } else {
             const auto* out = mapped<const std::uint32_t>(rt, plan.argmax_out);
             if (out[1] != 0u) throw std::runtime_error("nonfinite model logits");
@@ -4979,7 +5549,7 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
     const auto timing = batch.finish();
     if (profile) profile->record(Stage::lm, timing);
     DecodeResult result{};
-    if (greedy_only && argmax) {
+    if (greedy_only && argmax && !sampling.opts.active()) {
         result.greedy_token = *mapped<TokenId>(rt, argmax->token);
         if (result.greedy_token >= V) throw std::runtime_error("GPU argmax returned no valid token");
     } else if (want_logits) {
@@ -4987,8 +5557,14 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
         result.logits.assign(data, data + V);
         if (!std::ranges::all_of(result.logits, [](float x) { return std::isfinite(x); }))
             throw std::runtime_error("nonfinite model logits");
-        result.greedy_token = argmax ? *mapped<TokenId>(rt, argmax->token) :
-            static_cast<TokenId>(std::ranges::max_element(result.logits) - result.logits.begin());
+        if (sampling.opts.active()) {
+            const TokenId tok = sample_from_full_logits(result.logits, sampling, rt);
+            sampling.record_token(rt, tok);
+            result.greedy_token = tok;
+        } else {
+            result.greedy_token = argmax ? *mapped<TokenId>(rt, argmax->token) :
+                static_cast<TokenId>(std::ranges::max_element(result.logits) - result.logits.begin());
+        }
     }
     s.tokens.insert(s.tokens.end(), input.begin(), input.end());
     s.valid = true;
@@ -5053,11 +5629,13 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         K = std::min(std::clamp(spec.draft_tokens, 1u, max_spec_m - 1), max_extra);
     }
 
-    // 1. Draft stage (CPU n-gram suffix match or GPU 1-layer MTP with lossless shortlist).
+    // 1. Draft stage (CPU n-gram suffix match, GPU 1-layer MTP, or GPU 5-layer DFlash2).
+    const bool do_sample = sampling.opts.active();
     const auto draft_start = Clock::now();
     double draft_gpu_ms = 0.0;
     std::vector<TokenId> drafts;
     drafts.reserve(K);
+    std::array<DraftProposal, max_spec_m> proposals{};
 
     if (K > 0 && spec.mode == SpeculativeMode::ngram) {
         const auto& hist = s.tokens;
@@ -5084,33 +5662,82 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
                 if (match_end == n - 1) break;
             }
         }
+        if (do_sample) {
+            for (std::uint32_t k = 0; k < drafts.size(); ++k) {
+                proposals[k].token = drafts[k];
+                proposals[k].q.count = 1u;
+                proposals[k].q.ids[0] = drafts[k];
+                proposals[k].q.probs[0] = 1.0;
+            }
+        }
     } else if (K > 0 && spec.mode == SpeculativeMode::mtp) {
         if (pos == 0 || !s.has_last_trunk_h || s.mtp_pos != pos - 1)
             throw std::logic_error("prefill must populate sequence state before MTP speculative decode");
         ensure_mtp_shortlist(spec.shortlist_size);
         auto& mp = *mtp_plan;
         std::array<std::byte, indexer_compress_ratio * qsa_raw_slot_bytes> mtp_ring_saved{};
+        std::uint32_t mtp_eff_k = 1u;
+        const std::uint8_t* seen_ptr = nullptr;
+        std::array<TokenId, max_spec_m> mtp_extra_pen{};
+        std::uint32_t mtp_extra_n = 0;
+        if (do_sample) {
+            sampling.ensure_buffers(rt);
+            mp.ensure_topk_buffers();
+            mtp_eff_k = effective_top_k(sampling.opts, 1u);
+            seen_ptr = sampling.seen_ptr(rt);
+        }
         s.valid = false;
         for (std::uint32_t k = 0; k < K; ++k) {
             const std::uint32_t mtp_p = pos - 1 + k;
             const auto mtp_st = make_decode_step_state(mtp_p, options.max_context_tokens, 1);
             *mapped<DecodeStepState>(rt, mp.step_state) = mtp_st;
             const bool need_topk = mtp_st.use_identity_mask == 0;
-            if (!mp.draft_batch.id || mp.cached_shortlist_len != mp.shortlist_len ||
-                mp.cached_include_topk != need_topk) {
-                mp.release_batches();
-                try {
-                    rt.begin_reusable_batch("Qwen4 MTP Draft (1-layer)", ResidencyGroup::mtp);
-                    encode_mtp_draft_step(rt, model_cache, mtp_cache, s, mp,
-                                          options.max_context_tokens, mp.shortlist_len, need_topk,
-                                          options.q4_kv_cache);
-                    mp.draft_batch = rt.finish_reusable_batch();
-                    mp.cached_shortlist_len = mp.shortlist_len;
-                    mp.cached_include_topk = need_topk;
-                } catch (...) {
-                    rt.cancel_batch();
-                    throw;
+            ReusableBatchHandle active_draft{};
+            if (do_sample) {
+                const bool use_sl = (mp.shortlist_len > 0u && mp.shortlist_len < V);
+                const std::uint32_t ntgs = use_sl ? MtpPlan::topk_groups_shortlist : MtpPlan::topk_groups_full;
+                *mapped<LmHeadTopKParams>(rt, mp.topk_params) = LmHeadTopKParams{
+                    1u, H, V, 0u, mtp_eff_k, ntgs,
+                    sampling.opts.presence_penalty, sampling.opts.repeat_penalty,
+                    use_sl ? mp.shortlist_len : 0u, 0u, 0u, 0u};
+                if (!mp.draft_batch_sample.id || mp.cached_sample_shortlist_len != mp.shortlist_len ||
+                    mp.cached_sample_include_topk != need_topk) {
+                    if (mp.draft_batch_sample.id) {
+                        try { rt.release_reusable_batch(mp.draft_batch_sample); } catch (...) {}
+                        mp.draft_batch_sample = {};
+                    }
+                    try {
+                        rt.begin_reusable_batch("Qwen4 MTP Draft Sample (1-layer + TopK)", ResidencyGroup::mtp);
+                        encode_mtp_draft_step(rt, model_cache, mtp_cache, s, mp,
+                                              options.max_context_tokens, mp.shortlist_len, need_topk,
+                                              options.q4_kv_cache, sampling.token_seen_buf);
+                        mp.draft_batch_sample = rt.finish_reusable_batch();
+                        mp.cached_sample_shortlist_len = mp.shortlist_len;
+                        mp.cached_sample_include_topk = need_topk;
+                    } catch (...) {
+                        rt.cancel_batch();
+                        throw;
+                    }
                 }
+                active_draft = mp.draft_batch_sample;
+            } else {
+                if (!mp.draft_batch.id || mp.cached_shortlist_len != mp.shortlist_len ||
+                    mp.cached_include_topk != need_topk) {
+                    mp.release_batches();
+                    try {
+                        rt.begin_reusable_batch("Qwen4 MTP Draft (1-layer)", ResidencyGroup::mtp);
+                        encode_mtp_draft_step(rt, model_cache, mtp_cache, s, mp,
+                                              options.max_context_tokens, mp.shortlist_len, need_topk,
+                                              options.q4_kv_cache);
+                        mp.draft_batch = rt.finish_reusable_batch();
+                        mp.cached_shortlist_len = mp.shortlist_len;
+                        mp.cached_include_topk = need_topk;
+                    } catch (...) {
+                        rt.cancel_batch();
+                        throw;
+                    }
+                }
+                active_draft = mp.draft_batch;
             }
             const TokenId in_tok = (k == 0) ? current_token : drafts[k - 1];
             write_embed_row(model_cache, in_tok, mapped<float>(rt, mp.embed_in));
@@ -5118,13 +5745,31 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
                                           : mapped<const float>(rt, mp.streams);
             std::memcpy(mapped<float>(rt, mp.h_in), h_src, SH * sizeof(float));
 
-            const auto timing = rt.wait(rt.submit_reusable(mp.draft_batch));
+            const auto timing = rt.wait(rt.submit_reusable(active_draft));
             if (timing.gpu_ms) draft_gpu_ms += *timing.gpu_ms;
 
-            const auto* out = mapped<const std::uint32_t>(rt, mp.argmax_out);
-            if (out[1] != 0u) throw std::runtime_error("nonfinite MTP draft logits");
-            if (out[0] >= V) throw std::runtime_error("MTP argmax returned no valid token");
-            drafts.push_back(out[0]);
+            if (do_sample) {
+                const auto* has_nan = mapped<const std::uint32_t>(rt, mp.topk_out_has_nan);
+                if (has_nan[0] != 0u) throw std::runtime_error("nonfinite MTP draft logits");
+                const TopKDist q = build_target_probs(
+                    mapped<const float>(rt, mp.topk_out_vals),
+                    mapped<const std::uint32_t>(rt, mp.topk_out_ids), mtp_eff_k,
+                    sampling.opts, std::span(mtp_extra_pen.data(), mtp_extra_n));
+                const TokenId d = (sampling.opts.temperature <= 0.0f)
+                    ? q.ids[0] : sample_from_dist(q, sampling.next_uniform());
+                drafts.push_back(d);
+                proposals[k] = {d, q};
+                if (!(seen_ptr && seen_ptr[d] != 0u)) {
+                    bool dup = false;
+                    for (std::uint32_t j = 0; j < mtp_extra_n; ++j) if (mtp_extra_pen[j] == d) { dup = true; break; }
+                    if (!dup && mtp_extra_n < mtp_extra_pen.size()) mtp_extra_pen[mtp_extra_n++] = d;
+                }
+            } else {
+                const auto* out = mapped<const std::uint32_t>(rt, mp.argmax_out);
+                if (out[1] != 0u) throw std::runtime_error("nonfinite MTP draft logits");
+                if (out[0] >= V) throw std::runtime_error("MTP argmax returned no valid token");
+                drafts.push_back(out[0]);
+            }
 
             // k==0 uses exact committed (current_token, last_trunk_h) -> slot pos-1 is permanently exact!
             if (k == 0 && K > 1) {
@@ -5168,8 +5813,15 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
                 throw std::runtime_error("nonfinite DFlash2 draft logits");
         }
         drafts.resize(K);
-        dflash2_cpu_candidate_select(dflash2_cache.pred_cb_cpu, dflash2_cache.succ_cb_cpu,
-                                     proj_h, topk_vals, topk_ids, current_token, K, drafts.data());
+        if (do_sample) {
+            dflash2_cpu_candidate_select_sampled(dflash2_cache.pred_cb_cpu, dflash2_cache.succ_cb_cpu,
+                                                 proj_h, topk_vals, topk_ids, current_token, K,
+                                                 sampling.opts, sampling.seen_ptr(rt), sampling,
+                                                 drafts.data(), proposals.data());
+        } else {
+            dflash2_cpu_candidate_select(dflash2_cache.pred_cb_cpu, dflash2_cache.succ_cb_cpu,
+                                         proj_h, topk_vals, topk_ids, current_token, K, drafts.data());
+        }
         for (const TokenId d : drafts) {
             if (d >= V) throw std::runtime_error("DFlash2 CandidateSelector returned invalid token ID");
         }
@@ -5243,9 +5895,20 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     const bool need_qsa_topk = step_st.use_identity_mask == 0;
     const auto bank = s.state_bank;
     const auto t_slot0 = Clock::now();
-    auto& slot = ensure_spec_batch_slot(M, bank, need_qsa_topk);
+    std::uint32_t verify_eff_k = 1u;
+    if (do_sample) {
+        sampling.ensure_buffers(rt);
+        sp.ensure_topk_buffers();
+        verify_eff_k = effective_top_k(sampling.opts, M);
+        *mapped<LmHeadTopKParams>(rt, sp.topk_params) = LmHeadTopKParams{
+            M, H, V, 0u, verify_eff_k, SpecVerifyPlan::topk_groups,
+            sampling.opts.presence_penalty, sampling.opts.repeat_penalty, 0u, 0u, 0u, 0u};
+    }
+    auto& slot = ensure_spec_batch_slot(M, bank, need_qsa_topk, do_sample);
     const double slot_ms = ms_since(t_slot0);
-    const auto active_batch_b = need_qsa_topk ? slot.batch_b_long : slot.batch_b;
+    const auto active_batch_b = do_sample
+        ? (need_qsa_topk ? slot.batch_b_long_sample : slot.batch_b_sample)
+        : (need_qsa_topk ? slot.batch_b_long : slot.batch_b);
 
     TicketLease lease{streamer.get()};
     eng_wait_ms = 0;
@@ -5301,17 +5964,93 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     double verify_gpu_ms = 0.0;
     if (timing_a.gpu_ms && timing_b.gpu_ms) verify_gpu_ms = *timing_a.gpu_ms + *timing_b.gpu_ms;
 
-    // 3. Accept against the full-vocabulary batched target (not necessarily the M=1 argmax).
-    std::array<TokenId, max_spec_m> pred{};
-    const auto* argmax_out = mapped<const std::uint32_t>(rt, sp.argmax_out);
-    for (std::uint32_t m = 0; m < M; ++m) {
-        if (argmax_out[2 * m + 1] != 0u) throw std::runtime_error("nonfinite target verification logits");
-        if (argmax_out[2 * m] >= V) throw std::runtime_error("GPU verify argmax returned no valid token");
-        pred[m] = argmax_out[2 * m];
-    }
-
+    // 3. Accept against the full-vocabulary batched target (exact rejection sampling when sampling.active()).
     std::uint32_t accepted = 0;
-    while (accepted < drafts.size() && pred[accepted] == drafts[accepted]) ++accepted;
+    TokenId bonus_token = 0;
+    if (do_sample) {
+        const auto* out_vals = mapped<const float>(rt, sp.topk_out_vals);
+        const auto* out_ids = mapped<const std::uint32_t>(rt, sp.topk_out_ids);
+        const auto* out_nan = mapped<const std::uint32_t>(rt, sp.topk_out_has_nan);
+        for (std::uint32_t m = 0; m < M; ++m) {
+            if (out_nan[m] != 0u) throw std::runtime_error("nonfinite target verification logits");
+        }
+        const std::uint8_t* seen_ptr = sampling.seen_ptr(rt);
+        std::array<TokenId, max_spec_m> extra_pen{};
+        std::uint32_t extra_pen_n = 0;
+        bool rejected = false;
+        for (std::uint32_t m = 0; m < drafts.size(); ++m) {
+            const TopKDist p_m = build_target_probs(
+                out_vals + std::size_t{m} * verify_eff_k,
+                out_ids + std::size_t{m} * verify_eff_k,
+                verify_eff_k, sampling.opts, std::span(extra_pen.data(), extra_pen_n));
+            const TokenId d = drafts[m];
+            if (sampling.opts.temperature <= 0.0f) {
+                if (p_m.ids[0] == d) {
+                    ++accepted;
+                    if (!(seen_ptr && seen_ptr[d] != 0u)) {
+                        bool dup = false;
+                        for (std::uint32_t j = 0; j < extra_pen_n; ++j) if (extra_pen[j] == d) { dup = true; break; }
+                        if (!dup && extra_pen_n < extra_pen.size()) extra_pen[extra_pen_n++] = d;
+                    }
+                } else {
+                    bonus_token = p_m.ids[0];
+                    rejected = true;
+                    break;
+                }
+            } else {
+                const double p_d = p_m.prob_of(d);
+                const double q_d = proposals[m].q.prob_of(d);
+                const double u = sampling.next_uniform();
+                if ((q_d <= 0.0 && p_d > 0.0) || (q_d > 0.0 && u * q_d < p_d)) {
+                    ++accepted;
+                    if (!(seen_ptr && seen_ptr[d] != 0u)) {
+                        bool dup = false;
+                        for (std::uint32_t j = 0; j < extra_pen_n; ++j) if (extra_pen[j] == d) { dup = true; break; }
+                        if (!dup && extra_pen_n < extra_pen.size()) extra_pen[extra_pen_n++] = d;
+                    }
+                } else {
+                    TopKDist residual{};
+                    double total = 0.0;
+                    for (std::uint32_t i = 0; i < p_m.count; ++i) {
+                        const TokenId v = p_m.ids[i];
+                        const double rv = std::max(0.0, p_m.probs[i] - proposals[m].q.prob_of(v));
+                        if (rv > 0.0) {
+                            residual.ids[residual.count] = v;
+                            residual.probs[residual.count] = rv;
+                            total += rv;
+                            ++residual.count;
+                        }
+                    }
+                    if (total > 1e-12 && residual.count > 0u) {
+                        for (std::uint32_t i = 0; i < residual.count; ++i) residual.probs[i] /= total;
+                        bonus_token = sample_from_dist(residual, sampling.next_uniform());
+                    } else {
+                        bonus_token = sample_from_dist(p_m, sampling.next_uniform());
+                    }
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+        if (!rejected) {
+            const TopKDist p_last = build_target_probs(
+                out_vals + std::size_t{drafts.size()} * verify_eff_k,
+                out_ids + std::size_t{drafts.size()} * verify_eff_k,
+                verify_eff_k, sampling.opts, std::span(extra_pen.data(), extra_pen_n));
+            bonus_token = (sampling.opts.temperature <= 0.0f)
+                ? p_last.ids[0] : sample_from_dist(p_last, sampling.next_uniform());
+        }
+    } else {
+        std::array<TokenId, max_spec_m> pred{};
+        const auto* argmax_out = mapped<const std::uint32_t>(rt, sp.argmax_out);
+        for (std::uint32_t m = 0; m < M; ++m) {
+            if (argmax_out[2 * m + 1] != 0u) throw std::runtime_error("nonfinite target verification logits");
+            if (argmax_out[2 * m] >= V) throw std::runtime_error("GPU verify argmax returned no valid token");
+            pred[m] = argmax_out[2 * m];
+        }
+        while (accepted < drafts.size() && pred[accepted] == drafts[accepted]) ++accepted;
+        bonus_token = pred[accepted];
+    }
     const std::uint32_t committed = accepted + 1; // 1..M
 
     // 4. Base rollback (only if committed < M) and MTP KV catchup (only if needed).
@@ -5415,7 +6154,10 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     SpeculativeStepResult res{};
     res.tokens.reserve(committed);
     for (std::uint32_t i = 0; i < accepted; ++i) res.tokens.push_back(drafts[i]);
-    res.tokens.push_back(pred[accepted]);
+    res.tokens.push_back(bonus_token);
+    if (do_sample) {
+        for (const TokenId tok : res.tokens) sampling.record_token(rt, tok);
+    }
     res.draft_count = static_cast<std::uint32_t>(drafts.size());
     res.accepted_count = accepted;
     res.draft_ms = draft_ms;
@@ -9367,6 +10109,106 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 }
             }
         }
+    });
+
+    // 4. Part E Penalized Top-K LM Head (M=1, M=8, presence + repeat penalty + NaN) parity vs FP32 ref.
+    vr.test("Part E Penalized Top-K LM Head (M=1, M=8, presence + repeat penalty + NaN) parity vs FP32 ref", [&](Comparison& check) {
+        Arena mem(rt);
+        constexpr std::uint32_t V_test = 4099u; // Non-multiple of 4 exercises both 4-row aligned and tail paths.
+        constexpr std::uint32_t max_m = 8u;
+        constexpr std::uint32_t ntgs = 64u;
+        const auto lm_q4_w = affine_q4(mem, rng, V_test, H, 64, 0x1p-11f);
+        const auto hid_vec = floats(rng, max_m * H, 0.35f);
+        const auto hid_buf = upload(mem, hid_vec);
+        const auto dummy_buf = mem.take(16, "topk verify dummy", true);
+
+        std::vector<std::uint8_t> seen_vec(V_test, 0u);
+        for (std::uint32_t v = 0; v < V_test; ++v) {
+            if ((v % 7u) == 0u || (v % 13u) == 3u) seen_vec[v] = 1u;
+        }
+        const auto seen_buf = mem.put(std::span<const std::uint8_t>(seen_vec));
+
+        const auto part_vals = mem.elements(std::uint64_t{ntgs} * max_m * max_gpu_top_k);
+        const auto part_ids = mem.elements<std::uint32_t>(std::uint64_t{ntgs} * max_m * max_gpu_top_k);
+        const auto part_nan = mem.elements<std::uint32_t>(std::uint64_t{ntgs} * max_m);
+        const auto out_vals = mem.elements(std::uint64_t{max_m} * max_gpu_top_k);
+        const auto out_ids = mem.elements<std::uint32_t>(std::uint64_t{max_m} * max_gpu_top_k);
+        const auto out_nan = mem.elements<std::uint32_t>(max_m);
+
+        std::vector<float> raw_logits(max_m * V_test);
+        cpu_ref::matmul2d(hid_vec, lm_q4_w.ref, raw_logits, max_m, V_test, H, H, H, V_test, false, true);
+
+        const auto run_and_check = [&](std::uint32_t M, std::uint32_t top_k, float pres, float rep,
+                                       std::span<const std::uint32_t> sl_ids, BufferSlice sl_buf) {
+            const std::uint32_t sl_len = static_cast<std::uint32_t>(sl_ids.size());
+            const LmHeadTopKParams p{M, H, V_test, 0u, top_k, ntgs, pres, rep, sl_len, 0u, 0u, 0u};
+            {
+                Batch batch(rt, "Part E Penalized Top-K LM Head");
+                launch(rt, pipes.get<lm_topk_penalized_batch>(), p, {ntgs}, tg128, groups,
+                       {hid_buf, lm_q4_w.buffer, seen_buf, sl_len ? sl_buf : dummy_buf,
+                        part_vals, part_ids, part_nan});
+                launch(rt, pipes.get<lm_topk_merge_batch>(), p, {M}, tg256, groups,
+                       {part_vals, part_ids, part_nan, out_vals, out_ids, out_nan}, false);
+                (void)batch.finish();
+            }
+            const float* gv = mapped<const float>(rt, out_vals);
+            const std::uint32_t* gi = mapped<const std::uint32_t>(rt, out_ids);
+            const std::uint32_t* gn = mapped<const std::uint32_t>(rt, out_nan);
+            for (std::uint32_t m = 0; m < M; ++m) {
+                check.require(gn[m] == 0u, "unexpected NaN flag in finite Penalized Top-K LM Head");
+                std::vector<std::pair<float, std::uint32_t>> ref_row;
+                if (sl_len > 0u) {
+                    ref_row.reserve(sl_len);
+                    for (std::uint32_t id : sl_ids) {
+                        const float v = apply_logit_penalty_cpu(raw_logits[m * V_test + id], seen_vec[id] != 0u, pres, rep);
+                        ref_row.emplace_back(v, id);
+                    }
+                } else {
+                    ref_row.reserve(V_test);
+                    for (std::uint32_t v = 0; v < V_test; ++v) {
+                        const float lv = apply_logit_penalty_cpu(raw_logits[m * V_test + v], seen_vec[v] != 0u, pres, rep);
+                        ref_row.emplace_back(lv, v);
+                    }
+                }
+                std::partial_sort(ref_row.begin(), ref_row.begin() + top_k, ref_row.end(), [](auto a, auto b) {
+                    return a.first > b.first || (a.first == b.first && a.second < b.second);
+                });
+                std::vector<float> rv(top_k);
+                for (std::uint32_t k = 0; k < top_k; ++k) {
+                    check.require(gi[m * top_k + k] == ref_row[k].second,
+                                  "Penalized Top-K ID mismatch at m=" + std::to_string(m) + " k=" + std::to_string(k));
+                    rv[k] = ref_row[k].first;
+                }
+                check.compare(rv, gv + m * top_k, 2);
+            }
+        };
+
+        // 4a: M=1, K=20 full vocab with presence + repeat penalties.
+        run_and_check(1u, 20u, 1.0f, 1.25f, {}, dummy_buf);
+        // 4b: M=8, K=64 full vocab with presence + repeat penalties.
+        run_and_check(8u, 64u, 0.75f, 1.15f, {}, dummy_buf);
+        // 4c: M=1, K=20 shortlist (513 entries, odd tail) with penalties.
+        std::vector<std::uint32_t> sl_vec(513u);
+        for (std::uint32_t s = 0; s < sl_vec.size(); ++s) sl_vec[s] = (s * 7u + 5u) % V_test;
+        const auto sl_buf = mem.put(std::span<const std::uint32_t>(sl_vec));
+        run_and_check(1u, 20u, 1.0f, 1.10f, sl_vec, sl_buf);
+
+        // 4d: NaN detection parity (inject NaN only in row 2 of M=4 batch).
+        auto hid_nan_vec = hid_vec;
+        hid_nan_vec[2u * H + 17u] = std::numeric_limits<float>::quiet_NaN();
+        const auto hid_nan_buf = upload(mem, hid_nan_vec);
+        const LmHeadTopKParams p_nan{4u, H, V_test, 0u, 20u, ntgs, 1.0f, 1.05f, 0u, 0u, 0u, 0u};
+        {
+            Batch batch(rt, "Part E Penalized Top-K NaN check");
+            launch(rt, pipes.get<lm_topk_penalized_batch>(), p_nan, {ntgs}, tg128, groups,
+                   {hid_nan_buf, lm_q4_w.buffer, seen_buf, dummy_buf, part_vals, part_ids, part_nan});
+            launch(rt, pipes.get<lm_topk_merge_batch>(), p_nan, {4u}, tg256, groups,
+                   {part_vals, part_ids, part_nan, out_vals, out_ids, out_nan}, false);
+            (void)batch.finish();
+        }
+        const std::uint32_t* gn = mapped<const std::uint32_t>(rt, out_nan);
+        check.require(gn[0] == 0u && gn[1] == 0u && gn[2] == 1u && gn[3] == 0u,
+                      "Penalized Top-K NaN flag mismatch (expected 0,0,1,0)");
     });
 }
 

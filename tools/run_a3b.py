@@ -208,6 +208,20 @@ def run_engine(args, prompt_ids):
         cmd.append("--parallel-verify")
     if args.shortlist is not None:
         cmd.extend(["--shortlist", str(args.shortlist)])
+    if args.temp is not None:
+        cmd.extend(["--temp", str(args.temp)])
+    if args.top_k is not None:
+        cmd.extend(["--top-k", str(args.top_k)])
+    if args.top_p is not None:
+        cmd.extend(["--top-p", str(args.top_p)])
+    if args.presence_penalty is not None:
+        cmd.extend(["--presence-penalty", str(args.presence_penalty)])
+    if args.repeat_penalty is not None:
+        cmd.extend(["--repeat-penalty", str(args.repeat_penalty)])
+    if args.repeat_last_n is not None:
+        cmd.extend(["--repeat-last-n", str(args.repeat_last_n)])
+    if args.seed is not None:
+        cmd.extend(["--seed", str(args.seed)])
     if args.ignore_eos:
         cmd.append("--ignore-eos")
     if args.profile:
@@ -269,6 +283,20 @@ def run_chat(args, tokenizer):
         cmd.append("--parallel-verify")
     if args.shortlist is not None:
         cmd.extend(["--shortlist", str(args.shortlist)])
+    if args.temp is not None:
+        cmd.extend(["--temp", str(args.temp)])
+    if args.top_k is not None:
+        cmd.extend(["--top-k", str(args.top_k)])
+    if args.top_p is not None:
+        cmd.extend(["--top-p", str(args.top_p)])
+    if args.presence_penalty is not None:
+        cmd.extend(["--presence-penalty", str(args.presence_penalty)])
+    if args.repeat_penalty is not None:
+        cmd.extend(["--repeat-penalty", str(args.repeat_penalty)])
+    if args.repeat_last_n is not None:
+        cmd.extend(["--repeat-last-n", str(args.repeat_last_n)])
+    if args.seed is not None:
+        cmd.extend(["--seed", str(args.seed)])
     if args.ignore_eos:
         cmd.append("--ignore-eos")
 
@@ -363,6 +391,13 @@ def main():
     parser.add_argument("--draft-k", type=int, default=None, help="speculative draft tokens K in 1..7")
     parser.add_argument("--shortlist", type=int, default=None,
                         help="draft-only vocab shortlist size (default 32768; 0 = full 248K)")
+    parser.add_argument("--temp", type=float, default=None, help="sampling temperature (0 = greedy)")
+    parser.add_argument("--top-k", type=int, default=None, help="top-k sampling pool size (<= 64 on GPU)")
+    parser.add_argument("--top-p", type=float, default=None, help="nucleus sampling top-p in (0, 1]")
+    parser.add_argument("--presence-penalty", type=float, default=None, help="flat logit penalty for seen tokens")
+    parser.add_argument("--repeat-penalty", type=float, default=None, help="multiplicative repeat penalty (>= 1.0)")
+    parser.add_argument("--repeat-last-n", type=int, default=None, help="sliding window for penalties (0 = full turn)")
+    parser.add_argument("--seed", type=int, default=None, help="deterministic PRNG seed (0 = random)")
     parser.add_argument("--ignore-eos", action="store_true", help="continue generating past EOS")
     parser.add_argument("--profile", action="store_true", help="enable and show native engine profiling")
     args = parser.parse_args()

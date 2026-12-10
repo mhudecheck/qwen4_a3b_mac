@@ -1,7 +1,12 @@
 #include "qwen4/engine.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -29,11 +34,16 @@ void usage(std::ostream& out) {
            "                             [--kv-cache q4|fp16] [--ignore-eos] [--profile]\n"
            "                             [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
            "                             [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--parallel-verify]\n"
+           "                             [--temp F] [--top-k N] [--top-p F] [--presence-penalty F]\n"
+           "                             [--repeat-penalty F] [--repeat-last-n N] [--seed N]\n"
            "       qwen4_m5 serve --weights FILE.q4m5 --engram FILE.engram\n"
            "                      [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                      [--kv-cache q4|fp16] [--ignore-eos] [--stream]\n"
            "                      [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
-           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--parallel-verify]\n";
+           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--parallel-verify]\n"
+           "                      [--temp F] [--top-k N] [--top-p F] [--presence-penalty F]\n"
+           "                      [--repeat-penalty F] [--repeat-last-n N] [--seed N]\n"
+           "                      [--think-loop-guard] [--max-think-tokens N]\n";
 }
 
 std::uint32_t uint_arg(std::string_view text, std::string_view name) {
@@ -43,6 +53,113 @@ std::uint32_t uint_arg(std::string_view text, std::string_view name) {
     if (ec != std::errc{} || p != text.data() + text.size())
         throw std::invalid_argument("invalid " + std::string(name) + ": " + std::string(text));
     return value;
+}
+
+std::uint64_t uint64_arg(std::string_view text, std::string_view name) {
+    if (text.empty()) throw std::invalid_argument("empty " + std::string(name));
+    std::uint64_t value = 0;
+    const auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || p != text.data() + text.size())
+        throw std::invalid_argument("invalid " + std::string(name) + ": " + std::string(text));
+    return value;
+}
+
+float float_arg(std::string_view text, std::string_view name) {
+    if (text.empty()) throw std::invalid_argument("empty " + std::string(name));
+    const std::string buf(text);
+    errno = 0;
+    char* end = nullptr;
+    const float value = std::strtof(buf.c_str(), &end);
+    if (errno != 0 || end != buf.c_str() + buf.size() || !std::isfinite(value))
+        throw std::invalid_argument("invalid " + std::string(name) + ": " + buf);
+    return value;
+}
+
+struct ThinkLoopGuard {
+    static constexpr qwen4::TokenId im_start_token_id = 248045;
+    static constexpr qwen4::TokenId think_start_token_id = 248068;
+    static constexpr qwen4::TokenId think_end_token_id = 248069;
+    static constexpr std::size_t ngram_len = 16;
+    static constexpr std::size_t min_repeats = 3;
+    static constexpr std::size_t window_len = 512;
+
+    bool enabled = false;
+    std::uint32_t max_think_tokens = 0;
+    bool in_think = false;
+    bool triggered = false;
+    std::vector<qwen4::TokenId> think_ids;
+
+    void reset(std::span<const qwen4::TokenId> prompt_tokens) {
+        in_think = false;
+        triggered = false;
+        think_ids.clear();
+        std::size_t start = prompt_tokens.size();
+        while (start > 0 && prompt_tokens[start - 1] != im_start_token_id) --start;
+        for (std::size_t i = start; i < prompt_tokens.size(); ++i) {
+            if (prompt_tokens[i] == think_start_token_id) in_think = true;
+            else if (prompt_tokens[i] == think_end_token_id) in_think = false;
+        }
+    }
+
+    void observe(qwen4::TokenId tok) {
+        if (tok == think_start_token_id) {
+            in_think = true;
+            triggered = false;
+            think_ids.clear();
+            return;
+        }
+        if (tok == think_end_token_id) {
+            in_think = false;
+            triggered = false;
+            return;
+        }
+        if (!in_think) return;
+        think_ids.push_back(tok);
+        if (max_think_tokens > 0 && think_ids.size() >= max_think_tokens) {
+            triggered = true;
+            return;
+        }
+        if (!enabled || think_ids.size() < ngram_len) return;
+        const std::size_t len = think_ids.size();
+        const std::size_t tail_start = len - ngram_len;
+        const std::size_t win_start = len > window_len ? (len - window_len) : 0;
+        std::size_t hits = 1;
+        for (std::size_t i = win_start; i < tail_start; ++i) {
+            if (think_ids[i] == think_ids[tail_start]) {
+                bool eq = true;
+                for (std::size_t j = 1; j < ngram_len; ++j) {
+                    if (think_ids[i + j] != think_ids[tail_start + j]) { eq = false; break; }
+                }
+                if (eq && ++hits >= min_repeats) {
+                    triggered = true;
+                    return;
+                }
+            }
+        }
+    }
+};
+
+qwen4::SamplingOptions parse_sample_command(std::string_view sv, std::uint32_t default_repeat_last_n) {
+    std::vector<std::string_view> parts;
+    while (!sv.empty()) {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        if (sv.empty()) break;
+        const auto sp = sv.find_first_of(" \t");
+        parts.push_back(sv.substr(0, sp));
+        if (sp == sv.npos) break;
+        sv.remove_prefix(sp + 1);
+    }
+    if (parts.size() != 6 && parts.size() != 7)
+        throw std::invalid_argument("SAMPLE expects 6 or 7 fields: temp top_k top_p presence_penalty repeat_penalty seed [repeat_last_n]");
+    qwen4::SamplingOptions opts{};
+    opts.temperature = float_arg(parts[0], "temp");
+    opts.top_k = uint_arg(parts[1], "top-k");
+    opts.top_p = float_arg(parts[2], "top-p");
+    opts.presence_penalty = float_arg(parts[3], "presence-penalty");
+    opts.repeat_penalty = float_arg(parts[4], "repeat-penalty");
+    opts.seed = uint64_arg(parts[5], "seed");
+    opts.repeat_last_n = (parts.size() == 7) ? uint_arg(parts[6], "repeat-last-n") : default_repeat_last_n;
+    return opts;
 }
 
 std::vector<qwen4::TokenId> token_list(std::string_view text) {
@@ -78,6 +195,9 @@ int run(std::span<char*> args) {
     std::optional<std::uint32_t> steps, max_context, prefill_chunk, draft_k, shortlist;
     std::optional<bool> q4_kv_cache;
     std::optional<qwen4::SpeculativeMode> spec_mode;
+    std::optional<float> temp, top_p, presence_penalty, repeat_penalty;
+    std::optional<std::uint32_t> top_k, repeat_last_n;
+    std::optional<std::uint64_t> seed;
     bool parallel_verify = false, ignore_eos = false, profile = false;
     while (!args.empty()) {
         const std::string_view key(args.front());
@@ -123,6 +243,26 @@ int run(std::span<char*> args) {
             if (s > qwen4::config::vocab_size)
                 throw std::invalid_argument("invalid --shortlist: must be <= vocab_size");
             shortlist = s;
+        } else if (key == "--temp" && !temp) {
+            const auto t = float_arg(args[1], "temp");
+            if (t < 0.0f) throw std::invalid_argument("invalid --temp: must be >= 0");
+            temp = t;
+        } else if (key == "--top-k" && !top_k) {
+            top_k = uint_arg(args[1], "top-k");
+        } else if (key == "--top-p" && !top_p) {
+            const auto tp = float_arg(args[1], "top-p");
+            if (tp <= 0.0f || tp > 1.0f) throw std::invalid_argument("invalid --top-p: must be in (0, 1]");
+            top_p = tp;
+        } else if (key == "--presence-penalty" && !presence_penalty) {
+            presence_penalty = float_arg(args[1], "presence-penalty");
+        } else if (key == "--repeat-penalty" && !repeat_penalty) {
+            const auto rp = float_arg(args[1], "repeat-penalty");
+            if (rp <= 0.0f) throw std::invalid_argument("invalid --repeat-penalty: must be > 0");
+            repeat_penalty = rp;
+        } else if (key == "--repeat-last-n" && !repeat_last_n) {
+            repeat_last_n = uint_arg(args[1], "repeat-last-n");
+        } else if (key == "--seed" && !seed) {
+            seed = uint64_arg(args[1], "seed");
         } else {
             throw std::invalid_argument("unknown or repeated option: " + std::string(key));
         }
@@ -161,10 +301,20 @@ int run(std::span<char*> args) {
     if (tokens.size() > options.max_context_tokens ||
         (n && n - 1 > options.max_context_tokens - tokens.size()))
         throw std::invalid_argument("requested prompt and generation exceed the CLI context limit");
+    qwen4::SamplingOptions sampling{};
+    if (temp) sampling.temperature = *temp;
+    if (top_k) sampling.top_k = *top_k;
+    if (top_p) sampling.top_p = *top_p;
+    if (presence_penalty) sampling.presence_penalty = *presence_penalty;
+    if (repeat_penalty) sampling.repeat_penalty = *repeat_penalty;
+    if (repeat_last_n) sampling.repeat_last_n = *repeat_last_n;
+    if (seed) sampling.seed = *seed;
+
     qwen4::Qwen4Engine engine(options);
     using Clock = std::chrono::steady_clock;
     const auto load_start = Clock::now();
     engine.load_checkpoint(files);
+    engine.set_sampling(sampling);
     const auto load_ms = std::chrono::duration<double, std::milli>(Clock::now() - load_start).count();
     std::cerr << std::fixed << std::setprecision(3) << "Load checkpoint: " << load_ms << " ms,";
     qwen4::print_run_memory_stats(std::cerr);
@@ -284,14 +434,19 @@ int run(std::span<char*> args) {
 }
 int serve(std::span<char*> args) {
     qwen4::CheckpointFiles files;
-    std::optional<std::uint32_t> default_steps, max_context, prefill_chunk, draft_k, shortlist;
+    std::optional<std::uint32_t> default_steps, max_context, prefill_chunk, draft_k, shortlist, max_think_tokens;
     std::optional<bool> q4_kv_cache;
     std::optional<qwen4::SpeculativeMode> spec_mode;
-    bool parallel_verify = false, ignore_eos = false, stream_tokens = false;
+    std::optional<float> temp, top_p, presence_penalty, repeat_penalty;
+    std::optional<std::uint32_t> top_k, repeat_last_n;
+    std::optional<std::uint64_t> seed;
+    bool parallel_verify = false, ignore_eos = false, stream_tokens = false, think_loop_guard = false;
     while (!args.empty()) {
         const std::string_view key(args.front());
-        if (key == "--ignore-eos" || key == "--stream" || key == "--parallel-verify") {
-            auto& flag = key == "--parallel-verify" ? parallel_verify : key == "--stream" ? stream_tokens : ignore_eos;
+        if (key == "--ignore-eos" || key == "--stream" || key == "--parallel-verify" || key == "--think-loop-guard") {
+            auto& flag = key == "--parallel-verify" ? parallel_verify
+                       : key == "--stream" ? stream_tokens
+                       : key == "--think-loop-guard" ? think_loop_guard : ignore_eos;
             if (flag) throw std::invalid_argument("unknown or repeated option: " + std::string(key));
             flag = true;
             args = args.subspan(1);
@@ -330,6 +485,28 @@ int serve(std::span<char*> args) {
             const auto s = uint_arg(args[1], "shortlist");
             if (s > qwen4::config::vocab_size) throw std::invalid_argument("invalid --shortlist");
             shortlist = s;
+        } else if (key == "--temp" && !temp) {
+            const auto t = float_arg(args[1], "temp");
+            if (t < 0.0f) throw std::invalid_argument("invalid --temp: must be >= 0");
+            temp = t;
+        } else if (key == "--top-k" && !top_k) {
+            top_k = uint_arg(args[1], "top-k");
+        } else if (key == "--top-p" && !top_p) {
+            const auto tp = float_arg(args[1], "top-p");
+            if (tp <= 0.0f || tp > 1.0f) throw std::invalid_argument("invalid --top-p: must be in (0, 1]");
+            top_p = tp;
+        } else if (key == "--presence-penalty" && !presence_penalty) {
+            presence_penalty = float_arg(args[1], "presence-penalty");
+        } else if (key == "--repeat-penalty" && !repeat_penalty) {
+            const auto rp = float_arg(args[1], "repeat-penalty");
+            if (rp <= 0.0f) throw std::invalid_argument("invalid --repeat-penalty: must be > 0");
+            repeat_penalty = rp;
+        } else if (key == "--repeat-last-n" && !repeat_last_n) {
+            repeat_last_n = uint_arg(args[1], "repeat-last-n");
+        } else if (key == "--seed" && !seed) {
+            seed = uint64_arg(args[1], "seed");
+        } else if (key == "--max-think-tokens" && !max_think_tokens) {
+            max_think_tokens = uint_arg(args[1], "max-think-tokens");
         } else {
             throw std::invalid_argument("unknown or repeated option: " + std::string(key));
         }
@@ -361,18 +538,28 @@ int serve(std::span<char*> args) {
             throw std::invalid_argument("invalid max context");
         options.max_context_tokens = *max_context;
     }
+    qwen4::SamplingOptions default_sampling{};
+    if (temp) default_sampling.temperature = *temp;
+    if (top_k) default_sampling.top_k = *top_k;
+    if (top_p) default_sampling.top_p = *top_p;
+    if (presence_penalty) default_sampling.presence_penalty = *presence_penalty;
+    if (repeat_penalty) default_sampling.repeat_penalty = *repeat_penalty;
+    if (repeat_last_n) default_sampling.repeat_last_n = *repeat_last_n;
+    if (seed) default_sampling.seed = *seed;
+
     const std::uint32_t def_n = default_steps.value_or(512);
     qwen4::Qwen4Engine engine(options);
     using Clock = std::chrono::steady_clock;
     const auto load_start = Clock::now();
     engine.load_checkpoint(files);
+    engine.set_sampling(default_sampling);
     const auto load_ms = std::chrono::duration<double, std::milli>(Clock::now() - load_start).count();
     std::cerr << std::fixed << std::setprecision(3) << "Load checkpoint: " << load_ms << " ms,";
     qwen4::print_run_memory_stats(std::cerr);
     std::cerr << '\n' << std::flush;
 
     // Pre-warm shaders & reusable batches with a tiny 2-token warmup so first prompt has 0 jitter.
-    {
+    if (options.max_context_tokens > 2) {
         const std::array<qwen4::TokenId, 2> warm_toks{248045u, 846u};
         const auto r = engine.prefill(warm_toks);
         if (spec.mode != qwen4::SpeculativeMode::none) {
@@ -392,24 +579,34 @@ int serve(std::span<char*> args) {
     const auto tps = [](std::size_t count, double ms) { return ms > 0.0 ? 1000.0 * count / ms : 0.0; };
 
     std::vector<qwen4::TokenId> cached_tokens;
+    ThinkLoopGuard guard{think_loop_guard, max_think_tokens.value_or(0u)};
     std::string line;
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
-        std::uint32_t n = def_n;
-        std::string_view sv(line);
-        const auto sp = sv.find(' ');
-        if (sp != sv.npos) {
-            n = uint_arg(sv.substr(0, sp), "max tokens");
-            sv.remove_prefix(sp + 1);
-            while (!sv.empty() && sv.front() == ' ') sv.remove_prefix(1);
+        if (line.starts_with("SAMPLE ")) {
+            try {
+                engine.set_sampling(parse_sample_command(std::string_view(line).substr(7), default_sampling.repeat_last_n));
+            } catch (const std::exception& e) {
+                std::cout << "ERROR " << e.what() << '\n' << std::flush;
+            }
+            continue;
         }
         try {
+            std::uint32_t n = def_n;
+            std::string_view sv(line);
+            const auto sp = sv.find(' ');
+            if (sp != sv.npos) {
+                n = uint_arg(sv.substr(0, sp), "max tokens");
+                sv.remove_prefix(sp + 1);
+                while (!sv.empty() && sv.front() == ' ') sv.remove_prefix(1);
+            }
             const auto tokens = token_list(sv);
-            if (tokens.size() >= options.max_context_tokens)
+            if (tokens.size() > options.max_context_tokens)
                 throw std::invalid_argument("prompt exceeds max_context_tokens");
-            n = std::min<std::uint32_t>(n, options.max_context_tokens - static_cast<std::uint32_t>(tokens.size()));
+            // Prefill already predicts the first output, even at full capacity.
+            n = std::min<std::uint32_t>(n, options.max_context_tokens - static_cast<std::uint32_t>(tokens.size()) + 1);
             std::size_t prefill_new = tokens.size();
             qwen4::DecodeResult result{};
             if (!cached_tokens.empty() && tokens.size() > cached_tokens.size() &&
@@ -459,11 +656,14 @@ int serve(std::span<char*> args) {
             std::uint32_t decoded = 0, spec_cycles = 0, spec_drafts = 0, spec_accepted = 0;
             double decode_wall = 0.0, decode_gpu = 0.0, engram_stall = 0.0;
             bool gpu_timed = true;
+            const bool check_guard = guard.enabled || guard.max_think_tokens > 0;
+            guard.reset(tokens);
             if (spec.mode == qwen4::SpeculativeMode::none) {
                 for (std::uint32_t i = 0; i < n; ++i) {
                     out_ids.push_back(result.greedy_token);
                     if (stream_tokens) std::cout << "TOK " << result.greedy_token << '\n' << std::flush;
-                    if ((!ignore_eos && is_stop_token(result.greedy_token)) || i + 1 == n) break;
+                    if (check_guard) guard.observe(result.greedy_token);
+                    if ((!ignore_eos && is_stop_token(result.greedy_token)) || guard.triggered || i + 1 == n) break;
                     const auto committed_tok = result.greedy_token;
                     result = qwen4::decode_greedy(engine, committed_tok);
                     cached_tokens.push_back(committed_tok);
@@ -476,8 +676,9 @@ int serve(std::span<char*> args) {
             } else if (n > 0) {
                 out_ids.push_back(result.greedy_token);
                 if (stream_tokens) std::cout << "TOK " << result.greedy_token << '\n' << std::flush;
+                if (check_guard) guard.observe(result.greedy_token);
                 qwen4::TokenId cur_tok = result.greedy_token;
-                if ((ignore_eos || !is_stop_token(cur_tok)) && out_ids.size() < n) {
+                if ((ignore_eos || !is_stop_token(cur_tok)) && !guard.triggered && out_ids.size() < n) {
                     while (out_ids.size() < n) {
                         const auto remaining = static_cast<std::uint32_t>(n - out_ids.size());
                         auto step_spec = spec;
@@ -507,11 +708,13 @@ int serve(std::span<char*> args) {
                             batch_emit.push_back(tok);
                             ++decoded;
                             cur_tok = tok;
+                            if (check_guard) guard.observe(tok);
                             if ((!ignore_eos && is_stop_token(tok)) || out_ids.size() >= n) {
                                 stopped = true;
                                 break;
                             }
                         }
+                        if (guard.triggered) stopped = true;
                         if (stream_tokens && !batch_emit.empty()) {
                             std::cout << "TOK ";
                             for (std::size_t j = 0; j < batch_emit.size(); ++j) {
@@ -545,7 +748,8 @@ int serve(std::span<char*> args) {
                       << " avg_toks=" << avg_toks
                       << " decoded=" << decoded
                       << " wall_ms=" << decode_wall
-                      << " engram_stall_ms=" << engram_stall << '\n' << std::flush;
+                      << " engram_stall_ms=" << engram_stall
+                      << " loop_break=" << (guard.triggered ? 1 : 0) << '\n' << std::flush;
         } catch (const std::exception& e) {
             cached_tokens.clear();
             std::cout << "ERROR " << e.what() << '\n' << std::flush;
