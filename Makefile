@@ -1,7 +1,12 @@
 CXX = clang++
 MACOSX_DEPLOYMENT_TARGET ?= 26.0
-# Use the same CLT SDK as the runtime API contract; override for another toolchain.
-SDKROOT ?= /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
+# Prefer the active toolchain's unversioned SDK when multiple SDKs are installed.
+ifndef SDKROOT
+SDKROOT := $(shell sdk=$$(xcrun --sdk macosx --show-sdk-path) || exit 1; \
+    default="$${sdk%/*}/MacOSX.sdk"; \
+    if test -d "$$default"; then sdk="$$default"; fi; \
+    printf '%s\n' "$$sdk")
+endif
 
 TARGET := build/qwen4_m5
 SOURCES := $(sort $(shell find src -type f \( -name '*.cpp' -o -name '*.mm' \)))
@@ -10,10 +15,13 @@ HEADERS := $(sort $(wildcard include/qwen4/*.hpp include/qwen4/*.h))
 
 PLATFORM_FLAGS := -arch arm64 -isysroot "$(SDKROOT)" -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
 COMPILE_FLAGS := $(PLATFORM_FLAGS) -std=c++20 -O3 -fobjc-arc -ffp-contract=off
-FRAMEWORKS := -framework Metal -framework Foundation -framework MetalPerformancePrimitives -lpthread
+FRAMEWORKS := -framework CoreML -framework Metal -framework Foundation -framework MetalPerformancePrimitives -lpthread
 
-.PHONY: all test bench check-headers clean
+.PHONY: all test bench check-headers print-sdkroot clean
 all: $(TARGET)
+
+print-sdkroot:
+	@test -n "$(SDKROOT)" && printf '%s\n' "$(SDKROOT)"
 
 # Shaders are compiled by MTL4Compiler at runtime, not by a build-time tool.
 $(TARGET): $(OBJECTS) Makefile | build
@@ -29,13 +37,13 @@ build/%.mm.o: src/%.mm Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 build/pack_mlx_qwen4: tools/pack_mlx_qwen4.cpp $(HEADERS) Makefile | build
-	SDKROOT="$(SDKROOT)" $(CXX) -std=c++20 -O3 -arch arm64 -Iinclude -lpthread -o $@ $<
+	$(CXX) -Iinclude $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 -O3 $(CXXFLAGS) $(LDFLAGS) -o $@ $< -lpthread $(LDLIBS)
 
-build/pack_mtp_qwen4: tools/pack_mtp_qwen4.cpp $(HEADERS) Makefile | build
-	SDKROOT="$(SDKROOT)" $(CXX) -std=c++20 -O3 -ffp-contract=off -arch arm64 -Iinclude -lpthread -o $@ $<
+build/pack_mtp_qwen4: tools/pack_mtp_qwen4.cpp tools/packer_destination.hpp $(HEADERS) Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 -O3 -ffp-contract=off $(CXXFLAGS) $(LDFLAGS) -o $@ $< -lpthread $(LDLIBS)
 
-build/pack_dflash2_qwen4: tools/pack_dflash2_qwen4.cpp $(HEADERS) Makefile | build
-	SDKROOT="$(SDKROOT)" $(CXX) -std=c++20 -O3 -ffp-contract=off -arch arm64 -Iinclude -lpthread -o $@ $<
+build/pack_dflash2_qwen4: tools/pack_dflash2_qwen4.cpp tools/packer_destination.hpp $(HEADERS) Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 -O3 -ffp-contract=off $(CXXFLAGS) $(LDFLAGS) -o $@ $< -lpthread $(LDLIBS)
 
 build:
 	mkdir -p $@
@@ -48,24 +56,62 @@ check-headers:
 	        -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c++ -; \
 	done
 
-.PHONY: test-bounds
+.PHONY: test-bounds test-python test-packer-output
+test-packer-output: build/pack_mtp_qwen4 build/pack_dflash2_qwen4 build/test-packer-destination
+	python3 -B tests/packer_output.py $^
+
+build/test-packer-destination: tests/packer_destination.cpp tools/packer_destination.hpp Makefile | build
+	$(CXX) $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 $(CXXFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
+
+test-python:
+	python3 -B -m unittest discover -s tests -p 'test_*.py'
+
 test-bounds: build/test-bounds
 	./build/test-bounds
 
 build/test-bounds: tests/comparison.cpp src/verify/comparison.hpp $(HEADERS) Makefile | build
-	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $< -o $@
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
+
+.PHONY: test-draft-shortlist
+test-draft-shortlist: build/test-draft-shortlist
+	./build/test-draft-shortlist
+
+build/test-draft-shortlist: tests/draft_shortlist.cpp src/draft_shortlist.hpp Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+
+.PHONY: test-think-loop-guard
+test-think-loop-guard: build/test-think-loop-guard
+	./build/test-think-loop-guard
+
+build/test-think-loop-guard: tests/think_loop_guard.cpp src/think_loop_guard.hpp $(HEADERS) Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 $(CXXFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
+
+# Optional Apple Neural Engine regression; pass BASE ENGRAM COREML_MODEL to the binary.
+build/test-ane-ple: tests/ane_ple.cpp build/ane_ple.mm.o build/cpu_ref.cpp.o Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $(filter-out Makefile,$^) $(FRAMEWORKS) $(LDLIBS)
+
+# Optional Apple Neural Engine regression; pass DFLASH2 COREML_MODEL to the binary.
+build/test-ane-draft-context: tests/ane_draft_context.cpp build/ane_draft_context.mm.o build/cpu_ref.cpp.o Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $(filter-out Makefile,$^) $(FRAMEWORKS) $(LDLIBS)
+
+build/test-ane-draft-resume: tests/ane_draft_resume.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
+
+# Optional synthetic-weight parity check (~4 GiB); run on an idle GPU.
+build/test-context-parking: tests/context_parking.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
 
 # Optional real-checkpoint regression; pass BASE ENGRAM MTP when invoking the binary.
 build/test-mtp-parity: tests/mtp_parity.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
 
-test: $(TARGET) test-bounds
+test: $(TARGET) test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
 	./$(TARGET) verify
 
 bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include $(OBJECTS:.o=.d)

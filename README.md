@@ -4,11 +4,24 @@ A custom bare-metal C++20 / Objective-C++ / Metal 4 inference engine for **Qwen4
 
 ---
 
-**Verification modes:** By default, draft acceptance uses the canonical single-token target (`verifier=greedy`) for bit-for-bit greedy parity with `--spec none` (no throughput speedup). For speculative throughput (**`103–177+ tok/s`**), pass `--parallel-verify` to the native CLI, `tools/run_a3b.py`, or `tools/serve_openai.py`; batched verification is repeatable per mode but can differ at near-ties from `M=1`. See [Benchmark methodology](docs/BENCHMARKS.md) and [release checks](docs/RELEASE_CHECKS.md).
+By default, draft acceptance uses the canonical single-token target (`verifier=greedy`) to preserve greedy token IDs. Pass `--parallel-verify` to enable the faster batched verifier. Floating-point rounding can change near-tie token selections across verification widths. [Benchmark methodology](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Benchmarks on Apple M5 Pro (307 GB/s)
 
-### Measured M5 Pro (24 GiB) Summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
+### Current native Kitani profile on the M5 Pro
+
+Measured on an M5 Pro with 24 GiB unified memory using the [Pi coding profile](#kitani-qwen4-35b-a3b-uncensored), Q4 KV and a configured capacity of 262,144 tokens. Decode rates exclude prefill and include drafting, verification and rollback.
+
+| Workload | Previous kernel | Current kernel | Current executable checks |
+|---|---:|---:|---:|
+| 36 fresh coding tasks in Python, JavaScript and SQLite | 154.5 tok/s | **161.2 tok/s** | 25/36 passed, up from 24/36 |
+| Three fresh coding tasks in the live suite | 159.4 tok/s | **151.6–152.2 tok/s** | 6/6 passed across two rounds |
+| Tokenizer edit with prompt copying | 320.2 tok/s | **330.5–338.9 tok/s** | 2/2 passed |
+| Cold prefill on a 23,559-token coding prompt | See benchmark notes | **999.5 tok/s** | Engram and draft context ran on the Neural Engine |
+
+The 36-task comparison ran each task once per kernel. The previous live-suite numbers come from one round. The current kernel passed all 92 native verification cases. [Detailed results](docs/BENCHMARKS.md#moe-arithmetic-across-verifier-widths)
+
+### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 
 Measured cleanly on Apple M5 Pro (16-core GPU, 24 GiB unified memory, macOS 26.6.2, Apple clang 21.0.0, CLT SDK 26.5, no thermal throttling recorded via `pmset -g therm`) with `qwen4_a3b_hybrid_q3e.q4m5` + `qwen4_a3b_4bit_v2.engram` + `--kv-cache q4 --max-context 131072 --prefill-chunk 512` (`unified_residency=1` throughout; **83/83 `verify` PASS across seeds 0–3**, `check_decode_parity.sh` PASS, `test-mtp-parity` PASS):
 
@@ -104,7 +117,7 @@ cd qwen4_a3b_mac
 make -j
 make build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4
 
-# Run full GPU vs FP32 CPU reference parity suite (83/83 PASS, no checkpoint required)
+# Run the GPU numerical and regression checks without a checkpoint
 ./build/qwen4_m5 verify
 
 # Optional: synthetic micro & macro benchmarks (no checkpoint required)
@@ -153,8 +166,8 @@ hf download alexcovo/Qwen4-35B-A3B-OBLITERATED-MLX-4bit-text --local-dir models/
   models/qwen4_a3b_obliterated_4bit.engram
 
 # 3) Pack DFlash2 drafter (Q4_G64: 152 MB GPU + 0 MB GPU codebooks; or --mode f16: 536 MB GPU)
-./build/pack_dflash2_qwen4 models/Qwen4-35B-A3B-DFlash2 \
-  --mode q4 --out models/qwen4_a3b_dflash2_q4.q4m5
+./build/pack_dflash2_qwen4 --mode q4 models/Qwen4-35B-A3B-DFlash2/model.safetensors \
+  models/qwen4_a3b_dflash2_q4.q4m5
 ```
 
 ### 5. Run Standalone CLI
@@ -195,7 +208,7 @@ To use with **Pi CLI**, add the provider to `~/.pi/agent/models.json`:
       "authHeader": false,
       "compat": {
         "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
+        "supportsReasoningEffort": true,
         "supportsUsageInStreaming": true,
         "maxTokensField": "max_tokens",
         "supportsReasoningReplay": true
@@ -205,6 +218,7 @@ To use with **Pi CLI**, add the provider to `~/.pi/agent/models.json`:
           "id": "qwen4-35b-a3b",
           "name": "Qwen4-35B-A3B (Metal 4 M5)",
           "reasoning": true,
+          "thinkingLevelMap": {"off": "none"},
           "input": ["text"],
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
           "contextWindow": 262144,
@@ -220,6 +234,45 @@ Then run:
 ```sh
 pi --provider local-qwen4 --model qwen4-35b-a3b --thinking high
 ```
+
+### Kitani Qwen4-35B-A3B-Uncensored
+
+The Metal engine supports text generation with [Kitani's checkpoint](https://huggingface.co/kitaniai/Qwen4-35B-A3B-Uncensored/tree/850b985a8b6cdad6f2637dcffaa2f8d1dd6e8ce9). The packer starts with the hybrid Q3-expert pack from step 4, verifies its SHA-256, downloads the 34 changed BF16 projections (306 MiB), checks each SHA-256, and writes them in the engine's Q4_G64 format. The resulting checkpoint uses the existing v2 Engram and tokenizer. Packing requires Python with NumPy.
+
+```sh
+python3 tools/pack_kitani_qwen4.py
+python3 -u tools/serve_openai.py --parallel-verify \
+  --weights models/qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5 \
+  --draft-k 7 --min-draft-confidence 0.4 --prompt-lookup-width 64 \
+  --temp 0 --presence-penalty 0 --repeat-penalty 1
+```
+
+These settings use greedy decoding and can verify long spans of existing code during edits. Requests can override the sampling settings. [Coding benchmarks](docs/BENCHMARKS.md#verifying-code-copied-from-the-prompt)
+
+For Pi, add a model to the `local-qwen4` provider above using the same capabilities and context window, with ID `qwen4-35b-a3b-kitani-uncensored` and name `Kitani Qwen4-35B-A3B-Uncensored`. Start the Kitani server on the provider's port, then run:
+
+```sh
+pi --provider local-qwen4 --model qwen4-35b-a3b-kitani-uncensored
+```
+
+The Pi coding profile verifies up to 128 copied tokens at a time and uses the dedicated Neural Engine for target Engram and DFlash2 context projections. It uses GPU SIMD matrices for seven- and eight-row DeltaNet projections. Generate the two checkpoint-specific Core ML packages and the coding token list once. [Package export commands](docs/BENCHMARKS.md#dedicated-neural-engine-during-generation)
+
+```sh
+python3 tools/make_draft_shortlist.py \
+  --tokenizer models/Qwen4-35B-A3B-4bit-text/tokenizer.json \
+  --output models/qwen4_a3b_coding_syntax_2048.ids
+python3 -u tools/serve_openai.py --parallel-verify --matrix-delta-verify \
+  --weights models/qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5 \
+  --draft-k 7 --min-draft-confidence 0.4 --prompt-lookup-width 128 \
+  --draft-shortlist-prior models/qwen4_a3b_coding_syntax_2048.ids \
+  --ane-ple models/qwen4_a3b_kitani_ple.mlpackage --ane-min-rows 128 \
+  --ane-draft-context models/qwen4_a3b_dflash2_context.mlpackage \
+  --temp 0 --presence-penalty 0 --repeat-penalty 1
+```
+
+### ISTA-DASLab GSQ-RCO GGUF
+
+The native server loads Q4M5 checkpoints. The published mixed-format GSQ-RCO GGUF has no native loader or kernels for its IQ formats in this release. [Archived comparison on M5 Pro](docs/GSQ_RCO.md)
 
 ---
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
 import hashlib
 import http.client
 import json
@@ -23,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import struct
 import subprocess
 import sys
@@ -108,7 +110,7 @@ def _fetch_range(
     max_retries: int = 7,
 ) -> bytes:
     expected = end_inclusive - start + 1
-    if expected <= 0:
+    if start < 0 or expected <= 0:
         raise ValueError(f"invalid range {start}-{end_inclusive}")
 
     last_err: Exception | None = None
@@ -125,22 +127,12 @@ def _fetch_range(
             with opener.open(req, timeout=timeout) as resp:
                 status = getattr(resp, "status", resp.getcode())
                 content_range = resp.headers.get("Content-Range")
-                if status == 206:
-                    if content_range:
-                        # Format: "bytes <start>-<end>/<total>"
-                        parts = content_range.strip().split()
-                        if len(parts) == 2 and parts[0].lower() == "bytes":
-                            rng = parts[1].split("/")[0]
-                            rs, re_ = (int(x) for x in rng.split("-"))
-                            if rs != start or re_ != end_inclusive:
-                                raise IOError(
-                                    f"Content-Range mismatch: got {content_range}, "
-                                    f"expected bytes {start}-{end_inclusive}"
-                                )
-                elif status == 200 and start == 0:
-                    pass
-                else:
+                if status != 206:
                     raise IOError(f"unexpected HTTP status {status} for Range {start}-{end_inclusive}")
+                match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)", content_range or "", re.I)
+                if (not match or int(match[1]) != start or int(match[2]) != end_inclusive
+                        or (match[3] != "*" and int(match[3]) <= end_inclusive)):
+                    raise IOError(f"invalid Content-Range {content_range!r} for {start}-{end_inclusive}")
 
                 chunks: list[bytes] = []
                 got = 0
@@ -151,9 +143,9 @@ def _fetch_range(
                     chunks.append(piece)
                     got += len(piece)
                 data = b"".join(chunks) if len(chunks) != 1 else chunks[0]
-                if len(data) != expected:
+                if len(data) != expected or resp.read(1):
                     raise IOError(
-                        f"short HTTP range read: got {len(data)} of {expected} bytes "
+                        f"incorrect HTTP body length (expected {expected} bytes) "
                         f"for {start}-{end_inclusive}"
                     )
                 return data
@@ -167,8 +159,9 @@ def _fetch_range(
             last_err = exc
             if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 404):
                 raise
-            delay = min(30.0, (1.5 ** attempt) + random.uniform(0.1, 0.7))
-            time.sleep(delay)
+            if attempt + 1 < max_retries:
+                delay = min(30.0, (1.5 ** attempt) + random.uniform(0.1, 0.7))
+                time.sleep(delay)
 
     raise RuntimeError(
         f"failed to fetch range bytes={start}-{end_inclusive} from {url} "
@@ -199,7 +192,8 @@ def load_mtp_index(index_path: Path) -> dict[str, str]:
     return dict(sorted(mtp_map.items()))
 
 
-def verify_local_safetensors(path: Path, expected_keys: set[str], verify_finite: bool = True) -> dict[str, dict]:
+def verify_local_safetensors(path: Path, expected_keys: set[str], verify_finite: bool = True,
+                             expected_header: bytes | None = None) -> dict[str, dict]:
     """Validate safetensors framing, tensor byte sizes, disjointness, and BF16 finiteness."""
     size = path.stat().st_size
     if size < 10:
@@ -208,7 +202,10 @@ def verify_local_safetensors(path: Path, expected_keys: set[str], verify_finite:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
         if not 2 <= hdr_len <= 100_000_000 or 8 + hdr_len > size:
             raise ValueError(f"{path}: invalid safetensors header length {hdr_len}")
-        hdr = json.loads(f.read(hdr_len))
+        raw_header = f.read(hdr_len)
+        if expected_header is not None and raw_header != expected_header:
+            raise ValueError(f"{path}: source or tensor header does not match the requested download")
+        hdr = json.loads(raw_header)
         if not isinstance(hdr, dict):
             raise ValueError(f"{path}: invalid JSON header")
         data_base = 8 + hdr_len
@@ -222,8 +219,10 @@ def verify_local_safetensors(path: Path, expected_keys: set[str], verify_finite:
             dtype = rec["dtype"]
             shape = rec["shape"]
             start, end = rec["data_offsets"]
-            if dtype not in DTYPE_BYTES:
-                raise ValueError(f"{path}: unsupported dtype {dtype} for {k}")
+            if dtype != "BF16":
+                raise ValueError(f"{path}: expected BF16, got {dtype} for {k}")
+            if not isinstance(shape, list) or any(type(d) is not int or d <= 0 for d in shape):
+                raise ValueError(f"{path}: invalid tensor shape for {k}")
             expected_bytes = math.prod(shape) * DTYPE_BYTES[dtype]
             if end - start != expected_bytes:
                 raise ValueError(
@@ -250,9 +249,6 @@ def verify_local_safetensors(path: Path, expected_keys: set[str], verify_finite:
         if verify_finite:
             buf_size = 16 * 1024 * 1024
             for start, end, k in sorted(spans):
-                dtype = tensors[k]["dtype"]
-                if dtype != "BF16":
-                    continue
                 f.seek(data_base + start)
                 remaining = end - start
                 while remaining > 0:
@@ -274,28 +270,35 @@ def download_mtp_safetensors(
     chunk_mb: int,
     force: bool,
 ) -> None:
-    expected_keys = set(mtp_map.keys())
-    if not force and out_path.is_file():
-        print(f"[download] Checking existing {out_path} ...", flush=True)
-        try:
-            tensors = verify_local_safetensors(out_path, expected_keys, verify_finite=True)
-            total_bytes = sum(t["data_offsets"][1] - t["data_offsets"][0] for t in tensors.values())
-            print(
-                f"[download] Verified existing {out_path} "
-                f"({len(tensors)} tensors, {total_bytes:,} BF16 bytes, all finite). Skipping download.",
-                flush=True,
-            )
-            return
-        except Exception as exc:
-            print(f"[download] Existing file invalid ({exc}); re-downloading.", flush=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock inode stable across atomic renames of the data and state files.
+    with Path(str(out_path) + ".lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _download_locked(mtp_map, repo, revision, out_path, workers, chunk_mb, force)
+
+
+def _download_locked(mtp_map: dict[str, str], repo: str, revision: str, out_path: Path,
+                     workers: int, chunk_mb: int, force: bool) -> None:
+    expected_keys = set(mtp_map)
 
     token = _hf_token()
     opener = _build_opener()
     shards = sorted(set(mtp_map.values()))
-    base_url = f"https://huggingface.co/{repo}/resolve/{revision}"
+    commit = revision
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        ref = urllib.parse.quote(revision, safe="")
+        request = urllib.request.Request(f"https://huggingface.co/api/models/{repo}/revision/{ref}")
+        if token:
+            request.add_header("Authorization", f"Bearer {token}")
+        with opener.open(request, timeout=60) as response:
+            commit = json.load(response).get("sha")
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise ValueError(f"{repo}: could not resolve revision {revision!r} to an immutable commit")
+    base_url = f"https://huggingface.co/{repo}/resolve/{commit}"
 
     print(f"[download] Fetching safetensors headers for {len(shards)} shard(s) from {repo} ...", flush=True)
     shard_headers: dict[str, tuple[int, dict]] = {}
+    header_hashes = {}
     for shard in shards:
         url = f"{base_url}/{shard}"
         len_bytes = _fetch_range(opener, url, 0, 7, token)
@@ -304,6 +307,7 @@ def download_mtp_safetensors(
             raise ValueError(f"{shard}: invalid remote header length {hdr_len}")
         hdr_raw = _fetch_range(opener, url, 8, 8 + hdr_len - 1, token)
         hdr = json.loads(hdr_raw)
+        header_hashes[shard] = hashlib.sha256(hdr_raw).hexdigest()
         shard_headers[shard] = (8 + hdr_len, hdr)
         print(f"  {shard}: header={hdr_len:,} B", flush=True)
 
@@ -313,6 +317,11 @@ def download_mtp_safetensors(
             "format": "pt",
             "source_repo": repo,
             "source_revision": revision,
+            "source_commit": commit,
+            "source_headers": json.dumps(header_hashes, sort_keys=True),
+            "source_index_sha256": hashlib.sha256(
+                json.dumps(mtp_map, sort_keys=True).encode("utf-8")
+            ).hexdigest(),
             "subset": "mtp",
         }
     }
@@ -327,10 +336,14 @@ def download_mtp_safetensors(
         dtype = rec["dtype"]
         shape = rec["shape"]
         r_start, r_end = rec["data_offsets"]
-        nbytes = r_end - r_start
         if dtype != "BF16":
             raise ValueError(f"{name}: expected BF16, got {dtype}")
+        if not isinstance(shape, list) or any(type(d) is not int or d <= 0 for d in shape):
+            raise ValueError(f"{name}: invalid tensor shape")
+        if type(r_start) is not int or type(r_end) is not int or not 0 <= r_start < r_end:
+            raise ValueError(f"{name}: invalid remote data offsets")
         expected_bytes = math.prod(shape) * DTYPE_BYTES[dtype]
+        nbytes = r_end - r_start
         if nbytes != expected_bytes:
             raise ValueError(f"{name}: byte size {nbytes} != shape*2 ({expected_bytes})")
         out_header_obj[name] = {
@@ -358,6 +371,14 @@ def download_mtp_safetensors(
     out_data_base = 8 + len(header_bytes)
     total_file_bytes = out_data_base + out_cursor
 
+    if not force and out_path.is_file():
+        try:
+            verify_local_safetensors(out_path, expected_keys, expected_header=header_bytes)
+            print(f"[download] Verified existing {out_path}. Skipping payload download.", flush=True)
+            return
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            print(f"[download] Existing file invalid ({exc}); re-downloading.", flush=True)
+
     chunk_bytes = chunk_mb * 1024 * 1024
     if chunk_bytes <= 0 or chunk_bytes % 2 != 0:
         raise ValueError("chunk-mb must be a positive integer")
@@ -384,7 +405,7 @@ def download_mtp_safetensors(
     plan_digest = hashlib.sha256(
         json.dumps(
             {
-                "header_len": len(header_bytes),
+                "header_sha256": hashlib.sha256(header_bytes).hexdigest(),
                 "total_file_bytes": total_file_bytes,
                 "chunk_bytes": chunk_bytes,
                 "tensors": [
@@ -395,23 +416,32 @@ def download_mtp_safetensors(
         ).encode("utf-8")
     ).hexdigest()
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = Path(str(out_path) + ".part")
     state_path = Path(str(out_path) + ".state.json")
 
-    completed: set[int] = set()
+    completed: dict[int, str] = {}
     resuming = False
     if not force and part_path.is_file() and state_path.is_file():
         try:
             st = json.loads(state_path.read_text("utf-8"))
             if (
-                st.get("plan_digest") == plan_digest
+                isinstance(st, dict) and st.get("plan_digest") == plan_digest
                 and part_path.stat().st_size == total_file_bytes
             ):
-                completed = {int(i) for i in st.get("completed", []) if 0 <= int(i) < len(chunks)}
-                resuming = True
-        except Exception:
-            completed = set()
+                with part_path.open("rb") as part:
+                    resuming = part.read(out_data_base) == struct.pack("<Q", len(header_bytes)) + header_bytes
+                    saved = st.get("completed", {})
+                    if resuming and isinstance(saved, dict):
+                        for chunk in chunks:
+                            digest = saved.get(str(chunk["id"]))
+                            if not isinstance(digest, str):
+                                continue
+                            part.seek(chunk["out_offset"])
+                            data = part.read(chunk["nbytes"])
+                            if len(data) == chunk["nbytes"] and hashlib.sha256(data).hexdigest() == digest:
+                                completed[chunk["id"]] = digest
+        except (OSError, ValueError):
+            completed = {}
             resuming = False
 
     flags = os.O_RDWR | os.O_CREAT
@@ -448,7 +478,7 @@ def download_mtp_safetensors(
             tmp_state = Path(str(state_path) + ".tmp")
             payload = {
                 "plan_digest": plan_digest,
-                "completed": sorted(completed),
+                "completed": completed,
                 "total_chunks": len(chunks),
             }
             tmp_state.write_text(json.dumps(payload), encoding="utf-8")
@@ -457,7 +487,7 @@ def download_mtp_safetensors(
         # Each worker thread gets its own OpenerDirector for clean concurrency.
         tls = threading.local()
 
-        def worker(chunk: dict) -> tuple[int, int]:
+        def worker(chunk: dict) -> tuple[int, int, str]:
             op = getattr(tls, "opener", None)
             if op is None:
                 op = _build_opener()
@@ -465,16 +495,16 @@ def download_mtp_safetensors(
             data = _fetch_range(op, chunk["url"], chunk["remote_start"], chunk["remote_end"], token)
             check_bf16_finite(data, f"{chunk['name']} (chunk {chunk['id']})")
             _pwrite_all(fd, data, chunk["out_offset"])
-            return chunk["id"], chunk["nbytes"]
+            return chunk["id"], chunk["nbytes"], hashlib.sha256(data).hexdigest()
 
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [pool.submit(worker, c) for c in pending]
                 for fut in as_completed(futures):
-                    cid, nbytes = fut.result()
+                    cid, nbytes, digest = fut.result()
                     now = time.monotonic()
                     with state_lock:
-                        completed.add(cid)
+                        completed[cid] = digest
                         done_chunks += 1
                         done_bytes += nbytes
                         if now - last_save >= 2.0:
@@ -504,7 +534,7 @@ def download_mtp_safetensors(
         raise RuntimeError(f"incomplete download: {len(completed)}/{len(chunks)} chunks")
 
     print(f"[verify] Performing full-file byte-length and BF16 finiteness audit on {part_path} ...", flush=True)
-    verify_local_safetensors(part_path, expected_keys, verify_finite=True)
+    verify_local_safetensors(part_path, expected_keys, expected_header=header_bytes)
     os.replace(part_path, out_path)
     if state_path.exists():
         state_path.unlink()
@@ -538,7 +568,9 @@ def verify_q4m5(path: Path, expected_keys: set[str]) -> None:
                 f"{path}: tensor_count={tensor_count} (expected {len(expected_keys)}), "
                 f"file_bytes={file_bytes} (actual {size})"
             )
-        if dir_offset != 64 or data_offset % VM_ALIGNMENT != 0 or (r0, r1, r2) != (0, 0, 0):
+        directory_end = dir_offset + tensor_count * dir_entry_bytes
+        if (dir_offset != header_bytes or not directory_end <= data_offset <= size
+                or data_offset % VM_ALIGNMENT != 0 or (r0, r1, r2) != (0, 0, 0)):
             raise ValueError(f"{path}: invalid Q4M5 offsets or reserved fields")
         expected_flags = Q4M5_FLAG_NORM_TOPK_PROB | Q4M5_FLAG_INTERLEAVED_GATE_UP
         if flags != expected_flags:
@@ -557,7 +589,8 @@ def verify_q4m5(path: Path, expected_keys: set[str]) -> None:
             name = name_raw[:nul].decode("utf-8")
             shape = list(rec[1:7])
             offset, byte_size, dtype, rank = rec[7], rec[8], rec[9], rec[10]
-            if not 1 <= rank <= 6 or any(d != 0 for d in shape[rank:]) or rec[11:14] != (0, 0, 0):
+            if (not 1 <= rank <= 6 or any(d == 0 for d in shape[:rank])
+                    or any(d != 0 for d in shape[rank:]) or rec[11:14] != (0, 0, 0)):
                 raise ValueError(f"{path}: invalid directory entry metadata for {name}")
             if offset < data_offset or offset % VM_ALIGNMENT != 0 or offset + byte_size > size:
                 raise ValueError(f"{path}: invalid offset/size for {name}")

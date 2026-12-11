@@ -1777,6 +1777,53 @@ kernel void moe_router_proj_batch_kernel(constant MoEParams& p [[buffer(0)]],
     }
 }
 
+// Each SIMD group routes one token. Keeping its eight winning scores in lanes 0..7
+// preserves the softmax reduction order used by the general planner.
+inline void moe_route_normalized_token(constant MoEParams& p, device const float* logits,
+                                       device int* indices, device float* weights,
+                                       threadgroup char (&slots)[moe_max_experts][moe_max_batch],
+                                       uint token, uint lane) {
+    float scores[8];
+    uint ids[8];
+    for (uint i = 0; i < 8; ++i) {
+        const uint expert = lane + i * 32;
+        scores[i] = expert < p.num_experts ? logits[token * p.num_experts + expert] : -INFINITY;
+        ids[i] = expert < p.num_experts ? expert : ~0u;
+    }
+
+    uint winner = ~0u;
+    float first = 0.0f, mass = 0.0f;
+    for (uint k = 0; k < p.top_k; ++k) {
+        float best = -INFINITY;
+        uint expert = ~0u, local_index = 0;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; ++i) {
+            if (scores[i] > best || (scores[i] == best && ids[i] < expert)) {
+                best = scores[i];
+                expert = ids[i];
+                local_index = i;
+            }
+        }
+        const float global_best = simd_max(best);
+        const uint selected = simd_min(best == global_best ? expert : ~0u);
+        if (k == 0) first = global_best;
+        if (expert == selected) {
+            scores[local_index] = -INFINITY;
+            ids[local_index] = ~0u;
+        }
+        if (lane == k) {
+            winner = selected;
+            mass = global_best == -INFINITY ? 0.0f : exp(global_best - first);
+        }
+    }
+    const float denom = simd_sum(mass);
+    if (lane < p.top_k) {
+        indices[token * p.top_k + lane] = int(winner);
+        weights[token * p.top_k + lane] = mass / denom;
+        if (winner < p.num_experts) slots[winner][token] = char(lane);
+    }
+}
+
 // Part C (P4): Single-TG GPU Top-K softmax + Unique-Expert Deduplication Planner (1 <= M <= 8).
 // Runs exact Top-K softmax per token m=0..M-1 (matching moe_router_topk_kernel tie-breaks & norm_topk_prob),
 // compacts active experts in strictly ascending expert-ID order via parallel 256-thread prefix sum,
@@ -1833,8 +1880,19 @@ kernel void moe_dedup_plan_kernel(constant MoEParams& p [[buffer(0)]],
     for (uint m = 0; m < moe_max_batch; ++m) expert_slot[tid][m] = char(-1);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const bool route_by_token = p.rows > 1 && p.norm_topk_prob != 0;
+    if (route_by_token) {
+        if (sg < p.rows) {
+            moe_route_normalized_token(p, router_logits, topk_indices, topk_weights, expert_slot, sg, lane);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint mask = 0u;
+        for (uint m = 0; m < p.rows; ++m) mask |= uint(expert_slot[tid][m] >= 0) << m;
+        expert_mask[tid] = mask;
+    }
+
     const uint num_chunks = (p.num_experts + 31u) / 32u;
-    for (uint m = 0; m < p.rows; ++m) {
+    for (uint m = 0; !route_by_token && m < p.rows; ++m) {
         if (sg < num_chunks) {
             const float score = tid < p.num_experts ? router_logits[ulong(m) * p.num_experts + tid] : -INFINITY;
             uint index = tid < p.num_experts ? tid : ~0u;
@@ -2834,8 +2892,7 @@ inline void q3_dot_batch_2row(BatchX x, device const uchar* w0, device const uch
         const uint4 u0v = q3_split32(p0);
         const uint4 u1v = q3_split32(p1);
 
-        #pragma clang loop unroll(disable)
-        for (uint word = 0u; word < 4u; ++word) {
+        const auto accumulate_word = [&](uint word) {
             const uint u0 = (word == 0u) ? u0v.x : ((word == 1u) ? u0v.y : ((word == 2u) ? u0v.z : u0v.w));
             const uint u1 = (word == 0u) ? u1v.x : ((word == 1u) ? u1v.y : ((word == 2u) ? u1v.z : u1v.w));
             half4 w0a, w0b, w1a, w1b;
@@ -2851,6 +2908,13 @@ inline void q3_dot_batch_2row(BatchX x, device const uchar* w0, device const uch
                 out0[m] = q4_fma_dot4_h(x1, w0b, out0[m]);
                 out1[m] = q4_fma_dot4_h(x1, w1b, out1[m]);
             }
+        };
+        if constexpr (M == 1u) {
+            #pragma clang loop unroll(full)
+            for (uint word = 0u; word < 4u; ++word) accumulate_word(word);
+        } else {
+            #pragma clang loop unroll(disable)
+            for (uint word = 0u; word < 4u; ++word) accumulate_word(word);
         }
     }
     #pragma clang loop unroll(full)
@@ -2889,22 +2953,8 @@ inline void moe_gu_q3_routed_dedup_batch(constant MoEParams& p, device const flo
     device const uchar* g1 = has_col1 ? (interleaved ? g0 + 2ul * bytes : g0 + bytes) : g0;
     device const uchar* u1 = has_col1 ? (interleaved ? g0 + 3ul * bytes : u0 + bytes) : u0;
 
-    if constexpr (Cnt == 1) {
-        device const float* xm = hidden + ulong(toks[0]) * h;
-        const ulong addr = reinterpret_cast<ulong>(g0) | reinterpret_cast<ulong>(u0) |
-                           reinterpret_cast<ulong>(g1) | reinterpret_cast<ulong>(u1);
-        if (has_col1 && h == 2048u && x_aligned && (addr & 15ul) == 0ul) {
-            const float4 q = q3_dot_quad_words(AlignedFloatIn{reinterpret_cast<device const float4*>(xm)},
-                                               g0, u0, g1, u1, 2048u, lane);
-            if (lane == 0) {
-                device half* dst = inter_out + ulong(toks[0]) * tok_stride + ulong(uint(slots_m[0])) * stride;
-                dst[col0] = half(moe_swiglu(q.x, q.y));
-                dst[col1] = half(moe_swiglu(q.z, q.w));
-            }
-            return;
-        }
-    }
-
+    // Expert sharing across verifier rows must preserve the same dequantization
+    // and FP32 accumulation when another token begins routing to this expert.
     BatchIndexedAlignedFloatIn ax{reinterpret_cast<device const float4*>(hidden), h / 4u,
                                   {toks[0], toks[1], toks[2], toks[3], toks[4], toks[5], toks[6], toks[7]}};
     BatchIndexedUnalignedFloatIn ux{hidden, h, {toks[0], toks[1], toks[2], toks[3], toks[4], toks[5], toks[6], toks[7]}};
@@ -2935,7 +2985,6 @@ inline void moe_gu_q3_routed_dedup_batch(constant MoEParams& p, device const flo
         }
     }
 }
-
 // Accumulate a preloaded Q3_G64 32-weight half-block (uint3 + half2) across ONLY active tokens in mask.
 template <uint M>
 inline void moe_q3_down_accum_preloaded_mask(device const half4* inter_base, uint tok_stride_vecs,
@@ -3414,20 +3463,20 @@ kernel void moe_q3_down_reduce_v2_kernel(constant MoEParams& p [[buffer(0)]],
     threadgroup float shared_scale;
     threadgroup float sq_tg[32 * 4];
 
-    if (tid == 0) {
-        shared_scale = shared_weight[row];
-        if (cache_routes) {
-            uint count = 0u;
-            for (uint r = 0u; r < p.top_k; ++r) {
-                const int expert = ids[r];
-                if (expert < 0 || uint(expert) >= p.num_experts) continue;
-                const Q4Route route = {expert, r, weights[r]};
-                uint i = count++;
-                for (; i != 0 && routes[i - 1].expert > route.expert; --i) routes[i] = routes[i - 1];
-                routes[i] = route;
-            }
-            valid_routes = count;
+    if (tid == 0) shared_scale = shared_weight[row];
+    if (sg == 0 && cache_routes) {
+        const int expert = lane < p.top_k ? ids[lane] : -1;
+        const bool valid = expert >= 0 && uint(expert) < p.num_experts;
+        const uint id = valid ? uint(expert) : ~0u;
+        // Match the stable expert order used by the down-projection reduction.
+        uint rank = 0u;
+        for (uint slot = 0u; slot < moe_max_topk; ++slot) {
+            const uint other = simd_shuffle(id, ushort(slot));
+            rank += uint(other < id || (other == id && slot < lane));
         }
+        const uint count = simd_sum(uint(valid));
+        if (valid) routes[rank] = {expert, lane, weights[lane]};
+        if (lane == 0) valid_routes = count;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

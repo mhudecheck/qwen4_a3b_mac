@@ -12,14 +12,18 @@ jobs:
         run: |
           set -eu
           test "$(uname -m)" = arm64
-          sdk=$(xcrun --sdk macosx --show-sdk-path)
-          version=$(xcrun --sdk macosx --show-sdk-version)
+          sdk=$(make -s print-sdkroot)
+          version=$(xcrun --sdk "$sdk" --show-sdk-version)
           echo "SDK: $version ($sdk)"
           awk -v v="$version" 'BEGIN {split(v,a,"."); exit !(a[1]>26 || (a[1]==26 && a[2]>=4))}'
-          for framework in Metal Foundation MetalPerformancePrimitives; do
+          for framework in CoreML Metal Foundation MetalPerformancePrimitives; do
             test -d "$sdk/System/Library/Frameworks/$framework.framework"
           done
           echo "SDKROOT=$sdk" >> "$GITHUB_ENV"
-      - run: make -j4 && make check-headers && make test-bounds
+      - name: Build engine and run host tests
+        run: |
+          make -j4
+          make check-headers
+          make -j4 build/pack_mlx_qwen4 test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
       - name: GPU verification is a separate release gate
         run: echo 'GPU verification NOT RUN on hosted CI. Follow docs/RELEASE_CHECKS.md.' >> "$GITHUB_STEP_SUMMARY"

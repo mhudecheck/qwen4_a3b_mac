@@ -773,18 +773,22 @@ struct PackedGroup4 {
         return scale < 0 ? std::pair{b, a} : std::pair{a, b};
     }
 
-    void requantize(char* dst, float out_scale, float out_bias) const {
+    uint8x16_t code_table(float out_scale, float out_bias, unsigned max_code) const {
         // Dequantize and round each of the 16 possible values once, then apply the table to all 64.
         const auto quant = [&](float32x4_t q) {
 #pragma clang fp contract(off)
             const auto w = vaddq_f32(vmulq_n_f32(q, scale), vdupq_n_f32(bias));
             const auto normalized = vdivq_f32(vsubq_f32(w, vdupq_n_f32(out_bias)), vdupq_n_f32(out_scale));
             // FCVTAU rounds ties away from zero and saturates negative results to zero.
-            return vmovn_u32(vminq_u32(vcvtaq_u32_f32(normalized), vdupq_n_u32(15)));
+            return vmovn_u32(vminq_u32(vcvtaq_u32_f32(normalized), vdupq_n_u32(max_code)));
         };
         const auto lo = vcombine_u16(quant(float32x4_t{0, 1, 2, 3}), quant(float32x4_t{4, 5, 6, 7}));
         const auto hi = vcombine_u16(quant(float32x4_t{8, 9, 10, 11}), quant(float32x4_t{12, 13, 14, 15}));
-        const auto table = vcombine_u8(vmovn_u16(lo), vmovn_u16(hi));
+        return vcombine_u8(vmovn_u16(lo), vmovn_u16(hi));
+    }
+
+    void requantize(char* dst, float out_scale, float out_bias) const {
+        const auto table = code_table(out_scale, out_bias, 15);
         auto* p = reinterpret_cast<std::uint8_t*>(dst);
         vst1q_u8(p, vorrq_u8(vqtbl1q_u8(table, lo0), vshlq_n_u8(vqtbl1q_u8(table, hi0), 4)));
         vst1q_u8(p + 16, vorrq_u8(vqtbl1q_u8(table, lo1), vshlq_n_u8(vqtbl1q_u8(table, hi1), 4)));
@@ -905,6 +909,21 @@ struct Affine4Cursor {
     void advance() { packed += 32; scale += 2; bias += 2; }
 };
 
+// Compact sixteen pairs of 3-bit codes into twelve bytes in wire order.
+void pack_q3_pairs(std::uint32_t* dst, uint8x16_t even, uint8x16_t odd) {
+    const auto pairs = vorrq_u8(even, vshlq_n_u8(odd, 3));
+    const auto words = vreinterpretq_u16_u8(pairs);
+    const auto low_byte = vdupq_n_u16(0xff);
+    const auto quads = vorrq_u16(vandq_u16(words, low_byte), vshrq_n_u16(vbicq_u16(words, low_byte), 2));
+    const auto lanes = vreinterpretq_u32_u16(quads);
+    const auto low_half = vdupq_n_u32(0xffff);
+    const auto octets = vorrq_u32(vandq_u32(lanes, low_half), vshrq_n_u32(vbicq_u32(lanes, low_half), 4));
+    // Each 32-bit lane now occupies 24 bits. Drop the unused fourth byte.
+    constexpr uint8x16_t order = {0,1,2, 4,5,6, 8,9,10, 12,13,14, 255,255,255,255};
+    const auto packed = vqtbl1q_u8(vreinterpretq_u8_u32(octets), order);
+    std::memcpy(dst, &packed, 12);
+}
+
 Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src) {
 #pragma clang fp contract(off)
     const PackedGroup4 g(src.packed, src.scale, src.bias);
@@ -921,30 +940,9 @@ Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src) {
     block.scale_fp16 = std::bit_cast<std::uint16_t>(scale_h);
     block.bias_fp16 = std::bit_cast<std::uint16_t>(bias_h);
     if (scale_f == 0.0f) return block;
-    // Map each of the 16 possible 4-bit source codes to its nearest 3-bit code in 0..7.
-    std::uint8_t lut[16];
-    for (unsigned q = 0; q < 16; ++q) {
-        const float w = static_cast<float>(q) * g.scale + g.bias;
-        const float norm = (w - bias_f) / scale_f;
-        const long qi = std::lround(norm);
-        lut[q] = static_cast<std::uint8_t>(std::clamp<long>(qi, 0, 7));
-    }
-    const auto* bytes = reinterpret_cast<const std::uint8_t*>(src.packed);
-    for (unsigned half_idx = 0; half_idx < 2; ++half_idx) {
-        std::uint32_t words[3] = {0u, 0u, 0u};
-        const std::uint8_t* p = bytes + half_idx * 16u;
-        for (unsigned k = 0; k < 32; ++k) {
-            const unsigned nib = (p[k >> 1] >> ((k & 1u) * 4u)) & 15u;
-            const std::uint32_t v = lut[nib];
-            const unsigned bit = 3u * k;
-            const unsigned wi = bit / 32u, sh = bit % 32u;
-            words[wi] |= v << sh;
-            if (sh > 29u) words[wi + 1u] |= v >> (32u - sh);
-        }
-        block.packed[half_idx * 3u + 0u] = words[0];
-        block.packed[half_idx * 3u + 1u] = words[1];
-        block.packed[half_idx * 3u + 2u] = words[2];
-    }
+    const auto table = g.code_table(scale_f, bias_f, 7);
+    pack_q3_pairs(block.packed.data(), vqtbl1q_u8(table, g.lo0), vqtbl1q_u8(table, g.hi0));
+    pack_q3_pairs(block.packed.data() + 3, vqtbl1q_u8(table, g.lo1), vqtbl1q_u8(table, g.hi1));
     return block;
 }
 

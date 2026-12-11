@@ -7,11 +7,16 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace qwen4::metal4 {
+
+class BufferAllocationError : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 struct DeviceInfo {
     std::string name;

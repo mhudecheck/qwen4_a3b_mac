@@ -2,16 +2,22 @@
 """OpenAI-compatible HTTP server wrapping the native Metal 4 Qwen4-35B-A3B engine."""
 
 import argparse
+from array import array
 import codecs
-from contextlib import closing
+from collections import OrderedDict
+from contextlib import closing, contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import itertools
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -23,17 +29,67 @@ sys.path.insert(0, str(ROOT / "tools"))
 import run_a3b  # noqa: E402
 
 MODEL_ID = "qwen4-35b-a3b"
+ASSISTANT_START = "<|im_start|>assistant\n"
+CLOSED_THINK = "<think>\n\n</think>\n\n"
+RECOVERY_INSTRUCTION = ("Finish your response to my original request now. If you need clarification, "
+                        "ask me the question directly in one sentence. Otherwise give the result or "
+                        "call the appropriate tool. Skip discussion of what to say.")
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 XML_FN_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
 XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.DOTALL)
+_PREFILL_TIMEOUT = re.compile(r"Metal 4: submission [0-9]+ \('Qwen4 prefill chunk'\): .* \[MTL4CommandQueueErrorDomain 1\]")
+
+
+def tool_invocation(call):
+    fn = call.get("function") or {}
+    arguments = fn.get("arguments", "")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            return fn.get("name", ""), False, arguments
+    return fn.get("name", ""), True, arguments
 
 
 def assistant_fingerprint(content, reasoning, tool_calls):
-    tc_key = []
-    for tc in tool_calls or []:
-        fn = tc.get("function") or {}
-        tc_key.append((tc.get("id"), str(fn.get("name", "")), str(fn.get("arguments", ""))))
-    return ((content or "").strip(), (reasoning or "").strip(), tuple(tc_key))
+    tc_key = [(tc.get("id"), tool_invocation(tc)) for tc in tool_calls or []]
+    # Pi parses each call and sends it back with JSON.stringify. Preserve the
+    # argument values, including whitespace inside strings, across that round trip.
+    payload = (content or "", (reasoning or "").strip(), tc_key)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+
+class ByteLimitedCache:
+    """A thread-safe LRU for digest keys and flat strings or token arrays."""
+
+    entry_bytes = 320
+
+    def __init__(self, max_bytes):
+        self.entries = OrderedDict()
+        self.max_bytes = max_bytes
+        self.bytes = 0
+        self.lock = threading.Lock()
+
+    def get(self, key):
+        with self.lock:
+            value = self.entries.get(key)
+            if value is not None:
+                self.entries.move_to_end(key)
+            return value
+
+    def __setitem__(self, key, value):
+        # Include the digest key and mapping entry in the charge.
+        size = sys.getsizeof(value) + self.entry_bytes
+        with self.lock:
+            previous = self.entries.pop(key, None)
+            if previous is not None:
+                self.bytes -= sys.getsizeof(previous) + self.entry_bytes
+            if size <= self.max_bytes:
+                self.entries[key] = value
+                self.bytes += size
+            while self.bytes > self.max_bytes:
+                _, oldest = self.entries.popitem(last=False)
+                self.bytes -= sys.getsizeof(oldest) + self.entry_bytes
 
 
 def extract_text(content):
@@ -55,9 +111,42 @@ def extract_text(content):
     return str(content)
 
 
-def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assistant_cache=None,
-                       with_cache_key=False):
-    """Format OpenAI messages + optional tools into Qwen4 ChatML."""
+def repeated_tool_plan(messages, end=None):
+    """Check the last three completed tool rounds for an identical stalled plan."""
+    if end is None:
+        end = len(messages)
+    previous = None
+    shared_calls = None
+    for _ in range(3):
+        start = end
+        while start and messages[start - 1].get("role") == "tool":
+            start -= 1
+        if start == end or start == 0:
+            return False
+        assistant = messages[start - 1]
+        calls = assistant.get("tool_calls") or []
+        reasoning = assistant.get("reasoning_content") or assistant.get("reasoning") or ""
+        if assistant.get("role") != "assistant" or len(reasoning) < 128 or len(calls) != end - start:
+            return False
+        results = {m.get("tool_call_id"): extract_text(m.get("content")) for m in messages[start:end]}
+        ids = [c.get("id") for c in calls]
+        if not all(ids) or len(set(ids)) != len(calls) or set(ids) != results.keys():
+            return False
+        invocations = [tool_invocation(c) for c in calls]
+        state = (reasoning, extract_text(assistant.get("content")),
+                 [(fn, results[call_id]) for (fn, _, _), call_id in zip(invocations, ids)])
+        if previous is not None and previous != state:
+            return False
+        current = {json.dumps(call, sort_keys=True, ensure_ascii=False) for call in invocations}
+        shared_calls = current if shared_calls is None else shared_calls & current
+        if not shared_calls:
+            return False
+        previous, end = state, start - 1
+    return True
+
+
+def _format_qwen_turns(messages, tools, disable_thinking, raw_assistant_cache, guard_tool_plans=True):
+    """Render complete ChatML turns and fingerprint the conversation for replay."""
     sys_parts = []
     conv = []
     for msg in messages:
@@ -87,13 +176,15 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
     out = []
     prefix = hashlib.sha256()
 
-    def append_turn(text):
-        out.append(text)
+    def append_turn(role, text):
+        out.append((role, text))
         prefix.update(text.encode("utf-8"))
 
     if sys_parts:
-        append_turn("<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n")
+        append_turn("system", "<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n")
 
+    previous_round = pending_call = None
+    repeated_rounds = 0
     i = 0
     while i < len(conv):
         msg = conv[i]
@@ -105,17 +196,42 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
                 t_text = extract_text(conv[i].get("content"))
                 tool_chunks.append(f"<tool_response>\n{t_text}\n</tool_response>")
                 i += 1
-            append_turn("<|im_start|>user\n" + "\n".join(tool_chunks) + "<|im_end|>\n")
+            body = "\n".join(tool_chunks)
+            # Pi assigns a new ID on every invocation. Pair each result with its
+            # own ID, then compare calls by function and arguments across rounds.
+            if (pending_call and len(tool_chunks) == 1 and pending_call.get("id") and
+                    pending_call["id"] == msg.get("tool_call_id")):
+                invocation = json.dumps(tool_invocation(pending_call), sort_keys=True, separators=(",", ":"))
+                current_round = (invocation, body)
+                repeated_rounds = repeated_rounds + 1 if current_round == previous_round else 1
+                previous_round = current_round
+                if repeated_rounds >= 3:
+                    body += (f"\n\nThe last {repeated_rounds} calls used the same tool and arguments "
+                             "and returned the same result. Use this result to choose your next action.")
+            else:
+                previous_round, repeated_rounds = None, 0
+            if guard_tool_plans and tools and repeated_tool_plan(conv, i):
+                body += ("\n\nThe last three rounds repeated the same plan and returned the same results. "
+                         "Use the results above to finish the task or take a different action.")
+            pending_call = None
+            append_turn("tool", "<|im_start|>user\n" + body + "<|im_end|>\n")
             continue
 
+        if role != "assistant" or pending_call:
+            previous_round, repeated_rounds = None, 0
+        pending_call = None
         if role == "assistant":
             text = extract_text(msg.get("content"))
             reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
             tcs = msg.get("tool_calls") or []
+            if len(tcs) == 1:
+                pending_call = tcs[0]
+            else:
+                previous_round, repeated_rounds = None, 0
             fp = assistant_fingerprint(text, reasoning, tcs)
-            cached = raw_assistant_cache.get((prefix.digest(), fp)) if raw_assistant_cache else None
+            cached = raw_assistant_cache.get((prefix.digest(), fp)) if raw_assistant_cache is not None else None
             if cached is not None:
-                append_turn("<|im_start|>assistant\n" + cached + "<|im_end|>\n")
+                append_turn("assistant", "<|im_start|>assistant\n" + cached + "<|im_end|>\n")
                 i += 1
                 continue
             body_parts = []
@@ -146,18 +262,22 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
                 else:
                     call_json = json.dumps({"name": fn_name, "arguments": parsed_args}, ensure_ascii=False)
                     body_parts.append(f"<tool_call>\n{call_json}\n</tool_call>")
-            append_turn("<|im_start|>assistant\n" + "\n".join(body_parts) + "<|im_end|>\n")
+            append_turn("assistant", "<|im_start|>assistant\n" + "\n".join(body_parts) + "<|im_end|>\n")
         else:
             text = extract_text(msg.get("content"))
-            append_turn(f"<|im_start|>user\n{text}<|im_end|>\n")
+            append_turn("user", f"<|im_start|>user\n{text}<|im_end|>\n")
         i += 1
 
-    if disable_thinking:
-        out.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-    else:
-        out.append("<|im_start|>assistant\n")
-    prompt = "".join(out)
-    return (prompt, prefix.digest()) if with_cache_key else prompt
+    generation = ASSISTANT_START + (CLOSED_THINK if disable_thinking else "")
+    out.append(("generation", generation))
+    return out, prefix.digest()
+
+
+def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assistant_cache=None,
+                       with_cache_key=False):
+    turns, prefix = _format_qwen_turns(messages, tools, disable_thinking, raw_assistant_cache)
+    prompt = "".join(text for _, text in turns)
+    return (prompt, prefix) if with_cache_key else prompt
 
 
 def _coerce_param_value(raw_val, prop_schema=None):
@@ -240,6 +360,56 @@ def parse_tool_calls(text, tools=None):
     return calls, cleaned
 
 
+_request_numbers = itertools.count(1)
+
+
+class RequestCancellation:
+    def __init__(self):
+        self.event = threading.Event()
+        self.lock = threading.Lock()
+        self.writer = None
+        self.number = 0
+
+    def arm(self, writer):
+        with self.lock:
+            if self.event.is_set():
+                return False
+            self.writer = writer
+            self.number = next(_request_numbers)
+            return True
+
+    def disarm(self):
+        with self.lock:
+            self.writer = None
+
+    def disconnect(self):
+        with self.lock:
+            if self.event.is_set():
+                return
+            self.event.set()
+            if self.writer is not None:
+                try:
+                    self.writer.write(struct.pack("=Q", self.number))
+                except BrokenPipeError:
+                    pass  # A failed worker will already wake its stdout reader.
+
+
+@contextmanager
+def worker_slot(lock, cancellation):
+    if cancellation is None:
+        with lock:
+            yield True
+        return
+    while not cancellation.event.is_set():
+        if lock.acquire(timeout=0.2):
+            try:
+                yield not cancellation.event.is_set()
+            finally:
+                lock.release()
+            return
+    yield False
+
+
 class EngineBackend:
     def __init__(self, args):
         self.args = args
@@ -253,8 +423,10 @@ class EngineBackend:
         self.think_end_id = self.tokenizer.added.get("</think>")
         self.tool_start_id = self.tokenizer.added.get("<tool_call>")
         self.max_context = args.max_context
+        self.prefill_chunk = args.prefill_chunk
         self.model_id = args.model_id
-        self.raw_assistant_cache = {}
+        self.raw_assistant_cache = ByteLimitedCache(16 << 20)
+        self.turn_tokens = ByteLimitedCache(4 << 20)
         self.proc = self._start_engine()
 
     def _start_engine(self):
@@ -265,7 +437,7 @@ class EngineBackend:
             "--steps", str(self.args.default_max_tokens),
             "--max-context", str(self.args.max_context),
             "--kv-cache", str(self.args.kv_cache),
-            "--prefill-chunk", str(self.args.prefill_chunk),
+            "--prefill-chunk", str(self.prefill_chunk),
             "--spec", self.args.spec,
         ]
         if self.args.dflash2 is not None and self.args.spec == "dflash2":
@@ -274,6 +446,19 @@ class EngineBackend:
             cmd.extend(["--mtp", str(self.args.mtp), "--draft-k", str(self.args.draft_k)])
         elif self.args.spec == "ngram":
             cmd.extend(["--draft-k", str(self.args.draft_k)])
+        if self.args.ane_ple:
+            cmd.extend(["--ane-ple", str(self.args.ane_ple), "--ane-min-rows", str(self.args.ane_min_rows)])
+        if self.args.draft_shortlist_prior:
+            cmd.extend(["--draft-shortlist-prior", str(self.args.draft_shortlist_prior.resolve())])
+        if self.args.ane_draft_context:
+            cmd.extend(["--ane-draft-context", str(self.args.ane_draft_context),
+                        "--ane-draft-min-rows", str(self.args.ane_draft_min_rows)])
+        if self.args.prompt_lookup_width:
+            cmd.extend(["--prompt-lookup-width", str(self.args.prompt_lookup_width)])
+        if self.args.min_draft_confidence:
+            cmd.extend(["--min-draft-confidence", str(self.args.min_draft_confidence)])
+        if self.args.matrix_delta_verify:
+            cmd.append("--matrix-delta-verify")
         if self.args.parallel_verify:
             cmd.append("--parallel-verify")
         if self.args.shortlist is not None:
@@ -293,14 +478,29 @@ class EngineBackend:
             cmd.extend(["--max-think-tokens", str(self.args.max_think_tokens)])
 
         print(f"[serve_openai] launching: {' '.join(cmd)}", file=sys.stderr, flush=True)
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        reader, writer = os.pipe()
+        try:
+            os.set_blocking(reader, False)
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+                                    pass_fds=(reader,), env={**os.environ, "QWEN4_SERVE_CANCEL_FD": str(reader)})
+        except BaseException:
+            os.close(writer)
+            raise
+        finally:
+            os.close(reader)
+        proc.cancel_writer = os.fdopen(writer, "wb", buffering=0)
         ready = proc.stdout.readline().strip()
-        if ready != "READY":
+        proc.supports_cancel = ready == "READY CANCEL"
+        if not proc.supports_cancel and ready != "READY":
             proc.kill()
+            proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.cancel_writer.close()
             raise RuntimeError(f"qwen4_m5 serve failed to start (got {ready!r})")
         print(f"[serve_openai] engine READY on http://{self.args.host}:{self.args.port}/v1 "
               f"(model={self.model_id}, ctx={self.args.max_context}, kv={self.args.kv_cache}, "
-              f"chunk={self.args.prefill_chunk}, spec={self.args.spec}, temp={self.args.temp}, "
+              f"chunk={self.prefill_chunk}, spec={self.args.spec}, temp={self.args.temp}, "
               f"top_k={self.args.top_k}, top_p={self.args.top_p}, pres={self.args.presence_penalty}, "
               f"rep={self.args.repeat_penalty}, think_guard={self.args.think_loop_guard}, "
               f"max_think={self.args.max_think_tokens})",
@@ -316,106 +516,150 @@ class EngineBackend:
                     self.proc.wait(timeout=5)
                 except Exception:
                     self.proc.kill()
+                    self.proc.wait()
+            if self.proc:
+                self.proc.cancel_writer.close()
 
     def remember_assistant(self, prefix, content, reasoning, tool_calls, raw_text):
         fp = assistant_fingerprint(content, reasoning, tool_calls)
-        if len(self.raw_assistant_cache) > 64:
-            self.raw_assistant_cache.clear()
         self.raw_assistant_cache[prefix, fp] = raw_text
 
+    def _encode_turn(self, text):
+        key = hashlib.sha256(text.encode("utf-8")).digest()
+        ids = self.turn_tokens.get(key)
+        if ids is None:
+            ids = array("I", self.tokenizer.encode(text))
+            self.turn_tokens[key] = ids
+        return ids
+
     def encode_messages(self, messages, tools=None, disable_thinking=False, reserve_gen=1024,
-                        with_cache_key=False):
-        prompt, prefix = format_qwen_prompt(messages, tools=tools, disable_thinking=disable_thinking,
-                                            raw_assistant_cache=self.raw_assistant_cache, with_cache_key=True)
-        ids = self.tokenizer.encode(prompt)
-        reserve = min(max(int(reserve_gen), 512), min(4096, self.max_context // 4))
-        limit = max(1, self.max_context - reserve)
-        if len(ids) <= limit:
-            return (ids, prefix) if with_cache_key else ids
+                        with_cache_key=False, guard_tool_plans=True):
+        turns, prefix = _format_qwen_turns(messages, tools, disable_thinking, self.raw_assistant_cache,
+                                           guard_tool_plans)
+        # Prefill predicts the first output, so one requested token needs no extra slot.
+        reserve = min(max(0, reserve_gen - 1), 4096, self.max_context // 4)
+        limit = self.max_context - reserve
+        generation = self.tokenizer.encode(turns.pop()[1])
+        system = list(self._encode_turn(turns.pop(0)[1])) if turns and turns[0][0] == "system" else []
 
-        # Step 1: Truncate oversized tool/user message bodies (preserving system+tools prefix for KV cache hits!).
-        work = [dict(m) for m in messages]
-        for cap_chars in (32000, 16000, 6000, 3000, 1500, 600):
-            if len(ids) <= limit:
+        # Each exchange starts at a ChatML special token, so encoding each separately
+        # is exactly equivalent to encoding their concatenation. Keep complete recent
+        # exchanges, including tool calls and responses, and skip tokenizing older ones.
+        exchanges = []
+        for role, text in turns:
+            if role == "user" or not exchanges:
+                exchanges.append([])
+            exchanges[-1].append(text)
+        available = limit - len(system) - len(generation)
+        selected = []
+        for exchange in reversed(exchanges):
+            tokens = []
+            for text in exchange:
+                tokens.extend(self._encode_turn(text))
+            if len(tokens) > available:
+                if not selected:
+                    selected.append(tokens)  # Keep both ends of an oversized latest exchange below.
                 break
-            changed = False
-            for m in work:
-                if m.get("role") in ("tool", "user"):
-                    txt = extract_text(m.get("content"))
-                    if len(txt) > cap_chars:
-                        keep = cap_chars // 2
-                        m["content"] = (
-                            txt[:keep]
-                            + f"\n... [truncated {len(txt) - cap_chars} chars to fit {self.max_context}-tok local context] ...\n"
-                            + txt[-keep:]
-                        )
-                        changed = True
-            if changed:
-                prompt = format_qwen_prompt(work, tools=tools, disable_thinking=disable_thinking,
-                                            raw_assistant_cache=self.raw_assistant_cache)
-                ids = self.tokenizer.encode(prompt)
+            selected.append(tokens)
+            available -= len(tokens)
+        latest = selected[0] if selected else []
+        if len(system) + len(latest) + len(generation) > limit:
+            generation = generation[-limit:]
+            space = limit - len(generation)
+            system_space = min(len(system), max(space - len(latest), space // 2))
+            marker = self.tokenizer.encode("\n... [context truncated] ...\n")
 
-        # Step 2: Drop oldest non-system turns while keeping system+tools + latest turn.
-        sys_msgs = [m for m in work if m.get("role") in ("system", "developer")]
-        rest = [m for m in work if m.get("role") not in ("system", "developer")]
-        while len(rest) > 1 and len(ids) > limit:
-            rest.pop(0)
-            prompt = format_qwen_prompt(sys_msgs + rest, tools=tools, disable_thinking=disable_thinking,
-                                        raw_assistant_cache=self.raw_assistant_cache)
-            ids = self.tokenizer.encode(prompt)
+            def shorten(tokens, budget):
+                if len(tokens) <= budget:
+                    return tokens
+                if not budget:
+                    return []
+                gap = marker if len(marker) <= budget // 4 else []
+                head = min((budget - len(gap)) // 2, 2048)
+                tail = budget - len(gap) - head
+                return tokens[:head] + gap + tokens[-tail:]
 
-        # Step 3: Last-resort hard token cap, preserving full generation headroom.
-        if len(ids) > limit:
-            keep_head = min(limit // 2, 2048)
-            keep_tail = limit - keep_head
-            ids = ids[:keep_head] + ids[-keep_tail:]
+            # Keep the system instructions and current exchange separately so both
+            # retain their ChatML boundaries even when both bodies need shortening.
+            system = shorten(system, system_space)
+            selected = [shorten(latest, space - system_space)]
+        ids = system
+        for tokens in reversed(selected):
+            ids.extend(tokens)
+        ids.extend(generation)
         return (ids, prefix) if with_cache_key else ids
 
-    def generate_stream(self, prompt_ids, max_tokens, sampling=None):
-        """Yields ('tok', [ids]) chunks, then ('stats', stats_str)."""
-        with self.lock:
-            if self.proc.poll() is not None:
-                self.proc = self._start_engine()
+    def generate_stream(self, prompt_ids, max_tokens, sampling=None, allow_prefill_retry=True, cancellation=None):
+        """Yield native token batches and statistics under exclusive ownership of the worker."""
+        with worker_slot(self.lock, cancellation) as admitted:
+            if not admitted:
+                return
             avail = self.max_context - len(prompt_ids) + 1
             n = min(int(max_tokens), avail)
             if not prompt_ids or n < 1:
                 raise ValueError("prompt and token limit must fit the model context")
-            complete = False
-            try:
-                if sampling is not None:
-                    self.proc.stdin.write(
-                        f"SAMPLE {sampling['temp']} {sampling['top_k']} {sampling['top_p']} "
-                        f"{sampling['presence_penalty']} {sampling['repeat_penalty']} {sampling['seed']}\n"
-                    )
-                self.proc.stdin.write(f"{n} {','.join(map(str, prompt_ids))}\n")
-                self.proc.stdin.flush()
-                while True:
-                    line = self.proc.stdout.readline()
-                    if not line:
-                        raise RuntimeError("qwen4_m5 serve exited unexpectedly")
-                    line = line.strip()
-                    if line.startswith("TOK "):
-                        batch = [int(x) for x in line[4:].split(",") if x]
-                        yield ("tok", batch)
-                    elif line == "DONE":
-                        stats = self.proc.stdout.readline().strip()
-                        if not stats.startswith("STATS "):
-                            raise RuntimeError("missing native generation statistics")
-                        complete = True
-                        yield ("stats", stats)
-                        return
-                    elif line.startswith("ERROR "):
-                        raise ValueError(line[6:])
-                    else:
-                        raise RuntimeError(f"unexpected native response: {line!r}")
-            finally:
-                # A failed SAMPLE can leave a whole queued generation in the pipe.
-                # Abandon this process before another request can read its output.
-                if not complete:
-                    self.proc.kill()
-                    self.proc.wait()
-                    self.proc.stdin.close()
-                    self.proc.stdout.close()
+            generation = f"{n} {','.join(map(str, prompt_ids))}\n"
+            sample = ""
+            if sampling is not None:
+                sample = (f"SAMPLE {sampling['temp']} {sampling['top_k']} {sampling['top_p']} "
+                          f"{sampling['presence_penalty']} {sampling['repeat_penalty']} {sampling['seed']}\n")
+            for attempt in range(2):
+                if cancellation is not None and cancellation.event.is_set():
+                    return
+                if self.proc.poll() is not None:
+                    self.proc.cancel_writer.close()
+                    self.proc = self._start_engine()
+                control = cancellation if self.proc.supports_cancel else None
+                if control is not None and not control.arm(self.proc.cancel_writer):
+                    return
+                complete = False
+                sent_tokens = False
+                try:
+                    tag = f"REQUEST {control.number} " if control is not None else ""
+                    self.proc.stdin.write(sample + tag + generation)
+                    self.proc.stdin.flush()
+                    while True:
+                        line = self.proc.stdout.readline()
+                        if not line:
+                            raise RuntimeError("qwen4_m5 serve exited unexpectedly")
+                        line = line.strip()
+                        if line.startswith("TOK "):
+                            batch = [int(x) for x in line[4:].split(",") if x]
+                            sent_tokens = True
+                            yield ("tok", batch)
+                        elif line == "CANCELLED" and control is not None and control.event.is_set():
+                            complete = True
+                            return
+                        elif line == "DONE":
+                            stats = self.proc.stdout.readline().strip()
+                            if not stats.startswith("STATS "):
+                                raise RuntimeError("missing native generation statistics")
+                            complete = True
+                            yield ("stats", stats)
+                            return
+                        elif line.startswith("ERROR "):
+                            message = line[6:]
+                            if (allow_prefill_retry and attempt == 0 and not sent_tokens and self.prefill_chunk > 1
+                                    and _PREFILL_TIMEOUT.fullmatch(message)):
+                                chunk = max(1, min(64, self.prefill_chunk // 2, len(prompt_ids) // 2))
+                                print(f"[serve_openai] native prefill timeout; retrying on a fresh worker "
+                                      f"for {len(prompt_ids)} prompt tokens with chunk={chunk} (was {self.prefill_chunk})", file=sys.stderr, flush=True)
+                                self.prefill_chunk = chunk
+                                break
+                            raise ValueError(message)
+                        else:
+                            raise RuntimeError(f"unexpected native response: {line!r}")
+                finally:
+                    # A failed SAMPLE can leave a generation queued. Reap the worker and
+                    # discard both pipes before a retry or another request takes ownership.
+                    if control is not None:
+                        control.disarm()
+                    if not complete:
+                        self.proc.kill()
+                        self.proc.wait()
+                        self.proc.stdin.close()
+                        self.proc.stdout.close()
+                        self.proc.cancel_writer.close()
 
 
 
@@ -425,6 +669,7 @@ class Completion:
     def __init__(self, backend, tools, stops):
         self.backend = backend
         self.tools = tools
+        self.cancellation = RequestCancellation()
         self.stops = stops
         self.ids = []
         self.tool_ids = []
@@ -434,6 +679,8 @@ class Completion:
         self.hit_eos = False
         self.hit_text_stop = False
         self.channel = "content"
+        self.think_start = 0
+        self.recovery_span = None
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.pending = ""
         self.stats = []
@@ -484,6 +731,8 @@ class Completion:
                 self.tool_ids.append(tid)
             elif tid == self.backend.think_start_id or tid == self.backend.think_end_id:
                 yield from self._flush()
+                if tid == self.backend.think_start_id and self.channel != "reasoning_content":
+                    self.think_start = len(self.ids) - 1
                 self.channel = "reasoning_content" if tid == self.backend.think_start_id else "content"
             elif self.tools and self.channel == "content" and tid == self.backend.tool_start_id:
                 yield from self._flush()
@@ -497,7 +746,8 @@ class Completion:
         input_ids = prompt
         for pass_index in range(2):
             stats = ""
-            updates = with_keepalives(self.backend.generate_stream, input_ids, max_tokens - len(self.ids), sampling)
+            updates = with_keepalives(self.backend.generate_stream, input_ids, max_tokens - len(self.ids), sampling,
+                                      allow_prefill_retry=(pass_index == 0), cancellation=self.cancellation)
             with closing(updates):
                 for kind, payload in updates:
                     if kind == "tok":
@@ -518,9 +768,27 @@ class Completion:
                 break
             yield from self._flush()
             self.channel = "content"
-            yield "guard_notice", "\n[closing thinking to respond]"
             self.ids.extend(close_ids)
-            input_ids = prompt + self.ids
+            # Replaying the stalled reasoning can make the model continue it as
+            # visible prose after </think>. Restart from the direct-answer template.
+            # Preserve anything already emitted before this reasoning block.
+            closed = self.backend.tokenizer.encode(CLOSED_THINK)
+            before = self.ids[:self.think_start]
+            was_closed = prompt[-len(closed):] == closed
+            prefix = before if not before and was_closed else before + closed
+            input_ids = prompt + prefix
+            # A bare </think> can still elicit untagged planning. Give the model
+            # a one-turn finalization instruction, keeping the original task and
+            # tools intact. The instruction is internal and omitted from history.
+            opening = self.backend.tokenizer.encode(ASSISTANT_START + (CLOSED_THINK if was_closed else ""))
+            if prompt[-len(opening):] == opening:
+                control = self.backend.tokenizer.encode("<|im_start|>user\n" + RECOVERY_INSTRUCTION
+                                                        + "<|im_end|>\n" + ASSISTANT_START + CLOSED_THINK)
+                size = len(prompt) - len(opening) + len(control) + len(before)
+                if size + (max_tokens - len(self.ids)) - 1 <= self.backend.max_context:
+                    input_ids = prompt[:-len(opening)] + control + before
+                    prefix = before if was_closed else closed + before
+            self.recovery_span = (prefix, len(self.ids))
             sampling = dict(sampling)
             if sampling["seed"]:
                 sampling["seed"] = (sampling["seed"] + 1) & 0xFFFFFFFFFFFFFFFF
@@ -549,23 +817,30 @@ class Completion:
     def remember(self, prefix, disable_thinking):
         if self.hit_text_stop:
             return  # The final native token may contain hidden text after the user's stop.
-        raw = self.backend.tokenizer.decode(self.ids)
+        # Match the client-visible turn while keeping stalled reasoning and the
+        # one-time recovery instruction out of subsequent model inputs.
+        if self.recovery_span is None:
+            raw = self.backend.tokenizer.decode(self.ids)
+        else:
+            prefix_ids, answer_start = self.recovery_span
+            raw = self.backend.tokenizer.decode(prefix_ids + self.ids[answer_start:])
         if disable_thinking:
-            raw = "<think>\n\n</think>\n\n" + raw
+            raw = CLOSED_THINK + raw
         content = "".join(self.content)
         self.backend.remember_assistant(prefix, content, "".join(self.reasoning), self.calls, raw)
-        if self.calls:
+        if self.calls or self.recovery_span is not None:
             self.backend.remember_assistant(prefix, content, "", self.calls, raw)
 
 
-def with_keepalives(generate, prompt, max_tokens, sampling):
+def with_keepalives(generate, prompt, max_tokens, sampling, allow_prefill_retry, cancellation):
     events = queue.Queue()
     listening = threading.Event()
     listening.set()
 
     def produce():
         try:
-            for item in generate(prompt, max_tokens, sampling=sampling):
+            for item in generate(prompt, max_tokens, sampling=sampling, allow_prefill_retry=allow_prefill_retry,
+                                 cancellation=cancellation):
                 if listening.is_set():
                     events.put(item)
         except Exception as exc:
@@ -577,7 +852,7 @@ def with_keepalives(generate, prompt, max_tokens, sampling):
     try:
         while True:
             try:
-                kind, payload = events.get(timeout=3.0)
+                kind, payload = events.get(timeout=1.0)
             except queue.Empty:
                 yield "keepalive", None
                 continue
@@ -633,7 +908,7 @@ def make_handler(backend):
                     "model": backend.model_id,
                     "max_context": backend.max_context,
                     "kv_cache": backend.args.kv_cache,
-                    "prefill_chunk": backend.args.prefill_chunk,
+                    "prefill_chunk": backend.prefill_chunk,
                     "spec": backend.args.spec,
                     "sampling": {
                         "temperature": backend.args.temp,
@@ -661,9 +936,13 @@ def make_handler(backend):
             req = json.loads(self.rfile.read(length))
             if not isinstance(req, dict):
                 raise ValueError("expected a JSON request object")
+            if req.get("model") is not None and req["model"] != backend.model_id:
+                raise ValueError(f"requested model is unavailable; loaded model is {backend.model_id}")
             messages = req.get("messages")
             if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
                 raise ValueError("messages must be a nonempty list of message objects")
+            if any(m.get("role") not in ("system", "developer", "user", "assistant", "tool") for m in messages):
+                raise ValueError("each message must provide a supported role")
             tools = req.get("tools") or None
             if tools is not None and (not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools)):
                 raise ValueError("tools must be a list of tool objects")
@@ -706,16 +985,19 @@ def make_handler(backend):
                 raise ValueError("invalid temperature, top_p or penalty")
             effort = str(req.get("reasoning_effort") or "").lower()
             disable_thinking = effort in ("none", "off", "disable")
+            if not disable_thinking and tools and backend.args.think_loop_guard:
+                disable_thinking = repeated_tool_plan(messages)
             if not disable_thinking and not tools:
                 sys_text = " ".join(extract_text(m.get("content")) for m in messages
                                     if m.get("role") in ("system", "developer")).lower()
                 disable_thinking = "summariz" in sys_text and any(
                     word in sys_text for word in ("conversation", "compaction", "checkpoint"))
             prompt, prefix = backend.encode_messages(messages, tools=tools, disable_thinking=disable_thinking,
-                                                     reserve_gen=max_tokens, with_cache_key=True)
+                                                     reserve_gen=max_tokens, with_cache_key=True,
+                                                     guard_tool_plans=backend.args.think_loop_guard)
             max_tokens = min(max_tokens, backend.max_context - len(prompt) + 1)
             return (prompt, max_tokens, sampling, Completion(backend, tools, stops), prefix, disable_thinking,
-                    req.get("model") or backend.model_id, bool(req.get("stream")),
+                    backend.model_id, bool(req.get("stream")),
                     bool(stream_options.get("include_usage", True)))
 
         def do_POST(self):
@@ -733,26 +1015,30 @@ def make_handler(backend):
             header = {"id": f"chatcmpl-{uuid.uuid4().hex[:16]}", "created": int(time.time()), "model": model}
             try:
                 if stream:
-                    self._handle_stream(header, prompt, max_tokens, sampling, completion, include_usage)
+                    self._handle_stream(header, prompt, max_tokens, sampling, completion, include_usage,
+                                        prefix, disable_thinking)
                 else:
-                    for _ in completion.generate(prompt, max_tokens, sampling):
-                        pass
+                    for kind, _ in completion.generate(prompt, max_tokens, sampling):
+                        # A reset is definitive. A peer may half-close its upload and
+                        # still receive a JSON response, so a read EOF alone is insufficient.
+                        if kind == "keepalive" and self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                            raise ConnectionResetError("HTTP peer reset the connection")
                     content = "".join(completion.content)
                     message = {"role": "assistant", "content": content or (None if completion.calls else "")}
                     if completion.reasoning:
-                        message["reasoning_content"] = "".join(completion.reasoning).strip()
+                        message["reasoning_content"] = "".join(completion.reasoning)
                     if completion.calls:
                         message["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in completion.calls]
+                    completion.remember(prefix, disable_thinking)
                     self._send_json(200, {
                         **header, "object": "chat.completion",
                         "choices": [{"index": 0, "message": message, "finish_reason": completion.finish_reason(max_tokens)}],
                         "usage": completion.usage(prompt),
                     })
-                completion.remember(prefix, disable_thinking)
                 print(f"[serve_openai] prompt={len(prompt)} gen={len(completion.ids)} {' '.join(completion.stats)}",
                       file=sys.stderr, flush=True)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                completion.cancellation.disconnect()
             except Exception as exc:
                 print(f"[serve_openai] error: {exc}", file=sys.stderr, flush=True)
                 error = {"error": {"message": str(exc), "type": "server_error"}}
@@ -767,7 +1053,8 @@ def make_handler(backend):
             self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
             self.wfile.flush()
 
-        def _handle_stream(self, header, prompt, max_tokens, sampling, completion, include_usage):
+        def _handle_stream(self, header, prompt, max_tokens, sampling, completion, include_usage,
+                           prefix, disable_thinking):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -786,8 +1073,8 @@ def make_handler(backend):
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                 else:
-                    field = "reasoning_content" if kind == "guard_notice" else kind
-                    self._write_sse(chunk({field: payload}))
+                    self._write_sse(chunk({kind: payload}))
+            completion.remember(prefix, disable_thinking)
             final = chunk({}, completion.finish_reason(max_tokens))
             if include_usage:
                 final["usage"] = completion.usage(prompt)
@@ -834,8 +1121,19 @@ def main():
     parser.add_argument("--mlx-dir", type=Path, default=run_a3b.default_mlx_dir())
     parser.add_argument("--engine", type=Path, default=ROOT / "build/qwen4_m5")
     parser.add_argument("--spec", choices=("none", "ngram", "mtp", "dflash2"), default="dflash2")
+    parser.add_argument("--ane-min-rows", type=int, default=64, help="minimum number of rows to project on the Neural Engine")
+    parser.add_argument("--ane-ple", type=Path, help="Core ML Engram projection exported from these weights")
+    parser.add_argument("--ane-draft-context", type=Path, help="Core ML context projections exported from the DFlash2 weights")
+    parser.add_argument("--ane-draft-min-rows", type=int, default=1, help="minimum context rows for DFlash2 Neural Engine projection")
+    parser.add_argument("--prompt-lookup-width", type=int, default=0,
+                        help="maximum greedy prompt-copy verification width (0 disables it, 16..128 enables it)")
+    parser.add_argument("--min-draft-confidence", type=float, default=0.0,
+                        help="DFlash2 prefix confidence cutoff for parallel verification (0 disables it)")
+    parser.add_argument("--matrix-delta-verify", action="store_true",
+                        help="use SIMD matrix projection for seven or eight DeltaNet verifier rows")
     parser.add_argument("--parallel-verify", action="store_true", help="faster batched target; may differ from greedy decode")
     parser.add_argument("--draft-k", type=int, default=None)
+    parser.add_argument("--draft-shortlist-prior", type=Path, help="optional DFlash2 draft token ID prior")
     parser.add_argument("--shortlist", type=int, default=32768)
     parser.add_argument("--kv-cache", choices=("q4", "fp16"), default="q4")
     parser.add_argument("--max-context", type=int, default=262144)
@@ -854,7 +1152,12 @@ def main():
     args = parser.parse_args()
 
     if args.model_id is None:
-        args.model_id = "qwen4-35b-a3b-obliterated" if "obliterated" in args.weights.name.lower() else MODEL_ID
+        if args.weights.name == "qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5":
+            args.model_id = "qwen4-35b-a3b-kitani-uncensored"
+        elif "obliterated" in args.weights.name.lower():
+            args.model_id = "qwen4-35b-a3b-obliterated"
+        else:
+            args.model_id = MODEL_ID
     if args.dflash2 is None:
         args.dflash2 = default_serve_dflash2()
     if args.mtp is None:

@@ -695,7 +695,7 @@ inline void q4_dot_batch_fallback(BatchX x, device const uchar* w, uint k, uint 
 // Batched (1 <= M <= 8) HC stream injection + stream_sq[M, 4] relaxed atomics for 2 output cols/SIMD.
 // Lanes 0..(4*M-1) handle every (m, s) pair in parallel (4*8 = 32 == SIMD width).
 // Caller guarantees uniform TG entry (no early return before this call) and sq_tg[8 * 32].
-template <uint M>
+template <uint M, bool AccumulateSq = true>
 inline void hc_inject_sq_2col_batch(device float* hyper_inout,
                                     device const float* inject_weights,
                                     device atomic_float* stream_sq,
@@ -714,15 +714,16 @@ inline void hc_inject_sq_2col_batch(device float* hyper_inout,
         const ulong off0 = stream * n + col0;
         const float v0 = fma(inj, ym0, hyper_inout[off0]);
         hyper_inout[off0] = v0;
-        sq_ms = v0 * v0;
+        if constexpr (AccumulateSq) sq_ms = v0 * v0;
         if (col1 < n) {
             const float ym1 = q4_pick_m<M>(y1, m);
             const ulong off1 = stream * n + col1;
             const float v1 = fma(inj, ym1, hyper_inout[off1]);
             hyper_inout[off1] = v1;
-            sq_ms = fma(v1, v1, sq_ms);
+            if constexpr (AccumulateSq) sq_ms = fma(v1, v1, sq_ms);
         }
     }
+    if constexpr (!AccumulateSq) return;
     if (simd_count <= 8u) {
         if (lane < total_lanes) sq_tg[sg * 32u + lane] = sq_ms;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1397,6 +1398,34 @@ kernel void stream_sq_init_kernel(constant HyperConnParams& p [[buffer(0)]],
     if (tid == 0) stream_sq_out[ulong(row) * p.hc_count + s] = total;
 }
 
+// Verifier H=2048, four streams, 256 threads. The same float4 FMA sequence and
+// group_sum as stream_sq_init preserve the canonical squares. Down projections
+// consume packed[stream][half][word][row][lane], with contiguous SIMD loads.
+kernel void hc_pack_streams_kernel(constant HyperConnParams& p [[buffer(0)]],
+                                   device const float4* streams [[buffer(1)]],
+                                   device float* inverse [[buffer(2)]],
+                                   device float4* packed [[buffer(3)]],
+                                   device float* squares [[buffer(4)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint s = group.x, row = group.y, stream = row * 4u + s;
+    threadgroup float subgroup_sums[8];
+    float4 acc = 0.0f;
+    for (uint j = tid; j < 512u; j += 256u) {
+        const float4 v = streams[stream * 512u + j];
+        const uint plane = s * 16u + (j / 256u) * 8u + (j & 7u);
+        packed[(plane * p.rows + row) * 32u + ((j / 8u) & 31u)] = v;
+        acc = fma(v, v, acc);
+    }
+    const float sum = group_sum((acc.x + acc.y) + (acc.z + acc.w), subgroup_sums, tid, lane, sg, 8u);
+    if (tid == 0) {
+        squares[stream] = sum;
+        inverse[stream] = rsqrt(sum * (1.0f / 2048.0f) + p.eps);
+    }
+}
+
 // P2.1 + P2.3: Fused Q4_G64 FP16-input linear projection + HC stream inject + stream_sq[4] atomics.
 // Eliminates FP16->FP32 casts on DeltaNet out_proj & QSA o_proj, drops unused cache[512],
 // computes 2 output rows/SIMD, and accumulates updated v_s^2 into stream_sq.
@@ -1933,7 +1962,7 @@ inline void linear_q4_g64_batch_chunk(constant LmHeadParams& p, device const flo
     }
 }
 
-template <uint M, typename InputT, typename AlignedBatchT, typename UnalignedBatchT>
+template <uint M, typename InputT, typename AlignedBatchT, typename UnalignedBatchT, bool AccumulateSq>
 inline void linear_q4_g64_hc_inject_sq_batch_chunk(constant LmHeadParams& p,
                                                    device const InputT* input,
                                                    device const uchar* weights,
@@ -1951,13 +1980,47 @@ inline void linear_q4_g64_hc_inject_sq_batch_chunk(constant LmHeadParams& p,
     float y0[M], y1[M];
     linear_q4_g64_batch_2col<M, InputT, AlignedBatchT, UnalignedBatchT>(
         x_base, weights, k, n, col0, col1, stride, x_aligned, w_aligned, lane, y0, y1);
-    hc_inject_sq_2col_batch<M>(hyper_inout, inject_weights, stream_sq, sq_tg,
+    hc_inject_sq_2col_batch<M, AccumulateSq>(hyper_inout, inject_weights, stream_sq, sq_tg,
                                base_row, n, col0, col1, y0, y1, lane, sg, simd_count);
+}
+
+template <typename InputT, typename AlignedBatchT, typename UnalignedBatchT, bool AccumulateSq>
+inline void linear_q4_g64_hc_inject_batch(constant LmHeadParams& p, device const InputT* input,
+                                          device const uchar* weights_q4_g64, device const float* inject_weights,
+                                          device float* hyper_inout, device atomic_float* stream_sq,
+                                          threadgroup float* sq_tg, uint group, uint lane, uint sg, uint simd_count) {
+    const uint k = p.hidden_size;
+    if (p.rows == 0 || k == 0 || k % 64u != 0u) return;
+    const uint col0 = 2u * (group * simd_count + sg);
+    const uint col1 = col0 + 1u;
+    const uint stride = q4_row_bytes<64>(k);
+
+    for (uint m0 = 0; m0 < p.rows; m0 += 8u) {
+        const uint mc = min(8u, p.rows - m0);
+        switch (mc) {
+            case 1u: linear_q4_g64_hc_inject_sq_batch_chunk<1, InputT, AlignedBatchT, UnalignedBatchT, AccumulateSq>(
+                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
+            case 2u: linear_q4_g64_hc_inject_sq_batch_chunk<2, InputT, AlignedBatchT, UnalignedBatchT, AccumulateSq>(
+                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
+            case 3u: linear_q4_g64_hc_inject_sq_batch_chunk<3, InputT, AlignedBatchT, UnalignedBatchT, AccumulateSq>(
+                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
+            case 4u: linear_q4_g64_hc_inject_sq_batch_chunk<4, InputT, AlignedBatchT, UnalignedBatchT, AccumulateSq>(
+                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
+            case 5u: linear_q4_g64_hc_inject_sq_batch_chunk<5, InputT, AlignedBatchT, UnalignedBatchT, AccumulateSq>(
+                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
+            case 6u: linear_q4_g64_hc_inject_sq_batch_chunk<6, InputT, AlignedBatchT, UnalignedBatchT, AccumulateSq>(
+                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
+            case 7u: linear_q4_g64_hc_inject_sq_batch_chunk<7, InputT, AlignedBatchT, UnalignedBatchT, AccumulateSq>(
+                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
+            default: linear_q4_g64_hc_inject_sq_batch_chunk<8, InputT, AlignedBatchT, UnalignedBatchT, AccumulateSq>(
+                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
+        }
+    }
 }
 
 // 2-row batched stream-slice Q4_G64 dot for HC mix_down: reads weights, streams, and hc_norm_w ONCE
 // across all M tokens. Factors (1 + norm_w) into half4 decoded weights ONCE (zero spill, 13 bit-ops!).
-template <uint M, bool Pair>
+template <uint M, bool Pair, bool Packed = false>
 inline void hc_mix_down_slice_batch_aligned(device const float4* streams_s, uint row_vecs,
                                             device const half4* norm_w_s,
                                             device const uchar* w0_pack, device const half2* w0_meta,
@@ -2004,11 +2067,12 @@ inline void hc_mix_down_slice_batch_aligned(device const float4* streams_s, uint
             }
             #pragma clang loop unroll(full)
             for (uint m = 0; m < M; ++m) {
-                const ulong off = ulong(m) * row_vecs + j;
+                const ulong off = Packed ? (ulong((i / 32u) * 8u + 2u * word) * row_vecs + m) * 32u + lane
+                                         : ulong(m) * row_vecs + j;
                 const float4 sv0 = streams_s[off];
                 out0[m] = q4_fma_dot4_h(sv0, w0a, out0[m]);
                 if constexpr (Pair) out1[m] = q4_fma_dot4_h(sv0, w1a, out1[m]);
-                const float4 sv1 = streams_s[off + 1u];
+                const float4 sv1 = streams_s[off + (Packed ? row_vecs * 32u : 1u)];
                 out0[m] = q4_fma_dot4_h(sv1, w0b, out0[m]);
                 if constexpr (Pair) out1[m] = q4_fma_dot4_h(sv1, w1b, out1[m]);
             }
@@ -2072,7 +2136,7 @@ inline void hc_mix_down_slice_batch_fallback(device const float* streams_s, ulon
     }
 }
 
-template <uint M>
+template <uint M, bool Packed = false>
 inline void hc_mix_down_batch_4stream_chunk(constant HyperConnParams& p,
                                             device const float* streams,
                                             device const half* hc_norm_w,
@@ -2111,22 +2175,25 @@ inline void hc_mix_down_batch_4stream_chunk(constant HyperConnParams& p,
                              ((reinterpret_cast<ulong>(norm_w_s) & 7ul) == 0ul) &&
                              ((reinterpret_cast<ulong>(w0_pack) & 15ul) == 0ul) &&
                              (!has_r1 || (reinterpret_cast<ulong>(w1_pack) & 15ul) == 0ul);
-        if (aligned) {
-            auto s4 = reinterpret_cast<device const float4*>(streams_s);
+        if (Packed || aligned) {
+            auto s4 = Packed ? reinterpret_cast<device const float4*>(streams) + (ulong(s) * 16u * p.rows + base_row) * 32u
+                             : reinterpret_cast<device const float4*>(streams_s);
+            const uint stride = Packed ? p.rows : k / 4u;
             auto nw4 = reinterpret_cast<device const half4*>(norm_w_s);
             float out0[M], out1[M];
             if (has_r1) {
-                hc_mix_down_slice_batch_aligned<M, true>(s4, k / 4u, nw4,
+                hc_mix_down_slice_batch_aligned<M, true, Packed>(s4, stride, nw4,
                                                          w0_pack, w0_meta, w1_pack, w1_meta, h, lane, out0, out1);
             } else {
-                hc_mix_down_slice_batch_aligned<M, false>(s4, k / 4u, nw4,
+                hc_mix_down_slice_batch_aligned<M, false, Packed>(s4, stride, nw4,
                                                           w0_pack, w0_meta, nullptr, nullptr, h, lane, out0, out1);
             }
             if (lane == 0) {
                 const float inv_h = 1.0f / float(h);
                 #pragma clang loop unroll(full)
                 for (uint m = 0; m < M; ++m) {
-                    const float inv_rms = rsqrt(stream_sq[ulong(base_row + m) * 4ul + s] * inv_h + p.eps);
+                    const float sq = stream_sq[ulong(base_row + m) * 4ul + s];
+                    const float inv_rms = Packed ? sq : rsqrt(sq * inv_h + p.eps);
                     part_tg[pair_idx][s][m] = float2(out0[m] * inv_rms, out1[m] * inv_rms);
                 }
             }
@@ -2173,7 +2240,7 @@ inline void hc_mix_down_batch_4stream_chunk(constant HyperConnParams& p,
 }
 
 // Fast batched HC mix_up for hc_count == 4, rank == 256, 2 cols/SIMD, 1x weight read across M tokens.
-template <uint M>
+template <uint M, bool Inverse = false>
 inline void hc_mix_up_repacked_batch_chunk_fast(constant HyperConnParams& p,
                                                 device const float* streams,
                                                 device const half* hc_norm_w,
@@ -2235,7 +2302,8 @@ inline void hc_mix_up_repacked_batch_chunk_fast(constant HyperConnParams& p,
         #pragma clang loop unroll(full)
         for (uint m = 0; m < M; ++m) {
             const ulong row = ulong(base_row + m);
-            const float inv_rms_s = rsqrt(stream_sq_in[row * 4ul + s] * inv_h + p.eps);
+            const float sq = stream_sq_in[row * 4ul + s];
+            const float inv_rms_s = Inverse ? sq : rsqrt(sq * inv_h + p.eps);
             const ulong stream_off = (row * 4ul + s) * h + col0;
             const float u0 = (streams[stream_off] * inv_rms_s) * nw0;
             g0[m] = common_sigmoid(g0[m]) * u0;
@@ -2421,34 +2489,23 @@ kernel void linear_q4_g64_half_hc_inject_sq_batch_kernel(constant LmHeadParams& 
                                                          uint lane [[thread_index_in_simdgroup]],
                                                          uint sg [[simdgroup_index_in_threadgroup]],
                                                          uint simd_count [[simdgroups_per_threadgroup]]) {
-    const uint k = p.hidden_size;
-    if (p.rows == 0 || k == 0 || k % 64u != 0u) return;
-    const uint col0 = 2u * (group * simd_count + sg);
-    const uint col1 = col0 + 1u;
-    const uint stride = q4_row_bytes<64>(k);
     threadgroup float sq_tg[8 * 32];
+    linear_q4_g64_hc_inject_batch<half, BatchAlignedHalfIn, BatchUnalignedHalfIn, true>(
+        p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, group, lane, sg, simd_count);
+}
 
-    for (uint m0 = 0; m0 < p.rows; m0 += 8u) {
-        const uint mc = min(8u, p.rows - m0);
-        switch (mc) {
-            case 1u: linear_q4_g64_hc_inject_sq_batch_chunk<1, half, BatchAlignedHalfIn, BatchUnalignedHalfIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 2u: linear_q4_g64_hc_inject_sq_batch_chunk<2, half, BatchAlignedHalfIn, BatchUnalignedHalfIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 3u: linear_q4_g64_hc_inject_sq_batch_chunk<3, half, BatchAlignedHalfIn, BatchUnalignedHalfIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 4u: linear_q4_g64_hc_inject_sq_batch_chunk<4, half, BatchAlignedHalfIn, BatchUnalignedHalfIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 5u: linear_q4_g64_hc_inject_sq_batch_chunk<5, half, BatchAlignedHalfIn, BatchUnalignedHalfIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 6u: linear_q4_g64_hc_inject_sq_batch_chunk<6, half, BatchAlignedHalfIn, BatchUnalignedHalfIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 7u: linear_q4_g64_hc_inject_sq_batch_chunk<7, half, BatchAlignedHalfIn, BatchUnalignedHalfIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            default: linear_q4_g64_hc_inject_sq_batch_chunk<8, half, BatchAlignedHalfIn, BatchUnalignedHalfIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-        }
-    }
+// The parallel verifier recomputes stream norms from the updated FP32 streams before its next HC mix.
+kernel void linear_q4_g64_half_hc_inject_batch_kernel(constant LmHeadParams& p [[buffer(0)]],
+                                                      device const half* input [[buffer(1)]],
+                                                      device const uchar* weights [[buffer(2)]],
+                                                      device const float* inject_weights [[buffer(3)]],
+                                                      device float* hyper_inout [[buffer(4)]],
+                                                      uint group [[threadgroup_position_in_grid]],
+                                                      uint lane [[thread_index_in_simdgroup]],
+                                                      uint sg [[simdgroup_index_in_threadgroup]],
+                                                      uint simd_count [[simdgroups_per_threadgroup]]) {
+    linear_q4_g64_hc_inject_batch<half, BatchAlignedHalfIn, BatchUnalignedHalfIn, false>(
+        p, input, weights, inject_weights, hyper_inout, nullptr, nullptr, group, lane, sg, simd_count);
 }
 
 // Part C: FP32-input twin of linear_q4_g64_half_hc_inject_sq_batch_kernel (M=1..8, same ABI/grid, FP32 buffer 1).
@@ -2471,34 +2528,9 @@ kernel void linear_q4_g64_hc_inject_sq_batch_kernel(constant LmHeadParams& p [[b
                                                     uint lane [[thread_index_in_simdgroup]],
                                                     uint sg [[simdgroup_index_in_threadgroup]],
                                                     uint simd_count [[simdgroups_per_threadgroup]]) {
-    const uint k = p.hidden_size;
-    if (p.rows == 0 || k == 0 || k % 64u != 0u) return;
-    const uint col0 = 2u * (group * simd_count + sg);
-    const uint col1 = col0 + 1u;
-    const uint stride = q4_row_bytes<64>(k);
     threadgroup float sq_tg[8 * 32];
-
-    for (uint m0 = 0; m0 < p.rows; m0 += 8u) {
-        const uint mc = min(8u, p.rows - m0);
-        switch (mc) {
-            case 1u: linear_q4_g64_hc_inject_sq_batch_chunk<1, float, BatchAlignedFloatIn, BatchUnalignedFloatIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 2u: linear_q4_g64_hc_inject_sq_batch_chunk<2, float, BatchAlignedFloatIn, BatchUnalignedFloatIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 3u: linear_q4_g64_hc_inject_sq_batch_chunk<3, float, BatchAlignedFloatIn, BatchUnalignedFloatIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 4u: linear_q4_g64_hc_inject_sq_batch_chunk<4, float, BatchAlignedFloatIn, BatchUnalignedFloatIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 5u: linear_q4_g64_hc_inject_sq_batch_chunk<5, float, BatchAlignedFloatIn, BatchUnalignedFloatIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 6u: linear_q4_g64_hc_inject_sq_batch_chunk<6, float, BatchAlignedFloatIn, BatchUnalignedFloatIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            case 7u: linear_q4_g64_hc_inject_sq_batch_chunk<7, float, BatchAlignedFloatIn, BatchUnalignedFloatIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-            default: linear_q4_g64_hc_inject_sq_batch_chunk<8, float, BatchAlignedFloatIn, BatchUnalignedFloatIn>(
-                p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, m0, col0, col1, stride, lane, sg, simd_count); break;
-        }
-    }
+    linear_q4_g64_hc_inject_batch<float, BatchAlignedFloatIn, BatchUnalignedFloatIn, true>(
+        p, input, weights_q4_g64, inject_weights, hyper_inout, stream_sq, sq_tg, group, lane, sg, simd_count);
 }
 
 // Part C: Batched M=1..8 1x-weight-read fused RMSNorm + HC mix_down + block_inject Q4_G64.
@@ -2514,7 +2546,8 @@ kernel void linear_q4_g64_hc_inject_sq_batch_kernel(constant LmHeadParams& p [[b
 //   6: device float* low_out                   ([M, hc_lowrank])
 //   7: device float* inject_out                ([M, hc_count]; unused if compute_injection == 0)
 // Grid (hc_count == 4 && simd_count % 4 == 0):
-//   {ceil_div(hc_lowrank + (compute_injection ? hc_count : 0), 2 * (simd_count / 4))} (1D)
+//   X = ceil_div(hc_lowrank + (compute_injection ? hc_count : 0), 2 * (simd_count / 4))
+//   Y = 1 processes chunks of eight rows; Y > 1 divides four-row tiles across threadgroups.
 //   e.g. TG={128} (4 SIMDs) -> Grid={130} (sublayer) or {128} (final)
 //        TG={256} (8 SIMDs) -> Grid={65}  (sublayer) or {64}  (final)
 // Threadgroup: {128} (4 SIMDs/TG, recommended) or {256} (8 SIMDs/TG)
@@ -2526,7 +2559,8 @@ kernel void hc_mix_down_fused_q4_g64_batch_kernel(constant HyperConnParams& p [[
                                                   device const uchar* block_inject_q4_g64 [[buffer(5)]],
                                                   device float* low_out [[buffer(6)]],
                                                   device float* inject_out [[buffer(7)]],
-                                                  uint group [[threadgroup_position_in_grid]],
+                                                  uint2 group [[threadgroup_position_in_grid]],
+                                                  uint2 grid [[threadgroups_per_grid]],
                                                   uint lane [[thread_index_in_simdgroup]],
                                                   uint sg [[simdgroup_index_in_threadgroup]],
                                                   uint simd_count [[simdgroups_per_threadgroup]]) {
@@ -2541,11 +2575,22 @@ kernel void hc_mix_down_fused_q4_g64_batch_kernel(constant HyperConnParams& p [[
         const uint pairs_per_tg = simd_count >> 2;
         const uint pair_idx = sg >> 2;
         const uint s = sg & 3u;
-        const uint r0 = 2u * (group * pairs_per_tg + pair_idx);
+        const uint r0 = 2u * (group.x * pairs_per_tg + pair_idx);
         const uint r1 = r0 + 1u;
 
-        for (uint m0 = 0; m0 < p.rows; m0 += 8u) {
-            const uint mc = min(8u, p.rows - m0);
+        const uint tile_rows = grid.y > 1u ? 4u : 8u;
+        for (uint m0 = group.y * tile_rows; m0 < p.rows; m0 += grid.y * tile_rows) {
+            const uint mc = min(tile_rows, p.rows - m0);
+            if (p.reserved[0] & hc_flag_packed_streams) {
+                // Eight verifier rows use two four-row tiles.
+                if (mc == 4u) hc_mix_down_batch_4stream_chunk<4, true>(p, streams, hc_norm_w, stream_sq,
+                    mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, part_tg, m0, r0, r1, pair_idx, s, lane);
+                else if (mc == 6u) hc_mix_down_batch_4stream_chunk<6, true>(p, streams, hc_norm_w, stream_sq,
+                    mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, part_tg, m0, r0, r1, pair_idx, s, lane);
+                else if (mc == 7u) hc_mix_down_batch_4stream_chunk<7, true>(p, streams, hc_norm_w, stream_sq,
+                    mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, part_tg, m0, r0, r1, pair_idx, s, lane);
+                continue;
+            }
             switch (mc) {
                 case 1u: hc_mix_down_batch_4stream_chunk<1>(p, streams, hc_norm_w, stream_sq, mix_down_q4_g64,
                     block_inject_q4_g64, low_out, inject_out, part_tg, m0, r0, r1, pair_idx, s, lane); break;
@@ -2570,7 +2615,7 @@ kernel void hc_mix_down_fused_q4_g64_batch_kernel(constant HyperConnParams& p [[
 
     // General fallback for non-4-stream or unaligned hidden_size (2 rows/SIMD).
     const uint stride = q4_row_bytes<64>(k);
-    const uint r0 = 2u * (group * simd_count + sg);
+    const uint r0 = 2u * (group.x * simd_count + sg);
     if (r0 >= projections) return;
     const uint r1 = r0 + 1u;
     const bool has_r1 = r1 < projections;
@@ -2581,7 +2626,7 @@ kernel void hc_mix_down_fused_q4_g64_batch_kernel(constant HyperConnParams& p [[
                                     : nullptr;
     const float inv_h = 1.0f / float(h);
     const float inv_s = 1.0f / float(streams_n);
-    for (uint row = 0; row < p.rows; ++row) {
+    for (uint row = group.y; row < p.rows; row += grid.y) {
         float4 inv_rms = 0.0f;
         device const float* sq_row = stream_sq + ulong(row) * streams_n;
         #pragma clang loop unroll(full)
@@ -2648,6 +2693,15 @@ kernel void hc_mix_up_repacked_q4_g64_batch_kernel(constant HyperConnParams& p [
     if (streams_n == 4u && rank == hc_max_rank &&
         (reinterpret_cast<ulong>(mix_up_repacked_q4_g64) & 15ul) == 0ul &&
         (reinterpret_cast<ulong>(low) & 15ul) == 0ul) {
+        if (p.reserved[0] & hc_flag_packed_streams) {
+            if (p.rows == 6u) hc_mix_up_repacked_batch_chunk_fast<6, true>(p, streams, hc_norm_w,
+                stream_sq_in, low, mix_up_repacked_q4_g64, mixed_out, 0u, col0, has_col1, lane);
+            else if (p.rows == 7u) hc_mix_up_repacked_batch_chunk_fast<7, true>(p, streams, hc_norm_w,
+                stream_sq_in, low, mix_up_repacked_q4_g64, mixed_out, 0u, col0, has_col1, lane);
+            else if (p.rows == 8u) hc_mix_up_repacked_batch_chunk_fast<8, true>(p, streams, hc_norm_w,
+                stream_sq_in, low, mix_up_repacked_q4_g64, mixed_out, 0u, col0, has_col1, lane);
+            return;
+        }
         for (uint m0 = 0; m0 < p.rows; m0 += 8u) {
             const uint mc = min(8u, p.rows - m0);
             switch (mc) {
@@ -3083,7 +3137,7 @@ struct alignas(16) LmHeadTopKParams {
     float presence_penalty; // flat logit subtraction for seen tokens
     float repeat_penalty;   // multiplicative penalty (> 0) for seen tokens
     uint shortlist_size;    // 0 = full vocab [0..vocab_size); >0 = gather via shortlist_ids
-    uint reserved0;
+    uint seen_row_stride;   // 0 = shared mask, otherwise byte stride for each prediction row
     uint reserved1;
     uint reserved2;
 };
@@ -3194,6 +3248,7 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
     const bool x_aligned = ((reinterpret_cast<ulong>(x_base) | ulong(k * 4u)) & 15ul) == 0ul;
     const bool w_aligned = ((ulong(stride) | reinterpret_cast<ulong>(lm_head_q4_g64)) & 15ul) == 0ul;
     const bool fast_aligned = k >= 1024u && x_aligned && w_aligned;
+    device const uchar* row_seen = token_seen + ulong(min(lane, M - 1u)) * p.seen_row_stride;
     const float pres = p.presence_penalty;
     const float rep = p.repeat_penalty;
 
@@ -3225,10 +3280,10 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
                 float v0[M], v1[M], v2[M], v3[M];
                 q4_dot_batch_4row_h<64, M>(ax, w0, stride, k, lane, v0, v1, v2, v3);
                 if (lane < M) {
-                    const uchar s0 = token_seen[col0 + 0u];
-                    const uchar s1 = token_seen[col0 + 1u];
-                    const uchar s2 = token_seen[col0 + 2u];
-                    const uchar s3 = token_seen[col0 + 3u];
+                    const uchar s0 = row_seen[col0 + 0u];
+                    const uchar s1 = row_seen[col0 + 1u];
+                    const uchar s2 = row_seen[col0 + 2u];
+                    const uchar s3 = row_seen[col0 + 3u];
                     const float r0 = q4_pick_m<M>(v0, lane);
                     const float r1 = q4_pick_m<M>(v1, lane);
                     const float r2 = q4_pick_m<M>(v2, lane);
@@ -3261,7 +3316,7 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
                         const float r = q4_pick_m<M>(v, lane);
                         if (is_nonfinite_bits(r)) my_nan = 1u;
                         else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
-                                            lm_apply_penalty(r, token_seen[id], pres, rep), id,
+                                            lm_apply_penalty(r, row_seen[id], pres, rep), id,
                                             count, min_v, min_id, min_slot, my_nan);
                     }
                 }
@@ -3292,13 +3347,13 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
                 const float r0 = q4_pick_m<M>(v0, lane);
                 if (is_nonfinite_bits(r0)) my_nan = 1u;
                 else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
-                                    lm_apply_penalty(r0, token_seen[id0], pres, rep), id0,
+                                    lm_apply_penalty(r0, row_seen[id0], pres, rep), id0,
                                     count, min_v, min_id, min_slot, my_nan);
                 if (has_s1) {
                     const float r1 = q4_pick_m<M>(v1, lane);
                     if (is_nonfinite_bits(r1)) my_nan = 1u;
                     else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
-                                        lm_apply_penalty(r1, token_seen[id1], pres, rep), id1,
+                                        lm_apply_penalty(r1, row_seen[id1], pres, rep), id1,
                                         count, min_v, min_id, min_slot, my_nan);
                 }
             }
@@ -3368,7 +3423,7 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
 //   0: constant LmHeadTopKParams& p
 //   1: device const float* hidden         ([first_row + M, hidden_size], FP32)
 //   2: device const uchar* lm_head_q4_g64 ([vocab_size, q4_g64_row_bytes(hidden_size)])
-//   3: device const uchar* token_seen     ([vocab_size], uint8: 0=unseen, nonzero=seen)
+//   3: device const uchar* token_seen     (one shared mask or [rows, vocab_size], uint8)
 //   4: device const uint* shortlist_ids   ([shortlist_size]; unused when shortlist_size==0)
 //   5: device float* partial_vals         ([num_tgs, M, top_k], FP32 sorted desc)
 //   6: device uint* partial_ids           ([num_tgs, M, top_k], uint32 global vocab IDs, ~0u sentinel)
@@ -3503,6 +3558,38 @@ kernel void lm_head_topk_merge_batch_kernel(constant LmHeadTopKParams& p [[buffe
         if (lane == 0u) {
             out_has_nan[m] = gnan;
         }
+    }
+}
+
+// Each SIMD reduces one vocabulary stripe for a single row of logits.
+kernel void logits_argmax_stripes_kernel(constant LmHeadParams& p [[buffer(0)]],
+                                         device const float* logits [[buffer(1)]],
+                                         device float* values [[buffer(2)]],
+                                         device uint* indices [[buffer(3)]],
+                                         device uint* nonfinite [[buffer(4)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint2 grid [[threadgroups_per_grid]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint simds [[simdgroups_per_threadgroup]]) {
+    const uint row = group.y * simds + sg;
+    if (row >= p.rows) return;
+    const uint begin = uint(ulong(group.x) * p.vocab_size / grid.x);
+    const uint end = uint(ulong(group.x + 1u) * p.vocab_size / grid.x);
+    ArgmaxPair best = {-INFINITY, ~0u};
+    uint bad = 0;
+    for (uint i = begin + lane; i < end; i += 32u) {
+        const float score = logits[ulong(row) * p.vocab_size + i];
+        if (is_nonfinite_bits(score)) bad = 1;
+        else best = argmax_best(best, {score, i});
+    }
+    best = argmax_simd(best, 32u);
+    bad = simd_or(bad);
+    if (!lane) {
+        const ulong index = ulong(row) * grid.x + group.x;
+        values[index] = best.value;
+        indices[index] = best.index;
+        nonfinite[index] = bad;
     }
 }
 #endif // QWEN4_Q4_HELPERS_ONLY

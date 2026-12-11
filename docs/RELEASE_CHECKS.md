@@ -1,6 +1,23 @@
 # Release checks
 
-A hosted build alone is **not a GPU verification pass**. `.github/workflows/build.yml` checks the hosted arm64 SDK/frameworks, builds the executable, checks public headers individually, and runs the CPU-only comparison boundary test. It does not run benchmarks on a shared machine. No self-hosted runner or credentials are assumed.
+The hosted arm64 workflow verifies the SDK and required frameworks, builds the engine and packers, checks public headers individually, and runs the host tests. GPU verification and inference benchmarks run separately on a local M5 Pro.
+
+## Current M5 Pro results
+
+Measured on an M5 Pro with 24 GiB unified memory, macOS 26.6.2 and SDK 26.5. A clean source snapshot built independently of the live server.
+
+| Check | Result |
+|---|---|
+| Engine, three packers and standalone public headers | Pass from a clean source snapshot |
+| Comparison bounds, reasoning loop guard, draft shortlist and packer output | Pass |
+| Python unit tests | 40/40 passed with NumPy. The default environment passed 38 and skipped the two NumPy-dependent Kitani tests. |
+| Native Metal verification | 92/92 passed with the default seed |
+| Q3 expert arithmetic across route multiplicities | Same-expert output matched bit for bit. The previous shader failed the new regression. |
+| Four live coding tasks | 8/8 passed across two rounds |
+| 36-task native coding comparison | 25/36 passed, up from 24/36. Seven of the 12 held-out tasks passed. |
+| 23,559-token coding prompt with both Neural Engine packages | The implementation passed its checks. The full response stopped at 770 tokens with a larger output cap. |
+
+The [benchmark tables](BENCHMARKS.md#moe-arithmetic-across-verifier-widths) include the short-suite slowdown, broader-suite speedup and effect of the output cap.
 
 ## Manual M5 gates
 

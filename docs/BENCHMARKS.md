@@ -28,3 +28,236 @@ c868f341af32203ee2b1216978bc48b09ba0d7f58fd0890373462c68f5573781  qwen4_a3b_dfla
 ```
 
 For new results publish the repository commit, packed hashes, prompt file, actual cached prefix and new input lengths, accepted/drafted counts, all measured runs and skipped cases. Report cold-start or server latency separately. `make bench` is a synthetic microbenchmark, not a substitute for these checkpoint runs. The opt-in `ane-probe` diagnostic detects private framework classes; it does not execute or measure work on the ANE.
+
+## Single-session coding throughput
+
+`tools/bench_coding.py` runs the repository's native executable with the same prompts for each configuration. It asks for a Python refactor, a new Python implementation, and a SQLite query. The checks execute the returned code on edge cases including disjoint and touching intervals and tied totals. Generated Python runs inside a restricted child process on macOS. A pass requires both correct behavior on these cases and a completed response.
+
+```sh
+python3 tools/bench_coding.py \
+  --weights models/qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5 \
+  --spec dflash2 --draft-k 7 --min-draft-confidence 0.4 --repeats 3
+```
+
+On the 24 GiB M5 Pro this profile produced 138.0 decoded tokens/s across all nine timed responses. Median rates were 134.2 on the refactor, 138.9 on interval merging and 141.3 on SQL. All nine responses passed the executable checks. Each task received one excluded warm-up and three timed requests, a 32,768-token context capacity, a 768-token output limit, temperature zero and thinking off. Wall decode timing excludes prefill and loading and includes speculative drafting, verification and rollback. All generated answer text counts toward the timing. These short tasks measure newly generated code for the 300 decode tok/s goal.
+
+The optional DFlash2 confidence cutoff uses the selector's top-16 logits to estimate how many draft positions to send through the full target. Every emitted proposal still goes through target verification. A cutoff of zero retains the full draft length. Parallel verification already permits rounding differences across batch widths, so changes in the cutoff can change greedy continuations.
+
+With Kitani and the same three prompts, the previous native build using fixed K=3 measured 127.0 decode tok/s. Six of its nine runs passed. Its SQL added an alphabetical tie-breaker inside the ranking window, which gave equal totals different ranks. The earlier 98.9 tok/s Kitani HTTP result includes prompt processing and uses a shorter answer limit. [HTTP comparison](GSQ_RCO.md)
+
+### Verifying code copied from the prompt
+
+For edits that retain substantial portions of a file, `--prompt-lookup-width 64` can reuse the code already in the prompt. If the last 12 tokens match, the Metal target computes a full-vocabulary prediction at each position of the proposed continuation. At a mismatch it restores recurrent, attention and draft state and verifies the shorter prefix again. Freshly written passages use DFlash2. This mode requires parallel DFlash2, temperature zero, presence penalty zero and repetition penalty one. Sampled requests automatically use the ordinary DFlash2 path.
+
+```sh
+python3 tools/bench_coding.py \
+  --weights models/qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5 \
+  --spec dflash2 --draft-k 7 --min-draft-confidence 0.4 \
+  --prompt-lookup-width 64 --tasks offsets edit merge sql --repeats 3
+```
+
+The offsets task supplies the repository's tokenizer function and asks it to return character spans while preserving the default behavior and ASCII fast path. Its executable tests check ASCII, whitespace, combining characters, Unicode digits and emoji, plus the keyword-only argument contract.
+
+On the 24 GiB M5 Pro, each task received one warm-up and three timed requests per configuration. Both configurations used the same Kitani weights, K=7 and 0.4 confidence threshold. All 24 timed responses completed and passed their respective checks.
+
+| Native decode workload | Prompt lookup off | Prompt lookup, 64 rows |
+|---|---:|---:|
+| Tokenizer edit, median tok/s | 195.3 | 253.5 |
+| Python deduplication refactor, median tok/s | 137.1 | 132.5 |
+| Python interval merger, median tok/s | 139.9 | 139.6 |
+| SQLite ranking, median tok/s | 141.8 | 139.3 |
+| All four tasks, total decoded tokens / total decode seconds | 157.9 | 170.2 |
+
+The three tokenizer edit runs produced 602 decoded tokens each, at 240.3, 254.8 and 253.5 tok/s. The longer matching spans enabled the 64-row target to reuse its weights across many accepted tokens. In a separate fixed-width trace on the three short coding prompts, four-row target verification took a median 19.5 ms of GPU time per cycle, with 3.13 tokens committed on average. At eight rows, it took 31.4 ms and committed 4.30 tokens on average. Short spans and rejected drafts limit the speed of newly generated code.
+
+The deployed 262,144-token-capacity server uses the same settings with greedy sampling defaults. Arithmetic, strict JSON, SQLite, record retrieval and structured tool calling passed on both the previous and updated endpoints. An actual Pi session returned a working tokenizer edit in 7.72 seconds end to end. That request included Pi startup, prompt processing and a reasoning-loop recovery. The CLI decode measurements above exclude those costs.
+
+### Separate Neural Engine experiment
+
+The optional Core ML probe uses real layer-zero DeltaNet projection weights, local inference, and CPU plus Neural Engine placement. It reports the preferred device from the compiled compute plan, wall time per prediction including submission, and the largest difference against an FP32 matrix product on the dequantized FP16 weights. It requires coremltools and NumPy. This diagnostic operates independently of the Metal generation server.
+
+```sh
+python3 tools/profile_ane_projection.py --rows 4 8 16 32
+```
+
+Core ML selected the CPU for 4, 8 and 16 rows and the Neural Engine for 32. The 32-row 2048-by-4096 projection took approximately 0.47 ms per prediction. Conventional DFlash2 verification uses at most eight rows. The wider prompt-copy verifier uses the native Metal prefill kernels.
+
+### Dedicated Neural Engine during generation
+
+Two optional Core ML packages execute parts of the native model on the M5 Pro’s dedicated Neural Engine. The Engram package computes the actual target’s layer-1 key and value projections. The DFlash2 package consumes five hidden-state taps from the target, applies the draft FC and RMS normalization, and generates context keys and values for five draft layers. Metal performs RoPE, KV cache updates and full-vocabulary target verification. Both packages are built from the loaded checkpoint tensors. Startup checks their SHA-256 metadata, input/output contracts and Core ML’s selected compute devices.
+
+Export once with coremltools and NumPy available in the Python environment. Normal inference uses the macOS Core ML framework.
+
+```sh
+python3 tools/pack_ane_ple.py \
+  --weights models/qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5 \
+  --output models/qwen4_a3b_kitani_ple.mlpackage
+python3 tools/pack_ane_draft_context.py \
+  --weights models/qwen4_a3b_dflash2_q4.q4m5 \
+  --output models/qwen4_a3b_dflash2_context.mlpackage
+```
+
+The serving flags are `--ane-ple models/qwen4_a3b_kitani_ple.mlpackage` and `--ane-draft-context models/qwen4_a3b_dflash2_context.mlpackage`. They also accept a locally compiled `.mlmodelc`. Native request statistics include `ane_ple_rows` and `ane_draft_rows`, counting rows across prefill and decode, including proposals subsequently rejected. The ANE’s FP16 target projections can change greedy continuations. With a minimum Engram submission size of 32, the SQLite task produced different ranks for tied totals. At 64, all 12 timed responses across the four coding tasks passed. The draft graph passed numerical checks on all ten output projections and rejected a model with one mismatched checkpoint byte.
+
+A Core ML graph also ran one complete eight-row DFlash2 feed-forward block from the serving Q4 draft. The compute plan placed its gate, up and down projections, SiLU and multiplication on the Neural Engine. Over 30 warmed calls, median prediction took 668 µs and the full call including input packing and output unpacking took 690 µs. Metal took 407 µs of GPU time and 613 µs from submission through completion. With layer-zero inputs reconstructed from three coding requests, relative RMS differences from Metal ranged from 0.58% to 0.73%. The serving engine keeps the feed-forward block on Metal.
+
+### M5 attention during verification
+
+Dense Q4 KV verification shares each 32-token key/value tile across four query positions and eight query heads. Eight partitions compute FP32 softmax statistics and weighted values, then a second kernel merges them and applies the gate. The engine selects this path for five to eight target rows from 512 cached tokens until sparse index selection takes over. The native test checks partially populated tiles, completely masked partitions and the merged result against scalar causal attention.
+
+| Eight target rows | Previous attention + merge | MPP split-KV attention + merge |
+|---|---:|---:|
+| 512 cached tokens | 60.7 µs | 30.0 µs |
+| 1,024 cached tokens | 104.5 µs | 46.0 µs |
+| 2,048 cached tokens | 194.6 µs | 77.6 µs |
+
+These are isolated GPU kernel timings. The maximum absolute output difference across these shapes was 0.00006. Verification also parallelizes the normalized MoE router across tokens. On eight rows the isolated routing step fell from 13.49 to 3.63 µs, with byte-identical output on the tested cases.
+
+For long prompts, the QSA indexer now selects the highest-scoring key groups in parallel once all rows in the prefill tile require sparse attention. Eight query rows at 16,384 context tokens took 2.31 ms with the previous selector and 0.019 ms with the parallel selector. At 65,536 tokens, the same step took 4.63 ms and 0.127 ms. Every paired prefill measurement improved while the native worker shared the GPU. The timed region covered selection alone. GPU fixtures through 262,144 tokens matched a CPU reference for ties, signed zeros, NaNs and partial final groups. Single-row decode timing varied between runs.
+
+### Adaptive prompt verification and Pi
+
+At a new matching passage the target verifies at most 32 rows. When every proposal matches and the next passage continues at the same source and output positions, the verifier expands to the configured width. The M5 GPU matrix units compute the output projection on wide batches, with a full-vocabulary argmax for every row. The tokenizer edit returned the same 564 decoded token IDs in a two-run matrix-head comparison with the prior projection.
+
+A four-task run used Kitani with both Core ML projections, a 128-row Engram threshold, a 128-row prompt lookup limit, K=7 and draft confidence 0.4. Each task received one warm-up and three timed runs. The tokenizer edit measured 303.5, 301.3 and 300.0 decode tok/s. The fresh Python refactor, interval merger and SQL query measured 133.2, 133.9 and 138.9 tok/s respectively by median. All twelve responses passed. The pooled rate was 172.7 tok/s, compared with 170.2 for the prior 64-row profile. This run preceded the later Metal submission-boundary change. A separate byte-range parser task failed its executable checks on both builds. The generated implementation misread the `bytes=` prefix.
+
+On a traced 48-token coding request, 80.6% of routed experts handled only one or two token positions in an eight-row verification batch. These small batches limit reuse of expert weights during fresh generation. Long copied passages can amortize the same target evaluation across many more accepted positions.
+
+A subsequent native trace retained the expert IDs for all 40 layers on deduplication, interval merging, SQL ranking and the tokenizer edit. The mean number of distinct experts per layer was 12.4 at two verifier rows, 20.2 at four rows and 33.1 at eight rows. Across 221 adjacent verifier pairs, 47.1% of the next call's layer-and-expert pairs recurred from the preceding call. An optimistic expert-only LRU simulation still had zero hits at 512 MiB because each call traverses all layers. The full expert weights already reside in unified memory.
+
+In that trace, two-row verification committed 1.55 tokens per call, compared with 6.75 when the confidence policy selected eight rows. Counting the dense weight pass and each distinct layer-and-expert weight once gives 2.02 GB and 3.15 GB per call respectively. Eight-row calls committed 2.8 times as many tokens per logical weight byte. These figures exclude KV, activations, rollback and the draft. The policy selected eight rows on higher-confidence positions, so the trace cannot predict acceptance if the same width is used everywhere.
+
+Two exact gate/up scheduling variants shared activation loads or split batches by how many tokens selected the same expert. Neither consistently beat the current kernel across three real weight samples. A two-pass down projection reused packed expert weights and kept the existing reduction order. It matched every FP32 output bit in the kernel fixture and matched the live coding responses. The four-task comparison showed about 1% lower GPU decode throughput on the two-pass path across two rounds. Pi continues to use the fused down projection.
+
+### Metal prefill timeout recovery
+
+On December 11 a native prefill submission exceeded Metal's execution time limit while a second full-size benchmark instance was running on the 24 GiB laptop. The interactive server recovered after the competing instance stopped. Large prompt chunks are now submitted in groups of four transformer layers while preserving their original token tile size. A timeout before any response tokens are emitted triggers one cold-worker retry with a smaller prompt chunk. A failure after streaming has started is surfaced to the caller. With the fix deployed, the server completed a 20,558-token prompt and generated 233 tokens. A separate 8,211-token handoff-code lookup returned the correct answer. A more demanding 17,974-token Pi lookup among numbered records completed but returned the adjacent record’s value.
+
+### Live native coding requests on the M5 Pro
+
+The same local HTTP endpoint served the baseline and the December 11 update in sequence. Both used the Kitani hybrid checkpoint, Q4 KV, temperature zero, seed 42, thinking off, K=7, a 0.4 confidence cutoff, a 128-row prompt lookup limit and both Neural Engine packages. The update adds up to 2,048 tokenizer-derived punctuation IDs to the draft's 32,768-row shortlist after the stop and prompt IDs. The target still verifies proposals against the full vocabulary.
+
+| Task | Updated median wall decode tok/s, three requests | Decoded tokens per request | Executable checks |
+|---|---:|---:|---|
+| First-seen Python deduplication | 141.4 | 170 | 3/3 passed |
+| Merge overlapping intervals | 143.7 | 576 | 3/3 passed |
+| SQLite dense ranking | 149.5 | 99 | 3/3 passed |
+| Edit the tokenizer to return offsets | 304.1 | 566 | 3/3 passed |
+
+Pooled throughput on the three fresh-code tasks was 143.7 tok/s, compared with 133.6 on one warmed baseline request per task. Including the tokenizer edit gives 182.1 tok/s. Times include native drafting, verification and rollback and exclude prefill. The interval solution grew from 543 to 576 decoded tokens. Its median decode time shifted from 4.07 to 4.01 seconds. The updated tokenizer edit measured 305.1, 304.1 and 300.1 tok/s. A separate byte-range parser failed its executable checks on both profiles. A 9,572-token request through the Pi client recovered the correct handoff code and added prose despite an exact-output instruction.
+
+On actual Kitani expert weights, parallel stable ordering of up to eight routes reduced an eight-row down projection from 117.8 to 100.1 µs in a warmed isolated run. Expert outputs matched bit-for-bit, including separate cases with duplicate and invalid indices. Batched sparse Q4 attention reduced its final reduction from 15 barriers to seven, preserving the FP32 addition order. On four query rows, GPU time fell from 18.39 to 16.23 µs at 128 cached tokens and from 109.56 to 108.18 µs at 3,000 cached tokens. The DeltaNet and QSA output projection now skips square accumulation for four to eight rows because the next mixer recomputes those norms in a fixed order. That projection ran 4.0–5.3% faster and yielded identical stream values and recomputed norms.
+
+The eight-row hyperconnection down projection now processes two tiles of four rows in parallel. With Kitani layer-zero weights the isolated kernel took 28.7 µs, down from 35.6 µs, and both output buffers matched bit for bit. The server repeated each of the four coding tasks three times after the change. Median decode rates were 143.5 tok/s for deduplication, 146.1 for interval merging, 152.4 for SQL and 308.7 for the tokenizer edit. All twelve responses passed and matched the preceding server's text. The three fresh-code tasks pooled to 146.1 tok/s across nine requests. The preceding build measured 142.1 tok/s on one request per task. Those sample counts and normal timing variation limit attribution of the difference to the kernel.
+
+For six to eight verifier rows, the hyperconnection norm kernel now packs activation reads for consecutive GPU lanes and computes the inverse RMS once for both projections. The packed scratch uses the QSA partial-output allocation between attention operations. Across six actual Kitani layer samples, isolated norm/down/up time fell from 184.6 to 157.1 µs at six rows, 224.5 to 185.2 µs at seven and 229.9 to 212.5 µs at eight. Normalization, projection and injection outputs matched bit for bit, including the final mixer with injection disabled. The private-build live comparison ran four tasks in each arm. All eight candidate responses passed and matched the baseline text. Three fresh tasks pooled to 156.7 tok/s on the baseline and 160.3 and 158.8 on the two packed rounds.
+
+The deployed implementation passed all 92 native checks. One live run per fresh task pooled to 159.4 decode tok/s. The tokenizer edit passed at 320.2 tok/s. A separate 23,559-token prompt with an interval-merging request passed the executable code check at 142.1 decode tok/s. It completed in 27.44 seconds and reported 23,552 Engram rows and 2,621 draft context rows on the Neural Engine.
+
+An instrumented run with prompt copying disabled captured 36 synthetic coding requests in Python, JavaScript and SQLite. The current Kitani target passed 18 of 24 training tasks and 6 of 12 held-out tasks. The two sets use separate task families. Two requests exhausted the 768-token cap. Across all requests, decode pooled to 155.2 tok/s, or 88.7 passing tok/s when failed outputs contributed decode time only. These are single-run measurements with trace writes enabled. The standard Pi worker resumed after capture.
+
+### DeltaNet verifier projection and draft selection
+
+The optional `--matrix-delta-verify` flag uses GPU SIMD-group matrix operations for seven or eight rows of the parallel verifier. The benchmark used the Kitani checkpoint’s layer-zero QKV, Z, A and B weights, synthetic inputs, and the same convolution and history update on both paths.
+
+| Verifier rows | Scalar projection and convolution | SIMD-group matrix projection and convolution |
+|---|---:|---:|
+| 7 | 124.50 µs | 92.75 µs |
+| 8 | 146.50 µs | 92.04 µs |
+
+Convolution backups matched byte for byte. The maximum absolute difference in raw FP16 QKV was 0.00195. FP32 Z differed by at most 0.0000105. These single-layer timings used the Metal SDK’s default fast math. A repeat using the engine's safe math and precise functions measured 231.8 to 167.3 µs at seven rows and 246.4 to 149.9 µs at eight rows. Each timing is a median of twelve paired, warmed GPU measurements within that run. The numerical regression also passed for projection, convolution and partial recurrent rollback at both widths.
+
+An alternating scalar/matrix/matrix/scalar test used the live Kitani profile with both Neural Engine projections and the same seed. After a warmup in each round, the three fresh-code tasks pooled to 146.1 tok/s on scalar and 157.1 tok/s on matrix, across six responses per mode. Deduplication, interval merging, SQL ranking and the tokenizer edit passed in both modes. The matrix path changed the generated interval, SQL and byte-range answers. The byte-range answer failed in both modes. The tokenizer edit matched and went from a median 307.1 to 318.0 tok/s.
+
+The verifier also overlaps query and key normalization with recurrent-state work for three to eight rows. In safe and precise math, the three-row recurrence fell from 15.11 to 12.19 µs per layer, and the eight-row recurrence fell from 31.38 to 20.93 µs. The seven-row prefix commit on rollback fell from 20.01 to 16.11 µs. These are six-sample warm kernel medians. The native regression checks two sequences, both normalization modes and partial commits. Every tested FP32 state and FP16 output matched bit for bit.
+
+With both DeltaNet changes live, three runs of each of the four coding tasks all passed and returned the same text and decoded token counts as the matrix projection arm above. The nine fresh requests pooled to 156.3 decode tok/s. The tokenizer edit reached a median 316.2 tok/s. This complete-request sample does not establish an additional throughput gain from the recurrence change.
+
+A second comparison used twelve coding tasks across Python, JavaScript, TypeScript and SQL. Each mode passed eleven tasks and failed the byte-range parser. Passing output divided by the total decode time, including the failed request, rose from 117.7 to 124.2 tok/s. Each task ran once per mode. Both long website replays also stopped with a scope clarification under the matrix mode, after 844 and 918 completion tokens. The live Pi profile now uses `--matrix-delta-verify`.
+
+A separate experimental guarded matrix output projection recomputed close logits in the scalar reduction order. All ten benchmark texts and decoded token counts matched the scalar baseline, including the known byte-range failure. Fresh tasks pooled to 146.9 tok/s across six responses. The 0.8 tok/s difference from the scalar rounds was within run-to-run variation, so the experimental projection stayed out of the serving build.
+
+An experimental SIMD-matrix QSA input projection also reused each tile of Q, K, V and indexer weights across verifier rows. With three actual Kitani layers and synthetic inputs, seven-row kernels measured 186–254 µs on scalar and 104–148 µs on matrix. The maximum absolute projection difference across the sampled widths and layers was 0.00016. Live testing the matrix path at four to eight rows changed all five coding responses and failed the previously passing SQLite ranking task in both attempts. The live profile keeps the scalar QSA input projection.
+
+Separately, on twelve fresh coding prompts the stock seven-token draft made 1,178 proposals. At the 4,572 positions reachable before the first rejection (including that rejection), the target’s chosen token appeared among the draft’s top sixteen candidates 93.8% of the time. The draft selected it 79.4% of the time. These measurements describe candidate availability and selection accuracy at the existing draft length.
+
+Those full-width requests spent a median 30.43 ms in target GPU verification and 34.93 ms per draft cycle. The mean cycle was 35.30 ms. Accepting all seven proposals and emitting the target’s bonus token on every cycle at that mean time would deliver 226.6 tok/s. Reaching 300 at width eight would require a mean cycle time of at most 26.67 ms and perfect acceptance.
+
+Across the twelve full-width responses, nine completed and passed their executable checks. The HTTP byte-range parser and LRU cache failed, and the JavaScript serializer reached its output limit. The pooled raw rate was 114.1 tok/s. Counting only tokens in completed, passing responses against the decode time of all twelve gave 62.6 tok/s. The native coding harness reports the latter metric as `passing_tokens_per_second`. These runs disabled the deployed confidence cutoff to measure full-width decisions.
+
+An offline retrieval test searched 3.91 million public standard-library and npm tokens. Across 4,709 output positions, no matching corpus suffix provided 16 correct following tokens, even when choosing the best collision with hindsight. Five task outputs used exact native token IDs. The remaining seven used tokenized saved text with the same output count. Extending the DFlash2 block was also tested on six overlapping positions of one archived Fibonacci response using the FP32 draft reference and the original Q4 target. Two positions gained an eighth accepted token, and none reached nine. This small sample has no measured end-to-end rate.
+
+The original offline replay used one residual stream per layer. A corrected replay used the attention mixer output from all four streams, matching where the production engine collects the five draft inputs. With the packed Q4 draft, the six overlapping Fibonacci anchors accepted `7, 7, 7, 7, 7, 5` tokens at draft width seven and `12, 11, 10, 7, 7, 5` at width fifteen. This replay used the original Q4 target and one response.
+
+A native Kitani capture then recorded 6,046 prompt and committed decode rows across thirteen coding fixtures. Each record contains the token IDs and the five production FP32 tap vectors. Twelve tasks passed their executable checks, yielding 3,891 possible width-fifteen label windows before a task-level holdout. The capture accepted only the explicitly enumerated benchmark prompts. Out-of-branch verifier rows are excluded, and training labels end at the emitted stop token.
+
+The native sixteen-row draft prototype verifies up to two successive groups of eight target rows. The second group runs only when the first seven proposals and the target's bonus agree with the wider draft through token eight. A matched comparison used one warmed and one measured request per task. On deduplication, interval merging and SQL ranking, the seven-token profile pooled to 158.1 decode tok/s, and the fifteen-token profile pooled to 140.7. The wider draft passed all five coding checks, including the byte-range parser that failed at width seven. Including that failure in the total decode time, the four fresh tasks delivered 89.9 passing tok/s at width seven and 143.7 at width fifteen. The tokenizer edit passed at both widths and returned identical token IDs. The wider draft reached the second verifier 54 times in 405 wide-draft attempts across the five measured requests. Pi serves the seven-token profile after the trial.
+
+Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
+
+A rank-eight correction folded into the draft selector's existing FP16 projection improved the first held-out sample by two accepted tokens. On 33 fully disjoint held-out windows it lost seven. On 192 further anchor positions, including windows with overlapping label ranges, it improved by one. The trials kept the learned weights and scale fixed.
+
+The 36-task trace reconstructed the stock selector width and target acceptance for all 2,304 cycles. A rank-24 nonlinear residual fitted on passing training tasks left the accepted token count unchanged across 1,053 held-out cycles and added two target rows. It only reranked the native candidate lists in evaluation. A separate tree replay reserved some verifier rows for second-choice proposals. It increased emitted tokens by 3.59% across 357 archived fixed-width held-out cycles with the same row budget. On 176 archived cycles using Pi's adaptive width, accepted proposals fell from 502 to 501. The server retains straight-chain verification.
+
+A calibrated width policy estimated each proposal's probability of matching the target and charged time for every additional verifier row. The model and its decision thresholds were selected using training task families. On the twelve held-out tasks, a native A/B run passed six tasks with each policy and raw decode rose from 148.7 to 155.2 tok/s. Across all 36 tasks, stock passed 24 and the candidate passed 23. Three passing stock responses regressed and two failures recovered. Passing output divided by all decode time fell from 88.3 to 82.7 tok/s. The 21 tasks that passed both arms took 28.39 and 24.82 seconds of decode time respectively. The native Pi worker resumed with the stock policy.
+
+On the same 1,053 held-out anchors, a hindsight policy that knew the accepted prefix for each stock draft reached an estimated 177.1 tok/s using median costs fitted by verification width on the training split. Giving the policy perfect proposals at every available width raised the estimate to 262.0 tok/s. These replay estimates hold the anchors and timing model fixed. Reaching 300 tok/s at the current maximum width needs both higher acceptance and lower cycle latency.
+
+The draft LM head was also tested with a heap for top-16 insertion. On the actual Kitani Q4 head and three captured seven-row draft activations, both implementations produced identical candidate IDs and FP32 scores. With the standard 32,768-token shortlist and 128 threadgroups, the isolated shortlist and merge took 336 µs with the existing insertion loop and 346 µs with the heap. The check also covered one and three draft rows, odd shortlist lengths, full vocabulary and tied scores.
+
+Reusing an old draft tail after the target supplies a corrected token also lost acceptance. A paired replay ran a fresh seven-token draft from each corrected position using the same Kitani taps and next-token labels. With a 0.4 cutoff, the reused tail cleared the gate at 44 of 48 held-out positions. It accepted 84 subsequent tokens where the fresh draft accepted 182. At the stricter 0.9 cutoff, the corresponding counts were 57 and 117 across 26 positions. This compares proposal acceptance before native verification costs.
+
+An FP16 draft ran on the same native Kitani target with a newly exported, checksum-matched Neural Engine context graph. The three fresh-code checks all passed, with pooled throughput of 149.6 tok/s in the measured round versus 158.1 on the Q4 draft in the earlier matched suite. Both drafts failed the byte-range task. A twelve-task run with the original hybrid Qwen4 target and the Q4 draft passed ten tasks and delivered 122.0 passing tok/s, including failure time. The Kitani run passed eleven and delivered 124.2 passing tok/s on the same tasks. Pi serves the Kitani target and Q4 draft.
+
+Skipping the first proposed token when its draft probability was below 0.5 increased pooled decode throughput on deduplication, interval merging and SQL ranking from 157.7 to 166.3–166.6 tok/s. The interval response shortened from 560 to 287 decoded tokens and passed in both configurations. On twelve tasks the skip policy also failed the connected-components implementation, which passed on the standard profile. The skip policy reached 111.7 passing tok/s across that suite, compared with 124.2 for the standard profile. Pi keeps the original first-token verification policy.
+
+### MoE arithmetic across verifier widths
+
+A native diagnostic replayed 27 fixed token prefixes from five synthetic coding tasks. At each prefix the verifier consumed the same first two tokens at widths two, four, six and eight. Repeating width two after the other trials produced bit-identical stage captures for both rows. The 54 first-two-row next-token predictions agreed across the tested variants. The first FP32 difference between scalar widths two and eight appeared at layer-zero MoE in 49 of 54 comparisons. Recomputing router scores from the captured inputs showed a different top-eight expert set later in the network for 23 of the 54 rows. At width eight, toggling the matrix DeltaNet projection changed layer-zero attention. Toggling the partitioned MPP QSA path first changed the attention output at layer three on the prefixes where that path was eligible.
+
+The batched Q3 gate and up projections now use the same dequantization and FP32 accumulation whether an expert serves one token or several. The singleton path unrolls its four packed-word operations. In isolated tests with Kitani weights from three layers, routed activation values matched the new single-token reference bit for bit at widths two, four, six, seven and eight. At width eight with routes sampled from 64 experts, median GPU time across the three layers fell from 189 to 163 µs. With routes sampled from 24 experts, the medians were 140 and 141 µs. The alternative that extended the old singleton's separate affine FP32 path preserved its bits but ran slower.
+
+The native A/B comparison used Kitani with the Q4 DFlash2 draft, a 0.4 confidence cutoff, the 128-row prompt-copy profile and both Neural Engine packages. Each task ran once per kernel at temperature zero with reasoning disabled and a 768-token output cap. The 36 synthetic tasks span Python, JavaScript and SQLite. The 12 held-out tasks use separate task families.
+
+| Workload | Previous kernel, passed | Current kernel, passed | Previous wall decode tok/s | Current wall decode tok/s |
+|---|---:|---:|---:|---:|
+| All coding tasks | 24/36 | 25/36 | 154.5 | 161.2 |
+| Training task families | 18/24 | 18/24 | 159.3 | 164.3 |
+| Held-out task families | 6/12 | 7/12 | 148.7 | 156.5 |
+| Tasks passing on both kernels | 24/24 | 24/24 | 157.8 | 167.1 |
+
+The held-out leaf-path task began passing. Nine of the 36 responses were text-identical. The 24 tasks that passed on both kernels took 32.95 and 29.44 seconds of total decode time respectively. Across the full suite, passing response tokens divided by all decode time rose from 88.3 to 94.6 tok/s.
+
+The native regression reproduced the mismatch with the previous shader and passed with the new shader. The current build passed all 92 native checks. The live comparison used the same prompts in one previous-kernel round and two current-kernel rounds.
+
+| Live task | Previous wall decode tok/s | Current round 1 | Current round 2 | Current executable checks |
+|---|---:|---:|---:|---:|
+| Python deduplication | 143.4 | 143.2 | 148.5 | 2/2 passed |
+| Interval merging | 162.6 | 150.6 | 149.6 | 2/2 passed |
+| SQLite dense ranking | 173.2 | 176.3 | 177.7 | 2/2 passed |
+| Three fresh tasks pooled | 159.4 | 151.6 | 152.2 | 6/6 passed |
+| Tokenizer edit with prompt copying | 320.2 | 330.5 | 338.9 | 2/2 passed |
+
+The 23,559-token interval-merging prompt completed its cold prefill with 23,552 Engram rows and 2,815 draft-context rows processed on the Neural Engine. At a 768-token output cap, the response ended before the closing fence of its second example block. The implementation in its first code block passed its executable checks. Replaying the exact prompt with a larger cap reused the prompt cache, returned identical text through the cap, and stopped normally at 770 tokens.
+
+### Pi conversation replay
+
+Three short requests displaced conversations of 45,500, 46,180 and 47,424 tokens. Rebuilding their native state took 68.0, 70.0 and 71.2 seconds. The native server can now retain a conversation of at least 16,384 tokens while serving an independent prompt of up to 2,048 tokens. The temporary sequence shares the loaded weights, needs at most 8,192 prompt and generation slots combined, and must fit the device’s remaining recommended working set. The request statistics field `context_parked` records when this happens. A fixture restored the long sequence, prefix checkpoints, sampler and pending ANE state.
+
+Pi retrieved an exact checksum from a 22,072-token prompt in 23.45 seconds, including client startup and cold prefill at 959 tokens/s. The worker reported 21,949 Engram projection rows and 2,493 draft context rows on the Neural Engine. An independent 27-token arithmetic request answered correctly with `context_parked=1`. Replaying the long request through Pi then returned the same checksum in 0.45 seconds with zero new prompt tokens.
+
+Pi parses tool arguments and serializes them again with JavaScript’s `JSON.stringify`. A replay fixture with the project tokenizer matched 17 of 1,263 previous token IDs before canonicalizing the argument JSON. With canonicalization it matched all 1,263 and added 15 tokens. The HTTP adapter also caches encoded ChatML turns. In a synthetic 88,561-token tool conversation, median warm prompt encoding time fell from 13.2 ms to 1.0 ms over four requests. The token IDs were identical. The first request took 13.5 ms before caching and 17.8 ms with caching.
+
+In a live Pi tool loop, the same call and identical result recurred at least 38 times. Copied tokens from these turns do not count toward fresh coding throughput. After three consecutive identical tool rounds, the updated formatter includes the observed count after the tool result. A changed call, result or user turn resets the count. Regression tests cover the formatter. Its effect on the model’s next action still needs a generation test.
+
+The native worker accepts a per-request cancellation signal from the HTTP server. It checks after prompt chunks and speculative decode steps, then releases the worker for the next request. A serving fixture cancelled both during prefill and during decode. In both cases a parked 16,384-token conversation resumed by processing one new token. A live test reset a streaming connection during a 3,000-line prefill. The same worker answered the next request correctly 1.42 seconds after disconnect.
+
+A Pi design request exhausted its 16,384-token output limit. The native guard stopped the initial reasoning, then the HTTP adapter fed the stalled reasoning back to the model. Its visible answer contained 687 paragraphs with only 63 distinct paragraphs. The guard now also checks for recurring short phrases across separated sentences and paragraphs. Recovery gives the original task and tool results to the model with a direct-answer instruction. The adapter omits the stalled block and temporary instruction when Pi replays that turn.
+
+The recorded session was reconstructed locally. The five historical prompt counts and the four earlier completion counts matched the archive. Pi had discarded some raw tool-call whitespace. On the native endpoint, the 29,838-token reconstruction stopped after 942 completion tokens with 203 decoded tokens in the answer pass. A 29,849-token rendering also stopped, after 998 completion tokens with 219 decoded tokens in its answer pass. Each answer clarified the website scope in four distinct paragraphs. The first attempt at recovery, which used an empty closed reasoning block alone, had still exhausted 16,384 tokens on the second rendering. The final instruction required reprocessing about 21,300 prompt tokens on each request.
+
+The native worker now saves the existing prefill boundary before the assistant header on long reasoning requests. A compatible recovery can restore that boundary and run only the changed suffix. For the two website inputs, recovery prefill fell from 21,302 to 310 tokens and from 21,313 to 321 tokens. Total request times fell from 61.23 to 39.78 seconds and from 53.71 to 31.67 seconds. Both streamed answers, reasoning text and completion counts matched their preceding runs. The snapshot including the DFlash2 ring and cached token IDs occupied 82.6 MiB of host memory in this test.
+
+After the recovery change, all four coding answers matched the preceding build and passed their executable tests. The three fresh-code tasks pooled to 145.0 decode tok/s in one run per task. The tokenizer edit reached 308.6 tok/s. A 96-token arithmetic request with reasoning enabled returned the correct JSON value within 88 tokens but wrapped it in a Markdown fence.
+
+After deploying both the selector and cancellation changes, one request per task passed the Python deduplication, interval merger, SQLite ranking and tokenizer-offset checks. Decode rates were 135.7, 142.9, 149.7 and 303.9 tok/s respectively. The first three tasks pooled to 142.1 tok/s. Pi returned the correct answer to 17 × 23 but included an equation and Markdown despite a request for three digits only.

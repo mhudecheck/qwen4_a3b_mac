@@ -1008,13 +1008,66 @@ inline void dn_in_proj_conv1d_batch_chunk(constant DeltaNetParams& p,
 }
 } // namespace
 
+// Each SIMD computes eight output channels for seven or eight verifier positions.
+// Metal's SIMD matrix layout distributes two neighboring columns per lane.
+template <uint M>
+inline void dn_project_verify_matrix(constant DeltaNetParams& p,
+        device const float* mixed, device const uchar* first_weight, uint first_row, uint batch,
+        uint qkv_dim, uint z_dim, uint ab_dim, uint lane,
+        device half* conv_state, device half* conv_state_backup, device const half* conv_w,
+        device float* convolved_out, device float* z_out, device float* a_out,
+        device float* b_out, device half* qkv_raw_out) {
+    constexpr uint k = 2048, stride = 1152;
+    const uint row = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+    const uint col = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+    device const uchar* weight = first_weight + row * stride;
+    device const float* x = mixed + ulong(batch) * M * k;
+    // The unused eighth column at M=7 may duplicate the last activation row.
+    // Pick the addresses once, keeping the inner matrix loop uniform across lanes.
+    device const float* x_even = x + col * k;
+    device const float* x_odd = x + min(col + 1u, M - 1u) * k;
+    auto acc = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (uint b = 0; b < k / 64; ++b) {
+        const half2 affine = reinterpret_cast<device const half2*>(weight + k / 2)[b];
+        const half bias = half(fma(8.0f, float(affine.x), float(affine.y)));
+        #pragma clang loop unroll(full)
+        for (uint step = 0; step < 8; ++step) {
+            const uint pair = weight[b * 32 + step * 4 + col / 2];
+            const uint codes = (pair & 15u) | ((pair & 240u) << 12);
+            const half2 q = as_type<half2>(codes | 0x64006400u) - half2(1032.0h);
+            const half2 value = fma(q, half2(affine.x), half2(bias));
+            simdgroup_matrix<float, 8, 8> w_frag, x_frag;
+            w_frag.thread_elements()[0] = float(value.x);
+            w_frag.thread_elements()[1] = float(value.y);
+            const uint j = b * 64 + step * 8 + row;
+            x_frag.thread_elements()[0] = x_even[j];
+            x_frag.thread_elements()[1] = x_odd[j];
+            simdgroup_multiply_accumulate(acc, w_frag, x_frag, acc);
+        }
+    }
+
+    // Gather each row's positions in order for the existing convolution, state backup and rollback stores.
+    float values[M];
+    const uint first_lane = ((row & 3u) << 1) | ((row & 4u) << 2);
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < M; ++m) {
+        const uint source_lane = first_lane | ((m >> 1) & 1u) | ((m & 4u) << 1);
+        values[m] = simd_shuffle(acc.thread_elements()[m & 1u], source_lane);
+    }
+    if (col == 0) {
+        dn_proj_store_row_batch<M>(first_row + row, batch, M, 0u, values, qkv_dim, z_dim, ab_dim,
+                        p.conv_kernel_size, p.conv_state_len, conv_state, conv_state_backup,
+                        conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+    }
+}
+
 // Part C: Batched M=1..8 1x-weight-read DeltaNet QKV+Z+A+B projection + causal conv1d + SiLU + backup snapshot.
 // Reads QKV(8192) + Z(4096) + A(32) + B(32) Q4_G64 weights ONCE across all M = p.seq_len tokens (2 rows/SIMD).
 // Snapshots pre-step conv_state into conv_state_backup and writes pre-conv raw FP16 QKV into qkv_raw_out
 // so partial speculative rejection rolls back conv_state bit-exactly via deltanet_conv1d_rollback_kernel.
 //
 // Grid:        {ceil_div(qkv_dim + z_dim + 2 * ab_dim, 2 * simd_count), batch_size}
-//              For Qwen4 (12,352 rows): TG={128} -> {1544, B}; TG={256} -> {772, B}
+//              With matrix projection each SIMD processes eight channels, so divide by 8 * simd_count.
 // Threadgroup: {128} (4 SIMDs/TG, recommended) or {256} (8 SIMDs/TG)
 //
 // Buffer ABI:
@@ -1062,6 +1115,22 @@ kernel void deltanet_in_proj_conv1d_q4_g64_batch_kernel(
     if (p.seq_len == 0 || batch >= p.batch_size || h == 0 || h % 64u != 0u ||
         p.conv_kernel_size == 0 || p.conv_state_len < p.conv_kernel_size - 1u)
         return;
+
+    if (p.reserved_tail == 1u && (p.seq_len == 7u || p.seq_len == 8u) && h == 2048u &&
+        ((qkv_dim | z_dim | ab_dim) & 7u) == 0u) {
+        const uint first = (group.x * simd_count + sg) * 8u;
+        if (first >= total_rows) return;
+        device const uchar* weight = dn_proj_weight_row(first, qkv_dim, z_dim, ab_dim, 1152u,
+                                            w_qkv_q4_g64, w_z_q4_g64, w_a_q4_g64, w_b_q4_g64);
+        if (p.seq_len == 8u) {
+            dn_project_verify_matrix<8>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        } else {
+            dn_project_verify_matrix<7>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        }
+        return;
+    }
 
     const uint row0 = (group.x * simd_count + sg) * 2u;
     if (row0 >= total_rows) return;
@@ -1637,6 +1706,140 @@ kernel void deltanet_decode_regtiled_commit_kernel(
 }
 
 // ============================================================================
+// For the native 128x128 state and short verifier batches, each of the first M SIMDs
+// prepares a token's key/query and head scalars. Two banks of tile partials allow one
+// threadgroup barrier per recurrent step without changing the eight-tile FP32 sum.
+inline void dn_emit_regtiled_output(threadgroup const float2 partials[8][64],
+                                    device const float* z, device half* output,
+                                    float4 norm_weight, float eps, uint lane) {
+    auto parts = reinterpret_cast<threadgroup const float4*>(partials);
+    const float4 o0 = (parts[lane] + parts[32 + lane]) + (parts[64 + lane] + parts[96 + lane]);
+    const float4 o1 = (parts[128 + lane] + parts[160 + lane]) + (parts[192 + lane] + parts[224 + lane]);
+    const float4 value = o0 + o1;
+    const float inv = rsqrt(simd_sum(dot(value, value)) / 128.0f + eps);
+    const float4 zv = float4(reinterpret_cast<device const packed_float4*>(z)[lane]);
+    const float4 gate(sigmoid(zv.x), sigmoid(zv.y), sigmoid(zv.z), sigmoid(zv.w));
+    reinterpret_cast<device packed_half4*>(output)[lane] = half4((value * inv) * norm_weight * gate);
+}
+
+template<bool emit_output>
+inline void dn_regtiled_rows(constant DeltaNetParams& p, device const float* convolved,
+                             device const float* z, device const float* a, device const float* b,
+                             device const half* a_log, device const half* dt_bias, device const half* norm_w,
+                             device const float* state_in, device float* state_out, device half* out_half,
+                             threadgroup float keys[8][128], threadgroup float queries[8][128],
+                             threadgroup float2 control[8], threadgroup float2 pred_banks[2][8][64],
+                             threadgroup float2 out_banks[2][8][64], uint2 group, uint tid, uint sg, uint lane) {
+    const uint tokens = p.seq_len, heads = p.num_value_heads;
+    if (tokens < 3 || tokens > 8 || group.x >= heads || group.y >= p.batch_size ||
+        p.key_head_dim != 128 || p.value_head_dim != 128 || p.num_key_heads == 0 || heads % p.num_key_heads)
+        return;
+    const uint key_dim = p.num_key_heads * 128u;
+    const uint conv_dim = 2u * key_dim + heads * 128u;
+    const uint kh = group.x / (heads / p.num_key_heads);
+    const uint stride = !emit_output && p.reserved ? p.reserved : tokens;
+    const ulong row0 = ulong(group.y) * stride;
+    if (sg < tokens) {
+        const ulong row = row0 + sg, head = row * heads + group.x;
+        device const float* x = convolved + row * conv_dim + kh * 128u;
+        const float4 kr = float4(reinterpret_cast<device const packed_float4*>(x + key_dim)[lane]);
+        const float ki = p.normalize_qk ? rsqrt(simd_sum(dot(kr, kr)) + p.l2_eps) : 1.0f;
+        reinterpret_cast<threadgroup float4*>(keys[sg])[lane] = kr * ki;
+        if constexpr (emit_output) {
+            const float4 qr = float4(reinterpret_cast<device const packed_float4*>(x)[lane]);
+            const float qi = p.normalize_qk ? rsqrt(simd_sum(dot(qr, qr)) + p.l2_eps) * p.query_scale : p.query_scale;
+            reinterpret_cast<threadgroup float4*>(queries[sg])[lane] = qr * qi;
+        }
+        if (lane == 0) {
+            const float decay = exp(-exp(float(a_log[group.x])) * softplus(a[head] + float(dt_bias[group.x])));
+            control[sg] = float2(decay, sigmoid(b[head]));
+        }
+    }
+    const ulong state_offset = (ulong(group.y) * heads + group.x) * 128ul * 128ul;
+    auto input = reinterpret_cast<device const float2*>(state_in + state_offset);
+    auto output = reinterpret_cast<device float2*>(state_out + state_offset);
+    const uint tile = tid >> 6, col = tid & 63u, k0 = tile * 16u;
+    float4 norm_weight = 0.0f;
+    if constexpr (emit_output) {
+        if (sg == 0) norm_weight = float4(reinterpret_cast<device const packed_half4*>(norm_w)[lane]);
+    }
+    float2 state[16];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i) state[i] = input[(k0 + i) * 64u + col];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = 0; t < tokens; ++t) {
+        const ulong row = row0 + t;
+        const float2 scalars = control[t];
+        float2 partial = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 16; ++i) {
+            state[i] *= scalars.x;
+            partial = fma(state[i], keys[t][k0 + i], partial);
+        }
+        auto pred = pred_banks[t & 1u];
+        pred[tile][col] = partial;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (emit_output) {
+            // This barrier makes the previous row's output and the current prediction visible.
+            if (t && sg == 0) {
+                const ulong off = ((row - 1u) * heads + group.x) * 128ul;
+                dn_emit_regtiled_output(out_banks[(t - 1u) & 1u], z + off, out_half + off,
+                                        norm_weight, p.rms_eps, lane);
+            }
+        }
+        const float2 p0 = (pred[0][col] + pred[1][col]) + (pred[2][col] + pred[3][col]);
+        const float2 p1 = (pred[4][col] + pred[5][col]) + (pred[6][col] + pred[7][col]);
+        const auto v = convolved + row * conv_dim + 2u * key_dim + group.x * 128u;
+        const float2 delta = (float2(reinterpret_cast<device const packed_float2*>(v)[col]) - (p0 + p1)) * scalars.y;
+        float2 y = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 16; ++i) {
+            state[i] = fma(delta, keys[t][k0 + i], state[i]);
+            if constexpr (emit_output) y = fma(state[i], queries[t][k0 + i], y);
+        }
+        if constexpr (emit_output) out_banks[t & 1u][tile][col] = y;
+    }
+    if constexpr (emit_output) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const ulong off = ((row0 + tokens - 1u) * heads + group.x) * 128ul;
+            dn_emit_regtiled_output(out_banks[(tokens - 1u) & 1u], z + off, out_half + off,
+                                    norm_weight, p.rms_eps, lane);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i) output[(k0 + i) * 64u + col] = state[i];
+}
+
+kernel void deltanet_regtiled_verify_rows_kernel(
+    constant DeltaNetParams& p [[buffer(0)]], device const float* x [[buffer(1)]],
+    device const float* z [[buffer(2)]], device const float* a [[buffer(3)]], device const float* b [[buffer(4)]],
+    device const half* log_a [[buffer(5)]], device const half* dt [[buffer(6)]], device const half* norm [[buffer(7)]],
+    device const float* state_in [[buffer(8)]], device float* state_out [[buffer(9)]], device half* out [[buffer(10)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float keys[8][128], queries[8][128];
+    alignas(16) threadgroup float2 pred[2][8][64], partials[2][8][64];
+    threadgroup float2 control[8];
+    dn_regtiled_rows<true>(p, x, z, a, b, log_a, dt, norm, state_in, state_out, out, keys, queries,
+                          control, pred, partials, group, tid, sg, lane);
+}
+
+kernel void deltanet_regtiled_commit_rows_kernel(
+    constant DeltaNetParams& p [[buffer(0)]], device const float* x [[buffer(1)]],
+    device const float* a [[buffer(2)]], device const float* b [[buffer(3)]],
+    device const half* log_a [[buffer(4)]], device const half* dt [[buffer(5)]],
+    device const float* state_in [[buffer(6)]], device float* state_out [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float keys[8][128];
+    alignas(16) threadgroup float2 pred[2][8][64];
+    threadgroup float2 control[8];
+    dn_regtiled_rows<false>(p, x, nullptr, a, b, log_a, dt, nullptr, state_in, state_out, nullptr,
+                           keys, nullptr, control, pred, nullptr, group, tid, sg, lane);
+}
+
 // Wave 1A: Chunkwise WY Parallel Gated DeltaNet Prefill (C = 64, Apple M5 MPP)
 // ============================================================================
 // 4-kernel pipeline replacing serial deltanet_prefill_chunk_kernel for T >= 1:

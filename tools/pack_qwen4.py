@@ -25,6 +25,8 @@ HEADER = struct.Struct("<8sIIIIQQQI3I")
 ENTRY = struct.Struct("<160s6QQQII3Q")
 ENGRAM = struct.Struct("<8s12IQ16Q16Q3Q21Q")
 PAGE = 4096
+ENGRAM_Q4_ROW_BYTES = 4 * 18
+ENGRAM_COMPACT_ROWS = 1
 assert (HEADER.size, ENTRY.size, ENGRAM.size) == (64, 256, 512)
 
 
@@ -203,11 +205,24 @@ def pack_weights(out, checkpoint, norm_topk, expert_format):
         try:
             source, shape, dtype = checkpoint.select(name)
             encoding = expert_format if name.endswith((".experts.down_proj", ".experts.gate_up_proj")) else "fp16"
+            if encoding == "fp16":
+                size = 2 * math.prod(shape)
+            else:
+                rows = math.prod(shape[:-1])
+                if encoding == "int4-tile":
+                    if len(shape) < 2:
+                        raise ValueError("INT4_TILE requires [..., N, K]")
+                    rows = math.prod(shape[:-2]) * align(shape[-2], 32)
+                size = rows * (align(shape[-1], 32) // 32) * 18
             start = align(out.tell(), 256)
+            if start + size >= 2**64:
+                raise ValueError("packed tensor end exceeds Q4M5 uint64 range")
             out.seek(start)
             pack_tensor(out, source, shape, dtype, encoding)
+            if out.tell() - start != size:
+                raise ValueError("packed tensor size does not match shape and encoding")
             entries.append(ENTRY.pack(key, *shape, *([0] * (6 - len(shape))), start,
-                                      out.tell() - start, FORMATS[encoding], len(shape), 0, 0, 0))
+                                      size, FORMATS[encoding], len(shape), 0, 0, 0))
         except (ValueError, KeyError, OverflowError, struct.error) as error:
             raise ValueError(f"{name}: {error}") from error
     end = out.tell()
@@ -221,7 +236,7 @@ def prime(v):
     return v >= 2 and all(v % i for i in range(2, math.isqrt(v) + 1))
 
 
-def pack_engram(out, checkpoint):
+def pack_engram(out, checkpoint, legacy_pages=False):
     metadata = []
     for name, size in zip(META, (16, 16, 3)):
         source, shape, dtype = checkpoint.select(name)
@@ -236,10 +251,13 @@ def pack_engram(out, checkpoint):
     total = sum(primes)
     if {k for k in checkpoint.weights if k.startswith(EMBED)} != set(SHARDS + META):
         raise ValueError("expected the 128 numbered Engram shards and three metadata tensors")
-    header = ENGRAM.pack(b"ENGRAM\0\0", 1, ENGRAM.size, PAGE, 4, 2, 248320, 248044,
-                         16, 128, 3, 8, 0, (1 + total) * PAGE, *primes,
-                         *((1 + row) * PAGE for row in offsets), *multipliers, *([0] * 21))
-    out.write(header.ljust(PAGE, b"\0"))
+    first_row = PAGE if legacy_pages else ENGRAM.size
+    stride = PAGE if legacy_pages else ENGRAM_Q4_ROW_BYTES
+    flags = 0 if legacy_pages else ENGRAM_COMPACT_ROWS
+    header = ENGRAM.pack(b"ENGRAM\0\0", 1, ENGRAM.size, stride, FORMATS["q4-block32"], 2, 248320, 248044,
+                         16, 128, 3, 8, flags, first_row + total * stride, *primes,
+                         *(first_row + row * stride for row in offsets), *multipliers, *([0] * 21))
+    out.write(header.ljust(first_row, b"\0"))
     row = 0
     for name in SHARDS:  # Numeric order, not lexicographic order of the index keys.
         source, shape, dtype = checkpoint.select(name)
@@ -247,7 +265,7 @@ def pack_engram(out, checkpoint):
             raise ValueError(f"invalid Engram shard: {name}")
         for _ in range(max(0, min(shape[0], total - row))):
             v = values(read_exact(source, 128 * DTYPES[dtype]), dtype)
-            out.write(b"".join(q4(v[i:i + 32]) for i in range(0, 128, 32)).ljust(PAGE, b"\0"))
+            out.write(b"".join(q4(v[i:i + 32]) for i in range(0, 128, 32)).ljust(stride, b"\0"))
         row += shape[0]
     if row != align(total, 512):
         raise ValueError(f"Engram shard rows: expected {align(total, 512)}, got {row}")
@@ -314,7 +332,7 @@ def convert(args):
             stack.callback(Path(f.name).unlink, missing_ok=True)
             temp.append(f)
         pack_weights(temp[0], ckpt, policy == "true", args.expert_format)
-        pack_engram(temp[1], ckpt)
+        pack_engram(temp[1], ckpt, args.legacy_engram_pages)
         for f in temp:
             f.flush()
         os.link(temp[0].name, paths[0])
@@ -331,13 +349,15 @@ def main():
     parser.add_argument("--index", type=Path, help=f"override source/{INDEX}")
     parser.add_argument("--weights", type=Path, help="output .q4m5 file")
     parser.add_argument("--engram", type=Path, help="output .engram file")
+    parser.add_argument("--legacy-engram-pages", action="store_true",
+                        help="pad each Engram row to 4 KiB for older readers (default: compact 72-byte rows)")
     parser.add_argument("--norm-topk-prob", choices=("true", "false"), help="explicit HF router policy")
     parser.add_argument("--expert-format", choices=("q4-block32", "int4-tile"), default="q4-block32")
     parser.add_argument("--create-test-fixture", type=Path, metavar="DIR")
     args = parser.parse_args()
     try:
         if args.create_test_fixture is not None:
-            if args.source or args.index or args.weights or args.engram or args.norm_topk_prob:
+            if args.source or args.index or args.weights or args.engram or args.norm_topk_prob or args.legacy_engram_pages:
                 parser.error("--create-test-fixture cannot be combined with conversion arguments")
             create_fixture(args.create_test_fixture)
         else:

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -24,6 +25,12 @@ struct EngineOptions {
     std::uint32_t prefill_chunk_tokens = 256;
     bool q4_kv_cache = true; // Q4_0 quantized QSA KV cache (6.40 KB/tok) vs legacy FP16 (21.1 KB/tok).
     std::string dflash2_checkpoint_path{}; // Optional DFlash2 draft checkpoint (.q4m5); overridden by CheckpointFiles::dflash2_q4m5.
+    std::filesystem::path ane_ple_model{}; // Core ML Engram projections from this checkpoint.
+    std::filesystem::path ane_draft_context_model{};
+    std::filesystem::path draft_shortlist_prior{};
+    std::uint32_t ane_draft_min_rows = 1;
+    std::uint32_t ane_min_rows = 64; // Minimum real rows per submission to the dedicated Neural Engine.
+    bool matrix_delta_verify = false; // FP32 SIMD-matrix projection for seven or eight verifier rows.
 };
 
 struct CheckpointFiles {
@@ -67,6 +74,7 @@ struct SamplingOptions {
     float repeat_penalty = 1.0f;      // llama.cpp/HF multiplicative penalty (>= 1.0) for seen generated tokens
     std::uint32_t repeat_last_n = 256;// sliding window of recent generated tokens (0 = all generated in turn)
     std::uint64_t seed = 0;           // 0 = random seed per session; nonzero = deterministic PRNG
+    void validate() const;
     [[nodiscard]] bool active() const noexcept {
         return temperature > 0.0f || presence_penalty != 0.0f || repeat_penalty != 1.0f;
     }
@@ -78,9 +86,11 @@ struct SpeculativeOptions {
     std::uint32_t draft_tokens = 2;        // K in 1..7 (verify batch M = K + 1 <= 8)
     std::uint32_t shortlist_size = 32768;  // Draft-only vocab shortlist for MTP/DFlash2 (0 = full 248K)
     bool parallel_verify = false; // Faster batched target; may differ numerically from greedy M=1.
+    float min_draft_confidence = 0.0f; // DFlash2 prefix probability threshold. Zero keeps all draft rows.
+    std::uint32_t prompt_lookup_width = 0; // Greedy parallel DFlash2 may verify up to this many prompt-copy rows (<=128).
 };
 struct SpeculativeStepResult {
-    std::vector<TokenId> tokens; // 1..K+1 newly emitted verified tokens
+    std::vector<TokenId> tokens; // Verified output including the target's bonus token.
     std::uint32_t draft_count = 0;
     std::uint32_t accepted_count = 0; // 0..draft_count
     double wall_ms = 0.0;
@@ -132,8 +142,23 @@ public:
     // are insufficient to enable MTP without a reference forward contract.
     void load_checkpoint(const CheckpointFiles& files);
     void load_synthetic(const SyntheticOptions& options = {});
+    [[nodiscard]] std::uint64_t ane_draft_rows() const noexcept;
+    [[nodiscard]] std::uint64_t ane_ple_rows() const noexcept;
     [[nodiscard]] bool mtp_available() const noexcept;
     [[nodiscard]] bool dflash2_available() const noexcept;
+    // Synchronous temporary sequence. Its lifetime must be nested inside the engine's.
+    // A false guard leaves the current sequence active when the capacity or memory budget is exceeded.
+    class ShortContext {
+        friend class Qwen4Engine;
+        Qwen4Engine* owner_;
+        explicit ShortContext(Qwen4Engine* owner) noexcept : owner_(owner) {}
+    public:
+        ShortContext(const ShortContext&) = delete;
+        ShortContext& operator=(const ShortContext&) = delete;
+        ~ShortContext();
+        explicit operator bool() const noexcept { return owner_ != nullptr; }
+    };
+    [[nodiscard]] ShortContext try_short_context(std::uint32_t capacity);
     void reset_sequence();
     void set_sampling(const SamplingOptions& options);
     void reset_sampling_history();
@@ -141,18 +166,27 @@ public:
     // Replace sequence state with a nonempty prompt. Only compute/return the
     // final prompt row's logits. prefill_continue appends to live caches without
     // resetting sequence state. decode_step consumes one supplied token.
-    [[nodiscard]] DecodeResult prefill(std::span<const TokenId> tokens);
-    [[nodiscard]] DecodeResult prefill_continue(std::span<const TokenId> tokens);
+    // after_chunk receives the absolute sequence length between completed chunks. If it throws,
+    // start a new prompt or restore a saved prefix before using the sequence.
+    [[nodiscard]] DecodeResult prefill(std::span<const TokenId> tokens,
+                                       const std::function<void(std::size_t)>& after_chunk = {});
+    [[nodiscard]] DecodeResult prefill_continue(std::span<const TokenId> tokens,
+                                              const std::function<void(std::size_t)>& after_chunk = {});
     // Snapshot/restore active DeltaNet/QSA-ring/PLE state in plain host RAM (~65 MB,
     // zero extra GPU residency) for instant prefix reuse across multi-turn chats.
-    void save_prefix_checkpoint(std::uint32_t slot = 0);
-    [[nodiscard]] std::size_t restore_prefix_checkpoint(std::span<const TokenId> tokens, std::uint32_t slot = 0);
+    // Supply the current prefill result's logits to allow exact-prompt retries.
+    // On an exact hit, restore selects a fresh token with the active sampler.
+    // Without exact_token only strict prefixes are eligible.
+    void save_prefix_checkpoint(std::uint32_t slot = 0, std::span<const float> next_logits = {});
+    [[nodiscard]] std::size_t restore_prefix_checkpoint(std::span<const TokenId> tokens,
+                                                        std::uint32_t slot = 0, TokenId* exact_token = nullptr);
     [[nodiscard]] DecodeResult decode_step(TokenId token);
     // Greedy draft and verify: consume token, accept at most one additional
     // draft token against base logits. Roll back all caches for rejected tokens.
     // If unavailable, report unsupported without mutating sequence state.
     [[nodiscard]] MtpStepResult decode_mtp_step(TokenId token);
-    // Draft via n-gram, MTP, or DFlash2 and return 1..K+1 target tokens.
+    // Draft via n-gram, MTP, or DFlash2 and return up to K+1 target tokens.
+    // Greedy parallel DFlash2 can also verify a matching prompt span up to prompt_lookup_width.
     // Default: validate and commit one canonical greedy step at a time.
     // parallel_verify opts into a batched target with rollback but different rounding.
     [[nodiscard]] SpeculativeStepResult decode_speculative_step(

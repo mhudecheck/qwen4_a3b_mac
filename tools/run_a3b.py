@@ -2,6 +2,8 @@
 """Run a one-turn Qwen4 A3B chat prompt with the native engine."""
 
 import argparse
+from collections import deque
+from functools import lru_cache
 import heapq
 import json
 from pathlib import Path
@@ -24,6 +26,12 @@ DEFAULT_MTP_Q2E = ROOT / "models/qwen4_a3b_4bit_mtp_q2e.q4m5"
 DEFAULT_DFLASH2_F16 = ROOT / "models/qwen4_a3b_dflash2_f16.q4m5"
 DEFAULT_DFLASH2_Q4 = ROOT / "models/qwen4_a3b_dflash2_q4.q4m5"
 CONTRACTION = re.compile(r"'(?:s|t|re|ve|m|ll|d)", re.IGNORECASE)
+# The checkpoint's Split expression specialized to ASCII, where L is A-Z/a-z,
+# M is empty and N is 0-9. re.ASCII gives the same whitespace set as the model.
+ASCII_PIECES = re.compile(
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\nA-Za-z0-9]?[A-Za-z]+|[0-9]"
+    r"| ?[^\sA-Za-z0-9]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", re.ASCII
+)
 ENGINE_RATES = re.compile(r"\b(prefill_tps|decode_wall_tps|decode_gpu_tps)=([0-9]+(?:\.[0-9]+)?|n/a)(?=\s|$)")
 
 
@@ -48,6 +56,9 @@ def byte_alphabet():
 
 def pretokenize(text):
     """Match the Qwen Split regex's alternatives in order, using Unicode categories."""
+    if text.isascii():
+        yield from (match[0] for match in ASCII_PIECES.finditer(text))
+        return
     categories = [unicodedata.category(c)[0] for c in text]
     # Rust/Unicode \s does not include the extra C0 separators in str.isspace().
     spaces = [c.isspace() and not "\x1c" <= c <= "\x1f" for c in text]
@@ -120,6 +131,7 @@ class QwenTokenizer:
         ) + ")")
         self.byte_chars = byte_alphabet()
         self.char_bytes = {ch: b for b, ch in enumerate(self.byte_chars)}
+        self._common_word_ids = lru_cache(maxsize=8192)(self._encode_word)
 
     def bpe(self, text):
         if self.ignore_merges and text in self.vocab:
@@ -157,6 +169,10 @@ class QwenTokenizer:
             i = following[i]
         return ids
 
+    def _encode_word(self, word):
+        encoded = "".join(self.byte_chars[b] for b in word.encode("utf-8"))
+        return self.bpe(encoded)
+
     def encode(self, text):
         ids = []
         for part in self.added_pattern.split(text):
@@ -164,22 +180,26 @@ class QwenTokenizer:
                 ids.append(self.added[part])
             else:
                 for word in pretokenize(part):
-                    encoded = "".join(self.byte_chars[b] for b in word.encode("utf-8"))
-                    ids.extend(self.bpe(encoded))
+                    # Bound both the number and size of cached tokenizer pieces.
+                    ids.extend(self._common_word_ids(word) if len(word) <= 64 else self._encode_word(word))
         return ids
+
+    def token_bytes(self, index):
+        token = self.inverse.get(index)
+        if token is None:
+            raise ValueError(f"token ID {index} is not in tokenizer.json")
+        if token in self.added:
+            return token.encode("utf-8")
+        try:
+            return bytes(self.char_bytes[ch] for ch in token)
+        except KeyError:
+            return token.encode("utf-8")
 
     def decode(self, ids, skip_special=False):
         decoded = bytearray()
         for index in ids:
-            if skip_special and index in self.special_ids:
-                continue
-            token = self.inverse.get(index)
-            if token is None:
-                raise ValueError(f"token ID {index} is not in tokenizer.json")
-            try:
-                decoded.extend(bytes(self.char_bytes[ch] for ch in token))
-            except KeyError:
-                decoded.extend(token.encode("utf-8"))
+            if not skip_special or index not in self.special_ids:
+                decoded.extend(self.token_bytes(index))
         return decoded.decode("utf-8", errors="replace")
 
 
@@ -204,6 +224,18 @@ def run_engine(args, prompt_ids):
         cmd.extend(["--spec", str(args.spec)])
     if args.draft_k is not None:
         cmd.extend(["--draft-k", str(args.draft_k)])
+    if args.draft_shortlist_prior:
+        cmd.extend(["--draft-shortlist-prior", str(args.draft_shortlist_prior.resolve())])
+    if args.ane_draft_context:
+        cmd.extend(["--ane-draft-context", str(args.ane_draft_context), "--ane-draft-min-rows", str(args.ane_draft_min_rows)])
+    if args.ane_ple:
+        cmd.extend(["--ane-ple", str(args.ane_ple), "--ane-min-rows", str(args.ane_min_rows)])
+    if args.prompt_lookup_width:
+        cmd.extend(["--prompt-lookup-width", str(args.prompt_lookup_width)])
+    if args.min_draft_confidence:
+        cmd.extend(["--min-draft-confidence", str(args.min_draft_confidence)])
+    if args.matrix_delta_verify:
+        cmd.append("--matrix-delta-verify")
     if args.parallel_verify:
         cmd.append("--parallel-verify")
     if args.shortlist is not None:
@@ -279,6 +311,18 @@ def run_chat(args, tokenizer):
         cmd.extend(["--mtp", str(mtp_path), "--draft-k", str(draft_k)])
     elif spec_mode == "ngram":
         cmd.extend(["--draft-k", str(draft_k)])
+    if args.draft_shortlist_prior:
+        cmd.extend(["--draft-shortlist-prior", str(args.draft_shortlist_prior.resolve())])
+    if args.ane_draft_context:
+        cmd.extend(["--ane-draft-context", str(args.ane_draft_context), "--ane-draft-min-rows", str(args.ane_draft_min_rows)])
+    if args.ane_ple:
+        cmd.extend(["--ane-ple", str(args.ane_ple), "--ane-min-rows", str(args.ane_min_rows)])
+    if args.prompt_lookup_width:
+        cmd.extend(["--prompt-lookup-width", str(args.prompt_lookup_width)])
+    if args.min_draft_confidence:
+        cmd.extend(["--min-draft-confidence", str(args.min_draft_confidence)])
+    if args.matrix_delta_verify:
+        cmd.append("--matrix-delta-verify")
     if args.parallel_verify:
         cmd.append("--parallel-verify")
     if args.shortlist is not None:
@@ -307,7 +351,10 @@ def run_chat(args, tokenizer):
         raise ValueError(f"qwen4_m5 serve failed to start (got {ready!r})")
 
     stop_ids = {tokenizer.added["<|im_end|>"], tokenizer.added["<|endoftext|>"]}
-    history = []
+    history = deque()
+    history_tokens = 0
+    assistant_prefix = tokenizer.encode("<|im_start|>assistant\n")
+    turn_end = tokenizer.encode("<|im_end|>\n")
     print("A3B_READY", flush=True)
     interactive = sys.stdin.isatty()
     try:
@@ -325,21 +372,24 @@ def run_chat(args, tokenizer):
                 break
             if prompt == "/reset":
                 history.clear()
+                history_tokens = 0
                 print("[history cleared]", flush=True)
                 continue
-            history.append(("user", prompt))
-            full_text = "".join(f"<|im_start|>{role}\n{msg}<|im_end|>\n" for role, msg in history) + "<|im_start|>assistant\n"
-            prompt_ids = tokenizer.encode(full_text)
-            if len(prompt_ids) >= max_ctx - 16:
-                history = history[-1:]
-                full_text = chat_prompt(prompt)
-                prompt_ids = tokenizer.encode(full_text)
+            current = tokenizer.encode(chat_prompt(prompt))
+            if len(current) > max_ctx:
+                print(f"ERROR prompt needs {len(current)} tokens with --max-context {max_ctx}",
+                      file=sys.stderr, flush=True)
+                continue
+            limit = max_ctx - min(args.steps - 1, 16)
+            while history and history_tokens + len(current) > limit:
+                history_tokens -= len(history.popleft())
+            prompt_ids = [token for exchange in history for token in exchange]
+            prompt_ids.extend(current)
             proc.stdin.write(f"{args.steps} {','.join(map(str, prompt_ids))}\n")
             proc.stdin.flush()
             tok_line = proc.stdout.readline().strip()
             if tok_line.startswith("ERROR "):
                 print(tok_line, file=sys.stderr, flush=True)
-                history.pop()
                 continue
             if not tok_line.startswith("TOKENS "):
                 raise ValueError(f"unexpected serve output: {tok_line!r}")
@@ -348,10 +398,16 @@ def run_chat(args, tokenizer):
             ids = [int(t) for t in raw_ids.split(",")] if raw_ids else []
             if args.ignore_eos:
                 text = tokenizer.decode(ids, skip_special=True)
+                exchange = current[:-len(assistant_prefix)] + tokenizer.encode(
+                    "<|im_start|>assistant\n" + text + "<|im_end|>\n")
             else:
                 stop = next((i for i, token in enumerate(ids) if token in stop_ids), len(ids))
                 text = tokenizer.decode(ids[:stop])
-            history.append(("assistant", text))
+                # Reusing generated IDs also preserves native prefix-cache hits when
+                # decoding and re-encoding the same text would change token boundaries.
+                exchange = current + ids[:stop] + turn_end
+            history.append(exchange)
+            history_tokens += len(exchange)
             print(text, flush=True)
             print(f"[{len(prompt_ids)} prompt / {len(ids)} gen | {stats_line}]", flush=True)
             if not interactive:
@@ -367,7 +423,9 @@ def run_chat(args, tokenizer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("prompt", nargs="?", default=None, help="user message (omit with --chat)")
+    prompts = parser.add_mutually_exclusive_group()
+    prompts.add_argument("prompt", nargs="?", default=None, help="user message (omit with --chat)")
+    prompts.add_argument("--prompt", dest="named_prompt", help="user message")
     parser.add_argument("--chat", action="store_true", help="load engine once and run persistent interactive chat")
     parser.add_argument("--weights", type=Path, default=default_weights_path(),
                         help="packed .q4m5 file (defaults to 4-bit v2 if available, otherwise v1)")
@@ -378,17 +436,28 @@ def main():
     parser.add_argument("--engine", type=Path, default=ROOT / "build/qwen4_m5")
     parser.add_argument("--steps", "--max-tokens", dest="steps", type=int, default=256,
                         help="maximum engine generation steps")
-    parser.add_argument("--max-context", type=int, default=None, help="maximum context length (default: engine 4096)")
+    parser.add_argument("--max-context", type=int, default=None, help="maximum context length (default: 4096, or 2048 for --chat)")
     parser.add_argument("--kv-cache", choices=("q4", "fp16"), default=None,
                         help="QSA KV cache format (default: engine q4)")
     parser.add_argument("--prefill-chunk", type=int, default=None,
-                        help="prefill chunk size in tokens (default: engine 256)")
+                        help="prefill chunk size in tokens (default: engine 512)")
     parser.add_argument("--mtp", type=Path, default=None, help="optional 4-bit MTP checkpoint (.q4m5)")
     parser.add_argument("--dflash2", type=Path, default=None, help="optional DFlash2 draft checkpoint (.q4m5)")
     parser.add_argument("--spec", choices=("none", "ngram", "mtp", "dflash2"), default=None,
                         help="speculative decoding mode (none, ngram, mtp, dflash2)")
+    parser.add_argument("--ane-min-rows", type=int, default=64, help="minimum number of rows to project on the Neural Engine")
+    parser.add_argument("--ane-draft-context", type=Path, help="Core ML DFlash2 context projection from the draft weights")
+    parser.add_argument("--ane-draft-min-rows", type=int, default=1, help="minimum DFlash2 context rows for ANE offload")
+    parser.add_argument("--ane-ple", type=Path, help="Core ML Engram projection exported from these weights")
+    parser.add_argument("--prompt-lookup-width", type=int, default=0,
+                        help="maximum greedy prompt-copy verification width (0 disables it, 16..128 enables it)")
+    parser.add_argument("--min-draft-confidence", type=float, default=0.0,
+                        help="DFlash2 prefix confidence cutoff for parallel verification (0 disables it)")
+    parser.add_argument("--matrix-delta-verify", action="store_true",
+                        help="use SIMD matrix projection for seven or eight DeltaNet verifier rows")
     parser.add_argument("--parallel-verify", action="store_true", help="faster batched target; may differ from greedy decode")
     parser.add_argument("--draft-k", type=int, default=None, help="speculative draft tokens K in 1..7")
+    parser.add_argument("--draft-shortlist-prior", type=Path, help="optional DFlash2 draft token ID prior")
     parser.add_argument("--shortlist", type=int, default=None,
                         help="draft-only vocab shortlist size (default 32768; 0 = full 248K)")
     parser.add_argument("--temp", type=float, default=None, help="sampling temperature (0 = greedy)")
@@ -401,6 +470,8 @@ def main():
     parser.add_argument("--ignore-eos", action="store_true", help="continue generating past EOS")
     parser.add_argument("--profile", action="store_true", help="enable and show native engine profiling")
     args = parser.parse_args()
+    if args.named_prompt is not None:
+        args.prompt = args.named_prompt
     if not args.chat and args.prompt is None:
         parser.error("prompt is required unless --chat is passed")
     if not 1 <= args.steps <= 0xFFFFFFFF:

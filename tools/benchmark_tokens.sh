@@ -2,6 +2,7 @@
 # Run from the repository root, after packing the checkpoints in README.md.
 set -euo pipefail
 out=${1:?usage: bash tools/benchmark_tokens.sh NEW_OUTPUT_DIRECTORY}
+[[ $out == /* ]] || out=./$out
 mkdir "$out"  # Do not overwrite another run's evidence.
 weights=${WEIGHTS:-models/qwen4_a3b_hybrid_q3e.q4m5}
 engram=${ENGRAM:-models/qwen4_a3b_4bit_v2.engram}
@@ -14,7 +15,11 @@ for mode in none dflash2; do
   extra=(); if [[ $mode == dflash2 ]]; then extra=(--dflash2 "$draft" --draft-k 3 --shortlist 32768); fi
   for run in warmup 1 2 3; do
     cmd=(./build/qwen4_m5 run "${common[@]}" --spec "$mode" ${extra[@]+"${extra[@]}"})
-    printf '%q ' "${cmd[@]}" > "$out/$mode-$run.command"
+    {
+      printf '%q' "${cmd[0]}"
+      printf ' %q' "${cmd[@]:1}"
+      printf '\n'
+    } > "$out/$mode-$run.command"
     "${cmd[@]}" > "$out/$mode-$run.ids" 2> "$out/$mode-$run.log"
   done
 done
@@ -27,7 +32,7 @@ grep -q '^STATS prefill_new=1 ' "$out/serve.out"
   --kv-cache q4 --max-context 512 --prefill-chunk 32 --spec none > "$out/serve-cold.ids" 2> "$out/serve-cold.log"
 awk '/^TOKENS / {row=$2; n++} END {if (n!=2) exit 1; print row}' "$out/serve.out" > "$out/serve-restored.ids"
 cmp "$out/serve-cold.ids" "$out/serve-restored.ids"
-grep -Eq '^[0-9]+(,[0-9]+){23}$' "$out/none-1.ids"
+awk -F, 'NF == 24 && /^[0-9]+(,[0-9]+)*$/ {valid=1} END {exit !(NR == 1 && valid)}' "$out/none-1.ids"
 for mode in none dflash2; do
   for run in 1 2 3; do cmp "$out/none-1.ids" "$out/$mode-$run.ids"; done
 done

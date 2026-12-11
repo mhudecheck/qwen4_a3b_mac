@@ -44,4 +44,37 @@ int main(int argc, char** argv) {
     engine.reset_sequence();
     if (engine.restore_prefix_checkpoint(extended, 0) != 0) return 1;
     std::cout << "PASS: live prefix restore reproduces logits and expired slots miss\n";
+
+    const auto initial = engine.prefill(prompt);
+    engine.save_prefix_checkpoint(1, initial.logits);
+    (void)engine.decode_step(initial.greedy_token);
+    qwen4::TokenId retry_token{};
+    if (engine.restore_prefix_checkpoint(prompt, 1) != 0 ||
+        engine.restore_prefix_checkpoint(prompt, 1, &retry_token) != prompt.size() ||
+        retry_token != initial.greedy_token) return 1;
+    // Changing a retry's sampling settings must also change the distribution used for its first token.
+    qwen4::SamplingOptions sampling{.temperature = 1.5f, .presence_penalty = 1.0f, .seed = 42};
+    engine.set_sampling(sampling);
+    if (engine.restore_prefix_checkpoint(prompt, 1, &retry_token) != prompt.size()) return 1;
+    const auto retry_next = engine.decode_step(retry_token);
+    const auto cold = engine.prefill(prompt);
+    if (retry_token != cold.greedy_token) return 1;
+    const auto cold_next = engine.decode_step(cold.greedy_token);
+    if (retry_next.greedy_token != cold_next.greedy_token || retry_next.logits != cold_next.logits) return 1;
+    std::cout << "PASS: exact prompt retries reproduce greedy and seeded cold generation\n";
+
+    const auto generate = [&](qwen4::SpeculativeMode mode) {
+        std::vector<qwen4::TokenId> output{engine.prefill(prompt).greedy_token};
+        constexpr std::size_t count = 10;
+        while (output.size() < count) {
+            const auto remaining = static_cast<std::uint32_t>(count - output.size());
+            const auto step = engine.decode_speculative_step(output.back(),
+                {remaining == 1 ? qwen4::SpeculativeMode::none : mode, std::min(3u, remaining - 1)});
+            output.insert(output.end(), step.tokens.begin(), step.tokens.end());
+        }
+        return output;
+    };
+    const auto sampled = generate(qwen4::SpeculativeMode::none);
+    if (generate(qwen4::SpeculativeMode::mtp) != sampled) return 1;
+    std::cout << "PASS: canonical MTP and single-token decode reproduce the same seeded sample\n";
 }

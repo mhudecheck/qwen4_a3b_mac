@@ -117,11 +117,24 @@ inline int physical_index(device const int* counts, uint length, uint rank, uint
     return pos >= 0 && uint(pos) < kv_len ? pos : -1;
 }
 
-struct ScoredGroup { float score; uint group; };
+// Larger keys rank first. Collapse signed zero and all NaN payloads to their numeric tie classes.
+inline uint float_to_ordered_u32(float x) {
+    uint bits = as_type<uint>(x);
+    const uint magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return 0u;
+    if (magnitude == 0u) return 0x80000000u;
+    return bits ^ ((bits & 0x80000000u) ? 0xffffffffu : 0x80000000u);
+}
+
+struct ScoredGroup { uint key; uint group; };
 
 inline bool worse(ScoredGroup a, ScoredGroup b, bool stable) {
-    if (a.score != b.score) return a.score < b.score;
+    if (a.key != b.key) return a.key < b.key;
     return stable ? a.group > b.group : a.group < b.group;
+}
+
+inline bool better_group(ScoredGroup a, ScoredGroup b) {
+    return a.key != b.key ? a.key > b.key : a.group < b.group;
 }
 
 // Replace the root of a worst-first heap and restore its invariant.
@@ -237,23 +250,6 @@ inline void qsa_proj_store_row(uint row, uint token_row, float val, uint q_gate_
         return;
     }
     idx_qk_out[ulong(token_row) * idx_qk_dim + (row - kv_dim)] = val;
-}
-
-// Monotonic IEEE-754 float -> uint32 key (larger float => larger key; NaN => 0).
-inline uint float_to_ordered_u32(float x) {
-    if (isnan(x)) return 0u;
-    if (x == 0.0f) x = 0.0f;
-    const uint bits = as_type<uint>(x);
-    const uint mask = (bits & 0x80000000u) != 0u ? 0xffffffffu : 0x80000000u;
-    return bits ^ mask;
-}
-
-// Strict weak ordering for stable descending Top-K: higher score first, smaller group ID on ties.
-inline bool better_group(ScoredGroup a, ScoredGroup b) {
-    const bool a_nan = isnan(a.score), b_nan = isnan(b.score);
-    if (a_nan != b_nan) return !a_nan;
-    if (a.score != b.score) return a.score > b.score;
-    return a.group < b.group;
 }
 
 // Parallel inclusive prefix sum across 256 threads (8 SIMD32 groups).
@@ -577,7 +573,7 @@ kernel void qsa_indexer_topk_kernel(
             const bool stable = p.stable_topk != 0;
             uint used = 0;
             for (uint g = b.x; g < end; ++g) {
-                const ScoredGroup item = {s[g], g};
+                const ScoredGroup item = {float_to_ordered_u32(s[g]), g};
                 if (used < take) {
                     uint i = used++;
                     while (i != 0) {
@@ -1157,6 +1153,8 @@ kernel void qsa_indexer_topk_fast_kernel(
         prefix_mask |= (0xffu << shift);
         remaining = tg_next_remaining;
         bucket_count = tg_bucket_count;
+        // Every member of this prefix qualifies. Lower radix digits cannot change membership.
+        if (bucket_count == remaining) break;
     }
 
     const uint threshold = prefix;
@@ -1174,9 +1172,10 @@ kernel void qsa_indexer_topk_fast_kernel(
         // Common case (no excess ties at threshold): single barrier-free collection pass.
         for (uint g = tid; g < g_count; g += group_threads) {
             const float sc = s[g];
-            if (float_to_ordered_u32(sc) >= threshold) {
+            const uint key = float_to_ordered_u32(sc);
+            if (key >= threshold) {
                 const uint idx = atomic_fetch_add_explicit(&gt_count, 1u, memory_order_relaxed);
-                if (idx < take) top[idx] = {sc, g};
+                if (idx < take) top[idx] = {key, g};
             }
         }
     } else {
@@ -1188,14 +1187,14 @@ kernel void qsa_indexer_topk_fast_kernel(
             const uint key = g < g_count ? float_to_ordered_u32(sc) : 0u;
             if (g < g_count && key > threshold) {
                 const uint idx = atomic_fetch_add_explicit(&gt_count, 1u, memory_order_relaxed);
-                if (idx < gt_slots) top[idx] = {sc, g};
+                if (idx < gt_slots) top[idx] = {key, g};
             }
             if (eq_taken < need_eq) {
                 const uint is_eq = (g < g_count && key == threshold) ? 1u : 0u;
                 const uint incl = tg_prefix_inclusive_sum(is_eq, sg_totals, sg, lane);
                 if (is_eq != 0u) {
                     const uint rank = eq_taken + incl - 1u;
-                    if (rank < need_eq) top[gt_slots + rank] = {sc, g};
+                    if (rank < need_eq) top[gt_slots + rank] = {key, g};
                 }
                 if (tid == group_threads - 1) tg_chunk_eq = incl;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1207,7 +1206,7 @@ kernel void qsa_indexer_topk_fast_kernel(
 
     // Pad unused slots [take..511] before 512-element parallel Bitonic Sort.
     for (uint i = take + tid; i < max_topk_groups; i += group_threads) {
-        top[i] = {-INFINITY, ~0u};
+        top[i] = {0u, ~0u};
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1473,36 +1472,37 @@ kernel void qsa_sparse_attn_flash_kernel(
     }
 }
 
-// Split-KV FlashDecoding combine + output sigmoid gate (P2.4).
-// Merges P partitions from qsa_sparse_attn_flash_kernel, applies * sigmoid(gate),
-// and writes FP16 [B, 16, 256] (= [B, 4096]) directly for half-input o_proj + HC inject.
-//
-// Grid:        {16, B}   (16 Q heads x B)
-// Threadgroup: {256}     (1 thread per head_dim element)
-//
-// Buffer ABI:
-//   0: constant DecodeStepState& step  (uses head_dim=256)
-//   1: device const float* partial_o   [B, 16, P, 256] FP32
-//   2: device const float2* partial_ml [B, 16, P] float2
-//   3: device const half* gate         [B, 16, 256] FP16 (unactivated gate logits)
-//   4: device half* out_half           [B, 16, 256] FP16 out ([B, 4096])
-//   5: constant uint& num_partitions   P (must match grid.y of qsa_sparse_attn_flash_kernel)
-kernel void qsa_sparse_attn_combine_kernel(
-    constant DecodeStepState& step [[buffer(0)]],
-    device const float* partial_o [[buffer(1)]],
-    device const float2* partial_ml [[buffer(2)]],
-    device const half* gate [[buffer(3)]],
-    device half* out_half [[buffer(4)]],
-    constant uint& num_partitions [[buffer(5)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    constexpr uint q_heads = 16;
-    const uint d = step.head_dim;
-    const uint q_head = group.x, batch = group.y;
-    if (q_head >= q_heads || tid >= d || num_partitions == 0) return;
-
-    const ulong head_idx = ulong(batch) * q_heads + q_head;
+// Eight splits, D=256: each SIMD loads the partition metadata once and each
+// lane merges four adjacent output elements. Keep the original FMA order for
+// both the normalizer and the output, including the empty-partition case.
+inline void qsa_merge_partitions(device const float* partial_o, device const float2* partial_ml,
+                                 device const half* gate, device half* out_half, ulong head_idx,
+                                 uint d, uint num_partitions, uint tid, uint lane) {
     const ulong part_base = head_idx * num_partitions;
+    if (num_partitions == 8 && d == 256) {
+        if (tid >= 64) return;
+        const float2 ml = lane < 8 ? partial_ml[part_base + lane] : float2(-INFINITY, 0.0f);
+        const float global_m = simd_max(ml.y > 0.0f ? ml.x : -INFINITY);
+        const float scale = ml.y > 0.0f && global_m > -INFINITY ? exp(ml.x - global_m) : 0.0f;
+        device const float4* partial = reinterpret_cast<device const float4*>(partial_o) + part_base * 64;
+        float global_l = 0.0f;
+        float4 acc = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint p = 0; p < 8; ++p) {
+            const float mass = simd_shuffle(ml.y, p);
+            const float weight = simd_shuffle(scale, p);
+            if (mass > 0.0f) {
+                global_l = fma(mass, weight, global_l);
+                acc = fma(partial[p * 64 + tid], weight, acc);
+            }
+        }
+        const ulong off = head_idx * 64 + tid;
+        const float4 g = float4(reinterpret_cast<device const half4*>(gate)[off]);
+        const float4 attended = global_l > 0.0f ? acc / global_l : float4(0.0f);
+        reinterpret_cast<device half4*>(out_half)[off] =
+            half4(attended * float4(sigmoid(g.x), sigmoid(g.y), sigmoid(g.z), sigmoid(g.w)));
+        return;
+    }
 
     float global_m = -INFINITY;
     for (uint p = 0; p < num_partitions; ++p) {
@@ -1526,6 +1526,39 @@ kernel void qsa_sparse_attn_combine_kernel(
     const ulong out_off = head_idx * d + tid;
     const float attended = global_l > 0.0f ? acc / global_l : 0.0f;
     out_half[out_off] = half(attended * sigmoid(float(gate[out_off])));
+}
+
+// Split-KV FlashDecoding combine + output sigmoid gate (P2.4).
+// Merges P partitions from qsa_sparse_attn_flash_kernel, applies * sigmoid(gate),
+// and writes FP16 [B, 16, 256] (= [B, 4096]) directly for half-input o_proj + HC inject.
+//
+// Grid:        {16, B}   (16 Q heads x B)
+// Threadgroup: {64} for P=8 and D=256, otherwise one thread per head_dim element
+//
+// Buffer ABI:
+//   0: constant DecodeStepState& step  (uses head_dim=256)
+//   1: device const float* partial_o   [B, 16, P, 256] FP32
+//   2: device const float2* partial_ml [B, 16, P] float2
+//   3: device const half* gate         [B, 16, 256] FP16 (unactivated gate logits)
+//   4: device half* out_half           [B, 16, 256] FP16 out ([B, 4096])
+//   5: constant uint& num_partitions   P (must match grid.y of qsa_sparse_attn_flash_kernel)
+kernel void qsa_sparse_attn_combine_kernel(
+    constant DecodeStepState& step [[buffer(0)]],
+    device const float* partial_o [[buffer(1)]],
+    device const float2* partial_ml [[buffer(2)]],
+    device const half* gate [[buffer(3)]],
+    device half* out_half [[buffer(4)]],
+    constant uint& num_partitions [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint q_heads = 16;
+    const uint d = step.head_dim;
+    const uint q_head = group.x, batch = group.y;
+    if (q_head >= q_heads || tid >= d || num_partitions == 0) return;
+
+    const ulong head_idx = ulong(batch) * q_heads + q_head;
+    qsa_merge_partitions(partial_o, partial_ml, gate, out_half, head_idx, d, num_partitions, tid, lane);
 }
 
 // ============================================================================
@@ -2386,6 +2419,8 @@ kernel void qsa_indexer_topk_batch_kernel(
         prefix_mask |= (0xffu << shift);
         remaining = tg_next_remaining;
         bucket_count = tg_bucket_count;
+        // Every member of this prefix qualifies. Lower radix digits cannot change membership.
+        if (bucket_count == remaining) break;
     }
 
     const uint threshold = prefix;
@@ -2401,9 +2436,10 @@ kernel void qsa_indexer_topk_batch_kernel(
     if (bucket_count == need_eq) {
         for (uint g = tid; g < g_count; g += group_threads) {
             const float sc = s[g];
-            if (float_to_ordered_u32(sc) >= threshold) {
+            const uint key = float_to_ordered_u32(sc);
+            if (key >= threshold) {
                 const uint idx = atomic_fetch_add_explicit(&gt_count, 1u, memory_order_relaxed);
-                if (idx < take) top[idx] = {sc, g};
+                if (idx < take) top[idx] = {key, g};
             }
         }
     } else {
@@ -2414,14 +2450,14 @@ kernel void qsa_indexer_topk_batch_kernel(
             const uint key = g < g_count ? float_to_ordered_u32(sc) : 0u;
             if (g < g_count && key > threshold) {
                 const uint idx = atomic_fetch_add_explicit(&gt_count, 1u, memory_order_relaxed);
-                if (idx < gt_slots) top[idx] = {sc, g};
+                if (idx < gt_slots) top[idx] = {key, g};
             }
             if (eq_taken < need_eq) {
                 const uint is_eq = (g < g_count && key == threshold) ? 1u : 0u;
                 const uint incl = tg_prefix_inclusive_sum(is_eq, sg_totals, sg, lane);
                 if (is_eq != 0u) {
                     const uint rank = eq_taken + incl - 1u;
-                    if (rank < need_eq) top[gt_slots + rank] = {sc, g};
+                    if (rank < need_eq) top[gt_slots + rank] = {key, g};
                 }
                 if (tid == group_threads - 1u) tg_chunk_eq = incl;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2432,7 +2468,7 @@ kernel void qsa_indexer_topk_batch_kernel(
     }
 
     for (uint i = take + tid; i < max_topk_groups; i += group_threads) {
-        top[i] = {-INFINITY, ~0u};
+        top[i] = {0u, ~0u};
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2703,7 +2739,7 @@ kernel void qsa_sparse_attn_flash_batch_kernel(
 // linear_q4_g64_half_hc_inject_sq_batch_kernel.
 //
 // Grid:        {16, M, B}  ({16, M, 1} or {16, M} for B=1; group.x = q_head, group.y = m, group.z = batch)
-// Threadgroup: {256}       (1 thread per head_dim element)
+// Threadgroup: {64} for P=8 and D=256, otherwise one thread per head_dim element
 //
 // Buffer ABI:
 //   0: constant DecodeStepState& step  (query_tokens=M, head_dim=256)
@@ -2720,7 +2756,8 @@ kernel void qsa_sparse_attn_combine_batch_kernel(
     device half* out_half [[buffer(4)]],
     constant uint& num_partitions [[buffer(5)]],
     uint3 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint q_heads = 16;
     const uint d = step.head_dim;
     const uint M = step.query_tokens;
@@ -2729,30 +2766,7 @@ kernel void qsa_sparse_attn_combine_batch_kernel(
 
     const ulong row = ulong(batch) * M + m;
     const ulong head_idx = row * q_heads + q_head;
-    const ulong part_base = head_idx * num_partitions;
-
-    float global_m = -INFINITY;
-    for (uint p = 0; p < num_partitions; ++p) {
-        const float2 ml = partial_ml[part_base + p];
-        if (ml.y > 0.0f) global_m = max(global_m, ml.x);
-    }
-
-    float global_l = 0.0f;
-    float acc = 0.0f;
-    if (global_m > -INFINITY) {
-        for (uint p = 0; p < num_partitions; ++p) {
-            const float2 ml = partial_ml[part_base + p];
-            if (ml.y > 0.0f) {
-                const float scale = exp(ml.x - global_m);
-                global_l = fma(ml.y, scale, global_l);
-                acc = fma(partial_o[(part_base + p) * d + tid], scale, acc);
-            }
-        }
-    }
-
-    const ulong out_off = head_idx * d + tid;
-    const float attended = global_l > 0.0f ? acc / global_l : 0.0f;
-    out_half[out_off] = half(attended * sigmoid(float(gate[out_off])));
+    qsa_merge_partitions(partial_o, partial_ml, gate, out_half, head_idx, d, num_partitions, tid, lane);
 }
 
 // ============================================================================
@@ -3888,8 +3902,10 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
     const bool v_aligned4 = ((head_bytes & 3u) == 0u) && ((reinterpret_cast<ulong>(v_base) & 3ul) == 0ul);
     const bool full_d256 = (d == 256u) && k_aligned4 && v_aligned4;
 
-    alignas(16) threadgroup float4 q_even[q_per_tg][32];
-    alignas(16) threadgroup float4 q_odd[q_per_tg][32];
+    // Reuse the query cache for even-nibble partials after the last score barrier.
+    alignas(16) threadgroup float4 q_scratch[simds][32];
+    auto q_even = q_scratch;
+    auto q_odd = q_scratch + q_per_tg;
     for (uint i = tid; i < q_per_tg * d8; i += group_threads) {
         const uint qh = i / d8, w = i % d8;
         auto qp = reinterpret_cast<device const half4*>(query + (ulong(row) * q_heads + q_base + qh) * d);
@@ -4043,25 +4059,21 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
         }
     }
 
-    alignas(16) threadgroup float4 red[simds][32];
+    alignas(16) threadgroup float4 odd_partial[simds][32];
+    const auto sum_simds = [&](threadgroup const float4 (*v)[32]) {
+        return ((v[0][lane] + v[1][lane]) + (v[2][lane] + v[3][lane])) +
+               ((v[4][lane] + v[5][lane]) + (v[6][lane] + v[7][lane]));
+    };
     for (uint qh = 0; qh < q_per_tg; ++qh) {
         const ulong pid = (ulong(row) * q_heads + q_base + qh) * num_parts + part;
         auto out4 = reinterpret_cast<device float4*>(partial_o + pid * d);
 
-        red[sg][lane] = acc_e[qh];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float4 sum_e = float4(0.0f);
-        if (sg == 0 && lane < d8) {
-            sum_e = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane])) +
-                    ((red[4][lane] + red[5][lane]) + (red[6][lane] + red[7][lane]));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        red[sg][lane] = acc_o[qh];
+        q_scratch[sg][lane] = acc_e[qh];
+        odd_partial[sg][lane] = acc_o[qh];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0 && lane < d8) {
-            const float4 sum_o = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane])) +
-                                 ((red[4][lane] + red[5][lane]) + (red[6][lane] + red[7][lane]));
+            const float4 sum_e = sum_simds(q_scratch);
+            const float4 sum_o = sum_simds(odd_partial);
             out4[2u * lane]      = float4(sum_e.x, sum_o.x, sum_e.z, sum_o.z);
             out4[2u * lane + 1u] = float4(sum_e.y, sum_o.y, sum_e.w, sum_o.w);
         }
@@ -4463,11 +4475,11 @@ kernel void qsa_sparse_attn_q4kv_prefill_gqa_kernel(
 // streams Q4_0 K/V in Bc = 32 tiles (32x LESS KV DRAM reads & Q4_0 dequant work!), skips the entire
 // upper causal triangle, and runs all Q@K^T and P@V matmuls on M5 MPP Neural Accelerators!
 //
-// Identical 7-buffer ABI to qsa_sparse_attn_q4kv_prefill_kernel (buffer 5 `selected` unused; bind dummy).
-// Requires head_dim == 256 and query_heads / kv_heads <= 8 (exact fit for Qwen4: 16Q / 2KV, D=256).
-//
-// Grid:        {kv_heads, ceil_div(query_len, 4), batch_size}   ({2, ceil_div(T, 4), B} for Qwen4)
-// Threadgroup: {128} (EXACTLY 4 SIMDs/TG = execution_simdgroups<4>)
+// A single Z group per batch writes gated FP16 output. Parallel verification also splits
+// the KV sequence into whole 32-position tiles across Z groups, returning unnormalized
+// FP32 output and online softmax statistics for qsa_sparse_attn_combine_batch_kernel.
+// Grid: {kv_heads, ceil_div(query_len, 4), batch_size * partitions}, TG: 128.
+// Requires head_dim == 256 and at most eight query heads per KV head.
 //
 // Buffer ABI:
 //   0: constant QSAParams& p        (batch_size, query_len, kv_len>=query_len, kv_capacity, query_heads, kv_heads, head_dim=256, softmax_scale)
@@ -4475,23 +4487,26 @@ kernel void qsa_sparse_attn_q4kv_prefill_gqa_kernel(
 //   2: device const half* gate      [B, Q, query_heads, 256] FP16 (unactivated)
 //   3: device const uchar* key      [B, kv_capacity, kv_heads, 144] Q4_0
 //   4: device const uchar* value    [B, kv_capacity, kv_heads, 144] Q4_0
-//   5: device const int* selected   unused (bind dummy)
-//   6: device half* out             [B, Q, query_heads, 256] FP16 gated attention out
+//   5: device float2* partial_ml    [B, Q, heads, P] max and sum, unused for P=1
+//   6: device half* out             gated [B, Q, heads, D] for P=1, or FP32 [B, Q, heads, P, D]
 kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
     constant QSAParams& p [[buffer(0)]],
     device const half* query [[buffer(1)]],
     device const half* gate [[buffer(2)]],
     device const uchar* key [[buffer(3)]],
     device const uchar* value [[buffer(4)]],
-    device const int* selected [[buffer(5)]],
+    device float2* partial_ml [[buffer(5)]],
     device half* out [[buffer(6)]],
     uint3 group [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_count [[simdgroups_per_threadgroup]]) {
-    (void)selected;
-    const uint kv_head = group.x, q_tok0 = group.y * 4u, batch = group.z;
+    if (!p.batch_size || grid.z % p.batch_size) return;
+    const uint parts = grid.z / p.batch_size;
+    const uint part = group.z % parts, batch = group.z / parts;
+    const uint kv_head = group.x, q_tok0 = group.y * 4u;
     if (kv_head >= p.kv_heads || q_tok0 >= p.query_len || batch >= p.batch_size ||
         p.head_dim != 256u || p.kv_heads == 0u || p.query_heads % p.kv_heads != 0u ||
         p.query_heads / p.kv_heads > 8u || p.query_len > p.kv_len || p.kv_len > p.kv_capacity ||
@@ -4503,7 +4518,10 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
     const ulong kv_stride_bytes = ulong(p.kv_heads) * head_bytes;
     const uint kv_prefix = p.kv_len - p.query_len;
     const uint last_q_tok = min(q_tok0 + 3u, p.query_len - 1u);
-    const uint tg_kv_end = min(p.kv_len, kv_prefix + last_q_tok + 1u);
+    const uint causal_end = min(p.kv_len, kv_prefix + last_q_tok + 1u);
+    const uint tiles = (causal_end + 31u) / 32u;
+    const uint first = ((part * tiles) / parts) * 32u;
+    const uint tg_kv_end = min(causal_end, (((part + 1u) * tiles) / parts) * 32u);
 
     device const uchar* k_base = key + (ulong(batch) * p.kv_capacity * p.kv_heads + kv_head) * head_bytes;
     device const uchar* v_base = value + (ulong(batch) * p.kv_capacity * p.kv_heads + kv_head) * head_bytes;
@@ -4608,7 +4626,7 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
         }
     };
 
-    for (uint kv0 = 0u; kv0 < tg_kv_end; kv0 += 32u) {
+    for (uint kv0 = first; kv0 < tg_kv_end; kv0 += 32u) {
         // 1. S[32, 32] = Q[32, 256] @ K[32, 256]^T in two 128-dim MPP steps.
         auto s_acc = op_qk.get_destination_cooperative_tensor<decltype(tQ_lo), decltype(tKV), float>();
         #pragma clang loop unroll(full)
@@ -4664,7 +4682,7 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // 3. Rescale O0..O3 in registers.
-        if (kv0 > 0u) {
+        if (kv0 > first) {
             for (auto it = O0.begin(); it != O0.end(); ++it) {
                 *it *= rescale_tg[uint(it.get_multidimensional_index()[1])];
             }
@@ -4697,7 +4715,15 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
     // Reuse KV_tg (8 KiB = 32 * 64 floats) to stage each 64-dim block with coalesced half4 stores.
     if (tid < 32u) {
         const float lv = l_tg[tid];
-        l_tg[tid] = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+        if (parts > 1u) {
+            const uint qt = q_tok0 + tid / 8u, head = tid % 8u;
+            if (qt < p.query_len && head < gqa) {
+                const ulong row = (ulong(batch) * p.query_len + qt) * p.query_heads + kv_head * gqa + head;
+                partial_ml[row * parts + part] = float2(m_tg[tid], lv);
+            }
+        } else {
+            l_tg[tid] = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4714,11 +4740,18 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
             const uint qt = q_tok0 + lt;
             if (qt < p.query_len && lh < gqa) {
                 const ulong q_row = ulong(batch) * p.query_len + qt;
-                const ulong out_off = (q_row * p.query_heads + kv_head * gqa + lh) * 256ul + d_off + oc4 * 4u;
-                const float4 ov = st4[r * 16u + oc4] * l_tg[r];
-                const float4 gv = float4(*reinterpret_cast<device const half4*>(gate + out_off));
-                const float4 sgv = float4(sigmoid(gv.x), sigmoid(gv.y), sigmoid(gv.z), sigmoid(gv.w));
-                *reinterpret_cast<device half4*>(out + out_off) = half4(ov * sgv);
+                const ulong head = q_row * p.query_heads + kv_head * gqa + lh;
+                const uint col = d_off + oc4 * 4u;
+                if (parts > 1u) {
+                    auto partial = reinterpret_cast<device float*>(out) + (head * parts + part) * 256ul + col;
+                    *reinterpret_cast<device float4*>(partial) = st4[r * 16u + oc4];
+                } else {
+                    const ulong out_off = head * 256ul + col;
+                    const float4 ov = st4[r * 16u + oc4] * l_tg[r];
+                    const float4 gv = float4(*reinterpret_cast<device const half4*>(gate + out_off));
+                    const float4 sgv = float4(sigmoid(gv.x), sigmoid(gv.y), sigmoid(gv.z), sigmoid(gv.w));
+                    *reinterpret_cast<device half4*>(out + out_off) = half4(ov * sgv);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

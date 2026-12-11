@@ -1,4 +1,5 @@
 #include "qwen4/config.hpp"
+#include "packer_destination.hpp"
 
 #include <algorithm>
 #include <array>
@@ -305,10 +306,10 @@ private:
 
 class AtomicOutputFile {
 public:
-    explicit AtomicOutputFile(const fs::path& final_path)
-        : final_path_(final_path),
-          tmp_path_(final_path.string() + ".tmp." + std::to_string(getpid())) {
-        if (final_path_.has_parent_path()) fs::create_directories(final_path_.parent_path());
+    explicit AtomicOutputFile(const packer::Destination& destination)
+        : destination_(destination),
+          tmp_path_(destination.path().string() + ".tmp." + std::to_string(getpid())) {
+        if (destination.path().has_parent_path()) fs::create_directories(destination.path().parent_path());
         if ((fd_ = open(tmp_path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666)) < 0)
             io_error("create", tmp_path_);
 #ifdef F_NOCACHE
@@ -345,12 +346,12 @@ public:
         const int fd = fd_;
         fd_ = -1;
         if (close(fd) < 0) io_error("close", tmp_path_);
-        if (rename(tmp_path_.c_str(), final_path_.c_str()) < 0) io_error("rename", final_path_);
+        destination_.publish(tmp_path_);
         committed_ = true;
     }
 
 private:
-    fs::path final_path_;
+    const packer::Destination& destination_;
     fs::path tmp_path_;
     int fd_ = -1;
     bool committed_ = false;
@@ -819,14 +820,15 @@ void pack_q4_g64_job(const char* src, const MtpJob& job, const AtomicOutputFile&
         if (err) std::rethrow_exception(err);
 }
 
-void pack_q4_g128_expert_job(const char* src, const MtpJob& job, const AtomicOutputFile& out,
-                             bool interleave_gate_up, unsigned max_threads) {
+template<auto quantize_row>
+void pack_expert_job(const char* src, const MtpJob& job, const AtomicOutputFile& out,
+                     bool interleave_gate_up, unsigned max_threads) {
     if (job.shape.size() != 3) fail("expected 3D expert tensor: " + job.name);
     const U64 experts = job.shape[0];
     const U64 rows = job.shape[1];
     const U64 k = job.shape[2];
     const U64 src_row_bytes = k * 2;
-    const U64 dst_stride = q4_g128_row_bytes(k);
+    const U64 dst_stride = job.bytes() / experts / rows;
     const U64 expert_bytes = rows * dst_stride;
     const bool interleave = job.is_gate_up_expert && interleave_gate_up;
     if (interleave && (rows % 2 != 0)) fail("odd gate_up row count: " + job.name);
@@ -850,80 +852,10 @@ void pack_q4_g128_expert_job(const char* src, const MtpJob& job, const AtomicOut
                         for (U64 i = 0; i < n; ++i) {
                             const char* src_e = src + (e + i) * rows * src_row_bytes;
                             char* dst_e = buf.data() + i * expert_bytes;
-                            if (interleave) {
-                                // Pack [E, I, 2, H]: interleaved (gate[j], up[j]) row pairs per expert.
-                                for (U64 j = 0; j < half_rows; ++j) {
-                                    quantize_bf16_row<q4_g128_elements>(
-                                        src_e + j * src_row_bytes, k, dst_e + (2 * j) * dst_stride, job.name);
-                                    quantize_bf16_row<q4_g128_elements>(
-                                        src_e + (half_rows + j) * src_row_bytes, k,
-                                        dst_e + (2 * j + 1) * dst_stride, job.name);
-                                }
-                            } else {
-                                for (U64 r = 0; r < rows; ++r) {
-                                    quantize_bf16_row<q4_g128_elements>(
-                                        src_e + r * src_row_bytes, k, dst_e + r * dst_stride, job.name);
-                                }
-                            }
-                        }
-                        out.write(job.offset + e * expert_bytes, buf.data(), static_cast<std::size_t>(n * expert_bytes));
-                        e += n;
-                    }
-                } catch (...) {
-                    errors[static_cast<std::size_t>(t)] = std::current_exception();
-                }
-            });
-        }
-    }
-    for (const auto& err : errors)
-        if (err) std::rethrow_exception(err);
-}
-
-void pack_q2_g64_expert_job(const char* src, const MtpJob& job, const AtomicOutputFile& out,
-                            bool interleave_gate_up, unsigned max_threads) {
-    if (job.shape.size() != 3) fail("expected 3D expert tensor: " + job.name);
-    const U64 experts = job.shape[0];
-    const U64 rows = job.shape[1];
-    const U64 k = job.shape[2];
-    const U64 src_row_bytes = k * 2;
-    const U64 dst_stride = q2_g64_row_bytes(k);
-    const U64 expert_bytes = rows * dst_stride;
-    const bool interleave = job.is_gate_up_expert && interleave_gate_up;
-    if (interleave && (rows % 2 != 0)) fail("odd gate_up row count: " + job.name);
-    const U64 half_rows = rows / 2;
-
-    constexpr U64 batch = 4;
-    const U64 threads = std::min<U64>(experts, max_threads);
-    std::vector<std::exception_ptr> errors(static_cast<std::size_t>(threads));
-    {
-        std::vector<std::jthread> workers;
-        workers.reserve(static_cast<std::size_t>(threads));
-        for (U64 t = 0; t < threads; ++t) {
-            workers.emplace_back([&, t] {
-                try {
-                    const U64 e_begin = experts * t / threads;
-                    const U64 e_end = experts * (t + 1) / threads;
-                    if (e_begin >= e_end) return;
-                    std::vector<char> buf(static_cast<std::size_t>(std::min(batch, e_end - e_begin) * expert_bytes));
-                    for (U64 e = e_begin; e < e_end;) {
-                        const U64 n = std::min(batch, e_end - e);
-                        for (U64 i = 0; i < n; ++i) {
-                            const char* src_e = src + (e + i) * rows * src_row_bytes;
-                            char* dst_e = buf.data() + i * expert_bytes;
-                            if (interleave) {
-                                // Pack [E, I, 2, H]: interleaved (gate[j], up[j]) row pairs per expert.
-                                for (U64 j = 0; j < half_rows; ++j) {
-                                    quantize_bf16_row_q2_g64(
-                                        src_e + j * src_row_bytes, k, dst_e + (2 * j) * dst_stride, job.name);
-                                    quantize_bf16_row_q2_g64(
-                                        src_e + (half_rows + j) * src_row_bytes, k,
-                                        dst_e + (2 * j + 1) * dst_stride, job.name);
-                                }
-                            } else {
-                                for (U64 r = 0; r < rows; ++r) {
-                                    quantize_bf16_row_q2_g64(
-                                        src_e + r * src_row_bytes, k, dst_e + r * dst_stride, job.name);
-                                }
+                            for (U64 r = 0; r < rows; ++r) {
+                                // Interleaved destinations alternate gate and up rows from the two source halves.
+                                const U64 input_row = interleave ? r / 2 + (r % 2) * half_rows : r;
+                                quantize_row(src_e + input_row * src_row_bytes, k, dst_e + r * dst_stride, job.name);
                             }
                         }
                         out.write(job.offset + e * expert_bytes, buf.data(), static_cast<std::size_t>(n * expert_bytes));
@@ -945,12 +877,13 @@ void convert(const fs::path& in_safetensors, const fs::path& out_q4m5, bool norm
     const auto t0 = Clock::now();
 
     const InputFile input(in_safetensors);
+    const packer::Destination destination(input.fd, out_q4m5);
     const auto catalog = read_safetensors_catalog(input);
     auto jobs = build_mtp_jobs(catalog, q2_experts);
     const auto manifest = build_manifest(jobs, norm_topk_prob, interleave_gate_up);
 
     const Mapping full_map(input, 0, input.size);
-    AtomicOutputFile out(out_q4m5);
+    AtomicOutputFile out(destination);
     out.write(0, &manifest.header, sizeof(manifest.header));
     out.write(manifest.header.directory_offset, manifest.entries.data(),
               manifest.entries.size() * sizeof(TensorDirectoryEntry));
@@ -969,11 +902,11 @@ void convert(const fs::path& in_safetensors, const fs::path& out_q4m5, bool norm
             q4_g64_bytes += job.bytes();
             break;
         case DType::Q4_G128:
-            pack_q4_g128_expert_job(src, job, out, interleave_gate_up, max_threads);
+            pack_expert_job<quantize_bf16_row<q4_g128_elements>>(src, job, out, interleave_gate_up, max_threads);
             q4_g128_bytes += job.bytes();
             break;
         case DType::Q2_G64:
-            pack_q2_g64_expert_job(src, job, out, interleave_gate_up, max_threads);
+            pack_expert_job<quantize_bf16_row_q2_g64>(src, job, out, interleave_gate_up, max_threads);
             q2_g64_bytes += job.bytes();
             break;
         default: fail("unsupported job dtype: " + job.name);

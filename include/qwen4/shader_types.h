@@ -28,6 +28,7 @@ struct alignas(16) RMSNormParams {
 enum HyperConnFlags : u32 {
     hc_flag_stream_sq_norm = 1u << 0,
     hc_flag_repacked_mix_up = 1u << 1,
+    hc_flag_packed_streams = 1u << 2,
 };
 struct alignas(16) HyperConnParams {
     u32 rows, hidden_size, hc_count, hc_lowrank; // Streams [rows,hc_count,H].
@@ -41,7 +42,7 @@ struct alignas(16) DeltaNetParams {
     u32 num_key_heads, key_head_dim, num_value_heads, value_head_dim;
     u32 chunk_size, conv_state_len, normalize_qk, reserved;
     float rms_eps, l2_eps, query_scale; // Scale = 1/sqrt(key_head_dim).
-    u32 reserved_tail;
+    u32 reserved_tail; // 1 selects the SIMD-matrix path for batched Q4 input projection.
 };
 
 struct alignas(16) QSAParams {

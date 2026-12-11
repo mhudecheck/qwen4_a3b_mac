@@ -1,0 +1,75 @@
+// Real-checkpoint regression for restoring after overlapped DFlash2 projection.
+#include "qwen4/engine.hpp"
+#include <array>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+using namespace qwen4;
+void check(Qwen4Engine& engine) {
+    // Start a chat turn asking for Python code. A seven-token proposal exercises partial rejection.
+    const std::vector<TokenId> prompt{248045, 872, 198, 1984, 264, 1589, 304, 12712, 13, 248046, 198, 248045, 77091, 198};
+    SpeculativeOptions spec;
+    spec.mode = SpeculativeMode::dflash2;
+    spec.parallel_verify = true;
+    spec.draft_tokens = 7;
+    spec.shortlist_size = 0; // Rebuilding the shortlist after restore must not change the comparison.
+    std::vector<TokenId> history = prompt;
+    TokenId input = engine.prefill(prompt).greedy_token;
+    const auto first_input = input;
+
+    const auto advance = [&] {
+        auto step = engine.decode_speculative_step(input, spec);
+        history.push_back(input);
+        history.insert(history.end(), step.tokens.begin(), step.tokens.end() - 1);
+        input = step.tokens.back();
+        return step;
+    };
+    const auto reject_suffix = [&] {
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto step = advance();
+            if (step.accepted_count < step.draft_count) return step.tokens.size();
+        }
+        throw std::runtime_error("Fixture did not encounter a rejected draft suffix");
+    };
+
+    const auto pending = reject_suffix();
+    engine.save_prefix_checkpoint();
+    const auto saved_input = input;
+    auto requested = history;
+    requested.push_back(input); // Request a strict extension of the saved prefix.
+    const auto before = engine.ane_draft_rows();
+    const auto expected = advance();
+    const auto normal_work = engine.ane_draft_rows() - before;
+
+    reject_suffix(); // Leave the scratch buffer populated from a different position.
+    if (engine.restore_prefix_checkpoint(requested) != requested.size() - 1)
+        throw std::runtime_error("Prefix restore failed");
+    const auto after_restore = engine.ane_draft_rows();
+    const auto replay = engine.decode_speculative_step(saved_input, spec);
+    if (replay.tokens != expected.tokens || replay.accepted_count != expected.accepted_count ||
+        replay.draft_count != expected.draft_count)
+        throw std::runtime_error("Restored draft or target decisions changed");
+    // The original step reused its projection. A restored step must regenerate each
+    // saved pending row even when a stale projection would produce the same tokens.
+    if (engine.ane_draft_rows() - after_restore != normal_work + pending)
+        throw std::runtime_error("Restored sequence used stale ANE context");
+    engine.reset_sequence();
+    if (engine.restore_prefix_checkpoint(requested) != 0 || engine.prefill(prompt).greedy_token != first_input)
+        throw std::runtime_error("Sequence reset retained old draft state");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 5) { std::cerr << "usage: test-ane-draft-resume BASE ENGRAM DFLASH2 COREML_MODEL\n"; return 2; }
+    try {
+        qwen4::EngineOptions options;
+        options.max_context_tokens = 256;
+        options.ane_draft_context_model = argv[4];
+        qwen4::Qwen4Engine engine(options);
+        engine.load_checkpoint({argv[1], argv[2], {}, argv[3]});
+        check(engine);
+    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+    std::cout << "DFlash2 rollback, checkpoint replay and sequence reset passed\n";
+}

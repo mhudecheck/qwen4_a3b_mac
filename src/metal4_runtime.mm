@@ -1041,8 +1041,9 @@ BufferHandle Metal4Runtime::allocate_buffer(U64 bytes, const BufferOptions& opti
             break;
         default: fail("invalid buffer storage mode");
         }
-        if (!buffer) fail("cannot allocate " + std::to_string(bytes) + " bytes for buffer '" +
-                          std::string(label) + "' (check available memory and heap space)");
+        if (!buffer)
+            throw BufferAllocationError("Metal 4: cannot allocate " + std::to_string(bytes) + " bytes for buffer '" +
+                                        std::string(label) + "' (check available memory and heap space)");
         if (!label.empty()) buffer.label = ns_text(label);
         std::unique_ptr<HostPageLock> pages;
         if (options.pin_host_pages) pages = std::make_unique<HostPageLock>(buffer.contents, bytes);

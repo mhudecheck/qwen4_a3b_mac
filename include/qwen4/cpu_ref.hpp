@@ -135,6 +135,8 @@ void qsa_attention(In query, In key, In value, Indices selected, SequenceShape s
 void qsa(In hidden, In cos, In sin, const QSAWeights& weights, SequenceShape shape,
          const CompressionMask& mask, QSAState& cache, Out output);
 
+void dequantize_q4_block(const format::Q4Block32& block, Out output);
+
 // Decode one Q3_G64 row into FP32. Supply ceil(output.size()/64) blocks;
 // padding in the final block is ignored.
 void dequantize_q3_g64_row(std::span<const format::Q3Block64> blocks, Out output);
