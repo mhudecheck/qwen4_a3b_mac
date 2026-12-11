@@ -260,6 +260,32 @@ A paired native capture with draft-context overlap recorded both draft widths at
 
 The seven- and fifteen-proposal calls took median wall times of 2.46 and 4.08 ms on the held-out positions. The wider call used an already populated draft KV cache. The replay holds generation positions fixed and uses median target costs from the training split for alternate verifier widths, with zero additional charge to bridge the two verifier calls. The hypothetical single-pass verifier would need to average at most 10.07 ms per cycle after drafting to reach 300 tok/s on these confidence-gated proposals. Pi serves the seven-proposal policy.
 
+#### Single-pass verification of longer drafts
+
+On M5 Pro with the `10895d6` serving weights and configuration, a diagnostic ran both versions of the full-vocabulary target head on 144 positions from the 36-task Kitani coding suite. Each task contributed one position per width. The probe used recorded fifteen-proposal DFlash2 drafts, prioritizing positions where the confidence policy retained enough proposals for the measured width. The engine restored the native state after each shadow pass. All 36 serving responses matched the control in text, decoded length and finish reason, with 25 executable checks passing.
+
+| Target rows including anchor | Standard head, median target wall ms | MPP head, median target wall ms | Standard head, perfect-accept tok/s | MPP head, perfect-accept tok/s |
+|---|---:|---:|---:|---:|
+| 8 | 43.65 | 45.18 | 167.2 | 162.0 |
+| 9 | 48.29 | 49.02 | 171.0 | 168.5 |
+| 12 | 59.62 | 58.71 | 188.2 | 190.6 |
+| 16 | 67.28 | 66.23 | 224.6 | 227.5 |
+
+Both heads selected the same argmax at every probed row. The ceilings in the table divide the total rows by the measured target wall time plus the paired replay's wider draft wall time, assuming every proposal matches. They exclude checkpoint save and restore, draft tap updates and partial-prefix replay. Save and restore together took a median 2.77–2.83 ms across the four widths. At sixteen rows, five held-out positions passed the confidence gate for all fifteen proposals. Their MPP head estimate was 187.5 tok/s with the recorded proposals and 223.9 tok/s with perfect acceptance. These timings cover the existing prefill-derived verifier and its two head choices.
+
+A second shadow run lowered the threshold for MPP dense target projections from 32 rows to the probed widths, keeping the standard output head. The run covered 48 positions from the 12 held-out tasks.
+
+| Target rows | Standard dense projections, median target wall ms | MPP dense projections, median target wall ms |
+|---|---:|---:|
+| 8 | 43.84 | 54.87 |
+| 9 | 49.11 | 58.52 |
+| 12 | 59.80 | 65.00 |
+| 16 | 67.37 | 67.11 |
+
+Seven positions changed at least one prediction after the first rejected proposal. The accepted prefix and bonus token agreed at every position. The alternate dense path was slower through twelve rows and improved the sixteen-row median by 0.26 ms. The serving profile uses the existing verifier.
+
+#### Draft fitting and acceptance
+
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
 
 A rank-eight correction folded into the draft selector's existing FP16 projection improved the first held-out sample by two accepted tokens. On 33 fully disjoint held-out windows it lost seven. On 192 further anchor positions, including windows with overlapping label ranges, it improved by one. The trials kept the learned weights and scale fixed.

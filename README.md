@@ -10,16 +10,14 @@ By default, draft acceptance uses the canonical single-token target (`verifier=g
 
 ### Current native Kitani profile on the M5 Pro
 
-Measured on an M5 Pro with 24 GiB unified memory using the [Pi coding profile](#kitani-qwen4-35b-a3b-uncensored), Q4 KV and a configured capacity of 262,144 tokens. Decode rates exclude prefill and include drafting, verification and rollback.
+Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4 KV and a configured capacity of 262,144 tokens. Decode rates exclude prefill and include drafting, verification and rollback. [Pi coding profile](#kitani-qwen4-35b-a3b-uncensored)
 
-| Workload | Before Neural Engine overlap | Current profile | Current executable checks |
+| Workload | Before sparse attention update | Current profile | Executable checks |
 |---|---:|---:|---:|
-| 36 fresh coding tasks in Python, JavaScript and SQLite | 159.8 tok/s | **162.3 tok/s** | 25/36 passed on both profiles |
-| Three fresh coding tasks in the live suite | 151.6–152.2 tok/s | **157.4 tok/s** | 3/3 passed |
-| Tokenizer edit with prompt copying | 330.5–338.9 tok/s | **344.0 tok/s** | 1/1 passed |
-| Cold prefill on a 23,559-token coding prompt | 999.5 tok/s | **1,009.5 tok/s** | The interval solution passed and both Neural Engine paths ran |
+| 36 short coding tasks in Python, JavaScript and SQLite | 163.8 tok/s | **164.0 tok/s** | 25/36 passed in both runs |
+| Six cold coding prompts from 3,431 to 23,559 tokens | 142.3 tok/s | **145.9 tok/s** | 6/6 passed in both runs |
 
-The 36-task comparison ran each task once per profile. The previous live-suite numbers come from two rounds and the current numbers come from one. The current engine passed all 92 native verification cases. [Detailed results](docs/BENCHMARKS.md#overlapping-draft-context-with-target-verification)
+Each task ran once per profile. All 36 short responses matched in text, decoded length and finish reason. Both Neural Engine paths ran on the longest prompt. The serving build passed 94 native checks and 40 Python tests. An earlier tokenizer edit with prompt copying reached 344.0 tok/s. [Sparse attention results](docs/BENCHMARKS.md#m5-attention-during-verification) · [Prompt-copy results](docs/BENCHMARKS.md#overlapping-draft-context-with-target-verification)
 
 ### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 
