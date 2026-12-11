@@ -241,6 +241,21 @@ All 36 responses matched in text, token counts and finish reason. The median pai
 
 After the request-boundary restart, the 23,559-token interval-merging prompt returned the same passing 637-token response at 140.66 decode tok/s. The worker recorded 23,552 Engram rows and 2,886 draft-context rows on the Neural Engine.
 
+#### Sharing short Q4 cache loads across query rows
+
+An isolated Metal trial reused packed key and value loads for two adjacent query rows when both used the same split. The 128-thread group kept the existing eight logical partitions and produced bit-identical partial outputs, softmax metadata and merged FP16 outputs on all 50 fixtures. The timed region covered attention and merge. Starting context lengths ranged from zero to 120 tokens, with up to eight verifier rows.
+
+| Verifier rows | Median paired GPU time reduction |
+|---:|---:|
+| 2 | −11.13% |
+| 3 | 5.47% |
+| 4 | 13.28% |
+| 7 | 14.23% |
+| 8 | 7.54% |
+| All fixtures | 8.07% |
+
+The 128-thread version improved 37 of 50 fixtures. A variant sharing both query rows and partitions in the serving 256-thread grid took 28.24% longer by median. These are isolated timings. Pi uses the existing short-attention kernel.
+
 ### Adaptive prompt verification and Pi
 
 A new match in consistent-verifier mode now checks its first eight target rows through the regular native verifier. When the entire segment agrees, the next matching segment can use the wide prompt-copy path. In the ratio-normalization task, the previous flow committed a short prompt copy using prefill arithmetic. The relative RMS difference in the next target input to the language head was 11.06% across the two draft profiles. The first selected token differed 141 positions later.
@@ -681,6 +696,32 @@ The draft-only policy also ran live. Each of the 36 prompts ran once per arm on 
 
 On the 35 token-identical responses, the median paired change was +1.53%, with a 95% task-bootstrap interval from −0.21% to +2.53%. Pi kept the production policy.
 
+#### Choosing verifier widths across complete coding trajectories
+
+The deployed DFlash2 checkpoint scored all 8,415 positions with a known successor in the 36 coding responses. A native forced-token pass populated the draft context ring. Each draft attended only to the earlier positions in that ring. At 1,912 comparable production anchors, the replay matched all seven proposals at 1,280 anchors and the matching-prefix length at 1,692. The timing replay used the live scores at anchors recorded online and the forced-token scores at newly reached anchors. A chosen width determines the next anchor as well as the current verifier cost.
+
+| Full-trajectory replay on twelve held-out tasks | Estimated decode tok/s | Target rows |
+|---|---:|---:|
+| Serving cutoff of 0.40 | 174.60 | 4,024 |
+| Cutoff of 0.45 selected on training tasks | 176.08 | 3,917 |
+| Conditional acceptance model with family-held-out tuning | 175.33 | 3,949 |
+| Always verify all seven proposals | 153.39 | 5,520 |
+| Best timing with advance knowledge of each accepted length | 207.01 | — |
+
+The conditional model used candidate confidence, margin, entropy, position and depth. Target timings used the training medians by width and rollback outcome. The final row optimizes all width choices in hindsight at the existing seven-proposal limit. It measures the remaining opportunity from width selection with these recorded drafts.
+
+| Paired 36-task live run | Cutoff of 0.40 | Cutoff of 0.45 |
+|---|---:|---:|
+| Pooled wall decode tok/s | 176.65 | 177.88 |
+| Passing tok/s | 140.19 | 141.16 |
+| Held-out wall decode tok/s | 173.75 | 175.78 |
+| Target rows issued by the native verifier | 10,432 | 10,160 |
+| Verifier cycles | 1,947 | 1,973 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+All 36 live replies matched in text, token usage and finish reason. The median paired rate increase was 1.29%, with a 95% task-bootstrap interval of +0.14% to +2.03%. Pi uses the 0.45 cutoff. After the restart, the same cold 23,559-token prompt returned its passing 637-token reply at 146.32 decode tok/s. Both Neural Engine paths processed rows and the streaming request returned `READY`.
+
 #### Draft fitting and acceptance
 
 A native shadow run tested whether replacing the first few DFlash2 mask embeddings with draft predictions would improve the remaining proposals. It reran all five draft layers using the same context ring, then scored the suffix through the projected vocabulary and exact Q4 head. The production verifier still decided every emitted token. The shadow worker matched all 36 production responses in text, token usage, and finish reason, with 31 passing checks. Of 1,970 captured draft cycles, 1,831 had 23 forward target labels, including 691 held-out windows. Acceptance below is the length of the matching prefix against those labels. The timings measure each native draft pass and include embedding writes and candidate selection.
@@ -809,6 +850,8 @@ Pi now serves the selected local checkpoint `models/qwen4_a3b_dflash2_q4_coding_
 The score-trained seven-proposal draft was also tested in a 72-request run, alternating the two drafts in the same worker. Both drafts passed the same 31 of 36 checks, and 35 replies matched. The deployed draft ran at 177.54 pooled decode tok/s and 141.08 passing tok/s. The score-trained draft measured 175.23 and 139.06 respectively. Pi kept the checkpoint trained on emitted tokens.
 
 The local offsets are stored in `models/qwen4_a3b_dflash2_q4_coding_affine_offsets.npz`. The [bias packer](../tools/pack_draft_biases.py) folds an offset array for each selected projection into its FP16 bias fields and rebinds the projected-vocabulary checksum. Exporting from the deployed offsets reproduced both deployed files byte for byte.
+
+A four-layer student omitted the third draft layer, which performed best out of the five single-layer omissions on 401 validation windows. A 500-step fit adjusted the remaining Q4 biases using emitted token labels, the full draft's score distribution and its final hidden vector. At the selected checkpoint, matches through the 0.4 confidence cutoff rose from 955 to 1,111 on validation. The five-layer control matched 1,297. On 783 held-out windows, the fitted student matched 1,472 tokens at the cutoff, compared with 1,701 for the five-layer control. These are offline draft estimates from the same catalog and context projections.
 
 #### Direct block prediction from target activations
 
