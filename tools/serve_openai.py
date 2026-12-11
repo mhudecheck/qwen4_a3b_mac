@@ -1286,6 +1286,11 @@ def main():
     # Reserve the port before allocating a second full model. During warmup
     # connections can wait in the listen backlog until the worker is ready.
     server = ThreadingHTTPServer((args.host, args.port), BaseHTTPRequestHandler)
+    serve_on(server, args)
+
+
+def serve_on(server, args):
+    """Serve a pre-bound listener, taking ownership of listener and worker."""
     try:
         backend = EngineBackend(args)
     except BaseException:
