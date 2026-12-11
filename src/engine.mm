@@ -8877,6 +8877,53 @@ void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
+    vr.test("HC batched mix up matches independent rows through a partial second tile", [&](Comparison& check) {
+        Arena mem(rt);
+        Random row_rng{4271001};
+        constexpr std::uint32_t count = 16;
+        const auto streams = upload(mem, floats(row_rng, count * SH, 0.3f));
+        const auto low = upload(mem, floats(row_rng, count * R, 0.1f));
+        const auto norm = half_random(mem, row_rng, SH, 0.05f);
+        const auto up = affine_q4(mem, row_rng, SH, R);
+        const auto weights = mem.take(hc_repacked_up_bytes);
+        repack_hc_mix_up(rt.map_shared(up.buffer).data(), rt.map_shared(weights).data());
+        const auto sq = mem.elements(count * S), next = mem.elements(count * S);
+        const auto ref = mem.elements(count * H), mixed = mem.elements(count * H);
+        const auto row = [](BufferSlice buf, std::uint32_t i, std::uint32_t width) {
+            const auto bytes = width * sizeof(float);
+            return sub_slice(buf, i * bytes, bytes);
+        };
+        HyperConnParams hp{count, H, S, R, rms_norm_eps, 1,
+                           {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
+        {
+            Batch baseline(rt, "HC independent mix up rows");
+            launch(rt, pipes.get<stream_sq_init>(), hp, {S, count}, tg256, groups, {streams, sq});
+            hp.rows = 1;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                launch(rt, pipes.get<hc_q4_up_repacked_batch>(), hp, {H / 16u}, tg256, groups,
+                       {row(streams, i, SH), norm.buffer, row(sq, i, S), row(low, i, R),
+                        weights, row(next, i, S), row(ref, i, H)});
+            }
+            (void)baseline.finish();
+        }
+        for (std::uint32_t rows = 2; rows <= count; ++rows) {
+            hp.rows = rows;
+            std::fill_n(mapped<float>(rt, mixed), count * H, -1.0f);
+            std::fill_n(mapped<float>(rt, next), count * S, -1.0f);
+            Batch batch(rt, "HC mix up row bounds");
+            launch(rt, pipes.get<hc_q4_up_repacked_batch>(), hp, {H / 16u}, tg256, groups,
+                   {streams, norm.buffer, sq, low, weights, next, mixed}, false);
+            (void)batch.finish();
+            const auto* output = mapped<float>(rt, mixed);
+            check.require(std::memcmp(output, mapped<float>(rt, ref), rows * H * sizeof(float)) == 0,
+                          "HC mix up changed a batched row");
+            check.require(std::all_of(output + rows * H, output + count * H, [](float x) { return x == -1.0f; }),
+                          "HC mix up wrote an inactive row");
+            const auto* squares = mapped<float>(rt, next);
+            for (std::uint32_t i = 0; i < count * S; ++i)
+                check.require(squares[i] == (i < rows * S ? 0.0f : -1.0f), "HC mix up cleared the wrong rows");
+        }
+    });
     vr.test("HC packed streams and down row tiles preserve canonical projections", [&](Comparison& check) {
         Arena mem(rt);
         Random tile_rng{20261211};

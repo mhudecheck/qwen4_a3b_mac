@@ -2297,50 +2297,34 @@ inline void hc_mix_up_repacked_batch_chunk_fast(constant HyperConnParams& p,
         }
     }
 
+    // q4_sum broadcasts each dot product to the eight lanes of its stream.
+    // Give each row its own lane for normalization, gating and the four-stream
+    // reduction. Inactive lanes still participate in both SIMD shuffles.
+    static_assert(M > 0 && M <= 8);
+    float2 gate = 0.0f;
     #pragma clang loop unroll(full)
     for (uint m = 0; m < M; ++m) {
-        g0[m] = q4_sum<8>(g0[m]);
-        g1[m] = q4_sum<8>(g1[m]);
+        const float2 v = float2(q4_sum<8>(g0[m]), q4_sum<8>(g1[m]));
+        if (sub == m) gate = v;
     }
-
-    if (sub == 0) {
-        const float inv_h = 1.0f / float(h);
-        const ulong norm_off = ulong(s) * h + col0;
-        const float nw0 = 1.0f + float(hc_norm_w[norm_off]);
-        const float nw1 = has_col1 ? (1.0f + float(hc_norm_w[norm_off + 1u])) : 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint m = 0; m < M; ++m) {
-            const ulong row = ulong(base_row + m);
-            const float sq = stream_sq_in[row * 4ul + s];
-            const float inv_rms_s = Inverse ? sq : rsqrt(sq * inv_h + p.eps);
-            const ulong stream_off = (row * 4ul + s) * h + col0;
-            const float u0 = (streams[stream_off] * inv_rms_s) * nw0;
-            g0[m] = common_sigmoid(g0[m]) * u0;
-            if (has_col1) {
-                const float u1 = (streams[stream_off + 1u] * inv_rms_s) * nw1;
-                g1[m] = common_sigmoid(g1[m]) * u1;
-            } else {
-                g1[m] = 0.0f;
-            }
+    float2 result = 0.0f;
+    if (sub < M) {
+        const uint row = base_row + sub;
+        const float sq = stream_sq_in[ulong(row) * 4ul + s];
+        const float inv = Inverse ? sq : rsqrt(sq * (1.0f / float(h)) + p.eps);
+        const ulong i = ulong(s) * h + col0;
+        device const float* x = streams + ulong(row) * 4ul * h + i;
+        result.x = common_sigmoid(gate.x) * ((x[0] * inv) * (1.0f + float(hc_norm_w[i])));
+        if (has_col1) {
+            result.y = common_sigmoid(gate.y) * ((x[1] * inv) * (1.0f + float(hc_norm_w[i + 1u])));
         }
-    } else {
-        #pragma clang loop unroll(full)
-        for (uint m = 0; m < M; ++m) { g0[m] = 0.0f; g1[m] = 0.0f; }
     }
-    #pragma clang loop unroll(full)
-    for (uint m = 0; m < M; ++m) {
-        g0[m] += simd_shuffle_xor(g0[m], 8);
-        g0[m] += simd_shuffle_xor(g0[m], 16);
-        g1[m] += simd_shuffle_xor(g1[m], 8);
-        g1[m] += simd_shuffle_xor(g1[m], 16);
-    }
-    if (lane == 0) {
-        #pragma clang loop unroll(full)
-        for (uint m = 0; m < M; ++m) {
-            device float* dst = mixed_out + ulong(base_row + m) * h + col0;
-            dst[0] = g0[m] * 0.25f;
-            if (has_col1) dst[1] = g1[m] * 0.25f;
-        }
+    result += simd_shuffle_xor(result, 8u);
+    result += simd_shuffle_xor(result, 16u);
+    if (lane < M) {
+        device float* dst = mixed_out + ulong(base_row + lane) * h + col0;
+        dst[0] = result.x * 0.25f;
+        if (has_col1) dst[1] = result.y * 0.25f;
     }
 }
 
