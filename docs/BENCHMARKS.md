@@ -230,6 +230,20 @@ An FP16 draft ran on the same native Kitani target with a newly exported, checks
 
 Skipping the first proposed token when its draft probability was below 0.5 increased pooled decode throughput on deduplication, interval merging and SQL ranking from 157.7 to 166.3–166.6 tok/s. The interval response shortened from 560 to 287 decoded tokens and passed in both configurations. On twelve tasks the skip policy also failed the connected-components implementation, which passed on the standard profile. The skip policy reached 111.7 passing tok/s across that suite, compared with 124.2 for the standard profile. Pi keeps the original first-token verification policy.
 
+### MTP replacement for short drafts
+
+The native engine recorded Q4 MTP proposals at the same anchors as DFlash2 on 36 synthetic coding tasks. The target continued generating with its existing DFlash2 policy. Across 2,128 recorded cycles, reconstruction matched the serving width and accepted prefix on every cycle. Twelve tasks from six held-out families contributed 854 cycles.
+
+| Replay on held-out anchors | Emitted tokens including target bonuses | Estimated decode tok/s |
+|---|---:|---:|
+| Existing DFlash2 proposals | 3,363 | 155.0 |
+| DFlash2 with MTP first-token reranking | 3,364 | 154.6 |
+| Up to four sequential MTP proposals | 2,611 | 144.5 |
+
+The first-token reranker used MTP scores only when DFlash2's first-token probability was below the threshold selected on training tasks. A native MTP step without its head took a median 0.50 ms wall time. Each of the four sequential proposals, with the shortlist projection, took 0.69–0.71 ms by position median. The DFlash2 draft took a median 2.54 ms on held-out cycles. The replay estimates charge for drafting and use observed target costs by verification width and rejection state. They hold the recorded anchors fixed.
+
+A separate recurrent-state trial fitted one four-by-four map per hidden channel using paired MTP and target streams from passing training tasks. It reduced held-out normalized hidden-state mean squared error from 1.078 to 0.681. The native four-proposal replay accepted 1,680 contiguous proposals with the fitted map, compared with 1,909 without it. With the training-selected confidence cutoff, estimated throughput fell from 144.5 to 138.4 tok/s. Pi uses DFlash2 for fresh generation.
+
 ### MoE arithmetic across verifier widths
 
 A native diagnostic replayed 27 fixed token prefixes from five synthetic coding tasks. At each prefix the verifier consumed the same first two tokens at widths two, four, six and eight. Repeating width two after the other trials produced bit-identical stage captures for both rows. The 54 first-two-row next-token predictions agreed across the tested variants. The first FP32 difference between scalar widths two and eight appeared at layer-zero MoE in 49 of 54 comparisons. Recomputing router scores from the captured inputs showed a different top-eight expert set later in the network for 23 of the 54 rows. At width eight, toggling the matrix DeltaNet projection changed layer-zero attention. Toggling the partitioned MPP QSA path first changed the attention output at layer three on the prefixes where that path was eligible.
