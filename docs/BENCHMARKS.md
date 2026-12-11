@@ -223,6 +223,24 @@ The scalar Q4 verifier also ran with one, four, eight, and sixteen split-KV part
 
 The four-partition variant changed 79 FP16 output values across the nine short fixtures. The largest absolute output difference across all variants was 0.000061. The production verifier keeps eight partitions.
 
+#### Pairing logical attention splits for short contexts
+
+For up to 128 cached and verification tokens, the scalar Q4 verifier now puts two logical partitions in one threadgroup and shares the query loads. Each partition keeps the same key range, score reduction, and weighted-value accumulation order. The Metal dispatch grid and reusable verifier commands stay the same. GPU tests compared every FP32 partial vector, maximum and softmax sum and every merged FP16 value at verifier widths two, three, four, seven and eight. They passed with empty splits and immediately below, at and above the 128-token boundary.
+
+The isolated version that dispatched four physical threadgroups for the eight logical splits reduced median GPU time by 55.5% across 50 short-context fixtures, including the merge. Production uses the existing eight-group dispatch with four groups returning early on short contexts. The fast path was eligible on 418 of 1,970 verifier cycles in a captured coding run.
+
+| Native 36-task coding comparison | Previous Q4 attention path | Paired short splits |
+|---|---:|---:|
+| Pooled wall decode tok/s | 169.00 | 169.89 |
+| Passing tok/s | 134.11 | 134.82 |
+| GPU decode tok/s | 179.05 | 178.82 |
+| Held-out wall decode tok/s | 170.90 | 171.07 |
+| Executable checks passed | 31/36 | 31/36 |
+
+All 36 responses matched in text, token counts and finish reason. The median paired wall-clock gain was 0.43%, with a 95% task-bootstrap interval of 0.28% to 0.58% across one run per arm. The native verification suite passed all 95 checks.
+
+After the request-boundary restart, the 23,559-token interval-merging prompt returned the same passing 637-token response at 140.66 decode tok/s. The worker recorded 23,552 Engram rows and 2,886 draft-context rows on the Neural Engine.
+
 ### Adaptive prompt verification and Pi
 
 At a new matching passage the target verifies at most 32 rows. When every proposal matches and the next passage continues at the same source and output positions, the verifier expands to the configured width. The M5 GPU matrix units compute the output projection on wide batches, with a full-vocabulary argmax for every row. The tokenizer edit returned the same 564 decoded token IDs in a two-run matrix-head comparison with the prior projection.

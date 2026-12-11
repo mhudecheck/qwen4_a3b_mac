@@ -10410,6 +10410,51 @@ void verify_sparse_qsa_mpp(Metal4Runtime& rt, const PipelineCache& pipes, Compar
 }
 
 void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng) {
+    vr.test("Q4 batched QSA pairs short splits with identical partials", [&](Comparison& check) {
+        Arena mem(rt);
+        constexpr std::uint32_t cap = 136, partitions = SpecVerifyPlan::qsa_partitions;
+        auto fixture_rng = rng;
+        const auto state = qsa_state(mem, cap, true);
+        fill_qsa_q4_fixture(rt, state, cap, fixture_rng);
+        const auto query = half_random(mem, fixture_rng, max_spec_m * Q, 0.65f);
+        const auto gate = half_random(mem, fixture_rng, max_spec_m * Q, 0.55f);
+        const auto dummy = mem.take(16, "unused short QSA selection");
+        const auto union_counts = mem.elements<std::uint32_t>(max_spec_m, true);
+        const auto o0 = mem.elements(max_spec_m * Q * partitions);
+        const auto o1 = mem.elements(max_spec_m * Q * partitions);
+        const auto ml0 = mem.elements(max_spec_m * num_attention_heads * partitions * 2);
+        const auto ml1 = mem.elements(max_spec_m * num_attention_heads * partitions * 2);
+        const auto result0 = mem.elements<Half>(max_spec_m * Q);
+        const auto result1 = mem.elements<Half>(max_spec_m * Q);
+        const auto same = [&](BufferSlice a, BufferSlice b, std::size_t size) {
+            return std::memcmp(rt.map_shared(a).data(), rt.map_shared(b).data(), size) == 0;
+        };
+
+        for (const std::uint32_t rows : {2u, 3u, 4u, 7u, 8u}) {
+            for (const std::uint32_t pos : {0u, 7u, 16u, 63u, 128u - rows, 129u - rows}) {
+                const auto step = make_decode_step_state(pos, cap, rows);
+                Batch batch(rt, "Q4 paired short attention parity");
+                // A zero union count selects the full scalar implementation.
+                launch(rt, pipes.get<qsa_verify_sparse_fallback>(), step, {4, partitions, rows}, tg256, groups,
+                       {query.buffer, state.keys, state.values, dummy, o0, ml0, union_counts}, false);
+                launch(rt, pipes.get<qsa_sparse_flash_batch_q4kv>(), step, {4, partitions, rows}, tg256, groups,
+                       {query.buffer, state.keys, state.values, dummy, o1, ml1});
+                const auto count = constant(rt, partitions);
+                const auto grid = Grid{num_attention_heads, rows, 1};
+                launch(rt, pipes.get<qsa_sparse_combine_batch>(), step, grid, qsa_merge_group(partitions), groups,
+                       {o0, ml0, gate.buffer, result0, count}, false);
+                launch(rt, pipes.get<qsa_sparse_combine_batch>(), step, grid, qsa_merge_group(partitions), groups,
+                       {o1, ml1, gate.buffer, result1, count}, false);
+                (void)batch.finish();
+                const auto location = " at position " + std::to_string(pos) + " with " + std::to_string(rows) + " rows";
+                check.require(same(o0, o1, rows * Q * partitions * sizeof(float)), "partial vectors changed" + location);
+                check.require(same(ml0, ml1, rows * num_attention_heads * partitions * 2 * sizeof(float)),
+                              "partial softmax changed" + location);
+                check.require(same(result0, result1, rows * Q * sizeof(Half)), "merged attention changed" + location);
+            }
+        }
+    });
+
     vr.test("QSA split-KV MPP verifier against scalar causal attention", [&](Comparison& check) {
         Arena mem(rt);
         auto split_rng = rng;

@@ -6,9 +6,9 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 | Check | Result |
 |---|---|
-| Native Metal verification | 94/94 passed on the consistent verifier and projected vocabulary engine. |
+| Native Metal verification | 95/95 passed, including bit-for-bit Q4 attention partials and merged output across the short-context boundary. |
 | Python unit tests | 38 passed and two NumPy-dependent tests skipped in the default environment. |
-| Native fresh coding | 31/36 passed, including 9/12 held-out tasks. Pooled decode reached 170.11 tok/s and passing throughput reached 135.00 tok/s. |
+| Native fresh coding | 31/36 passed, including 9/12 held-out tasks. The paired short attention run reached 169.89 pooled decode tok/s and 134.82 passing tok/s. |
 | Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
 | Native reasoning guard and retry | Guard unit test and Pi streaming smoke passed. Live retry preserved the requested integer, JSON, SQL and tool call in the successful cases. The tool call needed a larger output cap in this test. |
 | Two-pass longer drafts | The native shadow worker matched all 36 production responses. Proposal acceptance and the timing replay favored the seven-proposal production path. |

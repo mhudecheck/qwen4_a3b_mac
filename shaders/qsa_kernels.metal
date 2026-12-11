@@ -4180,6 +4180,144 @@ inline void qsa_sparse_attn_flash_batch_q4kv(
     }
 }
 
+struct QsaShortScratch {
+    alignas(16) float4 query[simds][32];
+    alignas(16) float4 odd_partial[simds][32];
+    float scores[2][4][16];
+};
+
+// Each half-threadgroup computes one of the existing eight logical partitions.
+// At most sixteen positions are present per partition. The absent four SIMDs
+// contribute zeros in the same FP32 reduction tree as the full kernel.
+inline void qsa_sparse_attn_short_q4kv(
+    threadgroup QsaShortScratch& scratch,
+    constant DecodeStepState& step, device const half* query, device const uchar* key_cache,
+    device const uchar* value_cache, device float* partial_o, device float2* partial_ml,
+    uint3 group, uint tid, uint sg, uint lane) {
+    constexpr uint heads = 16, q_per_group = 4, d = 256, parts = 8;
+    constexpr uint head_bytes = 144, kv_heads = 2, packed_bytes = 128;
+    const uint m = group.z;
+    const uint kv_len = step.pos + m + 1u;
+    const uint part_pair = sg >> 2, local_simd = sg & 3u;
+    const uint part = 2u * group.y + part_pair;
+    const uint chunk = (kv_len + parts - 1u) / parts;
+    const uint begin = part * chunk;
+    const uint end = min(begin + chunk, kv_len);
+    const uint q_base = group.x * q_per_group;
+    const uint kv_head = group.x / 2u;
+    device const uchar* k_base = key_cache + kv_head * head_bytes;
+    device const uchar* v_base = value_cache + kv_head * head_bytes;
+
+    auto q_even = scratch.query;
+    auto q_odd = scratch.query + q_per_group;
+    if (tid < q_per_group * 32u) {
+        const uint qh = tid >> 5, w = tid & 31u;
+        auto qp = reinterpret_cast<device const half4*>(query + (ulong(m) * heads + q_base + qh) * d);
+        const float4 q0 = float4(qp[2u * w]) * step.softmax_scale;
+        const float4 q1 = float4(qp[2u * w + 1u]) * step.softmax_scale;
+        q_even[qh][w] = float4(q0.x, q1.x, q0.z, q1.z);
+        q_odd[qh][w] = float4(q0.y, q1.y, q0.w, q1.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint g_idx = lane >> 2;
+    bool live[q_per_group];
+    uint kw[q_per_group];
+    half kscale[q_per_group];
+    #pragma clang loop unroll(full)
+    for (uint u = 0; u < q_per_group; ++u) {
+        const uint pos = begin + local_simd * 4u + u;
+        live[u] = pos < end;
+        if (live[u]) {
+            const auto k = k_base + ulong(pos) * (kv_heads * head_bytes);
+            kw[u] = reinterpret_cast<device const uint*>(k)[lane];
+            kscale[u] = reinterpret_cast<device const half*>(k + packed_bytes)[g_idx];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint u = 0; u < q_per_group; ++u) {
+        if (live[u]) {
+            const uint word = kw[u];
+            const uint lower = word >> 8;
+            const float4 ke = float4(qsa_q4_even_centered_u8(word, lower));
+            const float4 ko = float4(qsa_q4_odd_centered_u8(word, lower));
+            const float scale = float(kscale[u]);
+            #pragma clang loop unroll(full)
+            for (uint qh = 0; qh < q_per_group; ++qh) {
+                const float dp = (dot(q_even[qh][lane], ke) + dot(q_odd[qh][lane], ko)) * scale;
+                const float value = simd_sum(dp);
+                if (lane == 0) scratch.scores[part_pair][qh][local_simd * 4u + u] = value;
+            }
+        } else if (lane == 0) {
+            #pragma clang loop unroll(full)
+            for (uint qh = 0; qh < q_per_group; ++qh)
+                scratch.scores[part_pair][qh][local_simd * 4u + u] = -INFINITY;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 acc_e[q_per_group], acc_o[q_per_group];
+    float weight[q_per_group], maxima[q_per_group], sums[q_per_group];
+    #pragma clang loop unroll(full)
+    for (uint qh = 0; qh < q_per_group; ++qh) {
+        const float s = lane < 16u ? scratch.scores[part_pair][qh][lane] : -INFINITY;
+        const float tile_max = simd_max(s);
+        const bool active = tile_max > -INFINITY;
+        maxima[qh] = active ? tile_max : -INFINITY;
+        weight[qh] = active && s > -INFINITY ? exp(s - tile_max) : 0.0f;
+        sums[qh] = simd_sum(weight[qh]);
+        acc_e[qh] = float4(0.0f);
+        acc_o[qh] = float4(0.0f);
+    }
+
+    uint vw[q_per_group];
+    half vscale[q_per_group];
+    #pragma clang loop unroll(full)
+    for (uint u = 0; u < q_per_group; ++u) {
+        const uint pos = begin + local_simd * 4u + u;
+        if (live[u]) {
+            const auto v = v_base + ulong(pos) * (kv_heads * head_bytes);
+            vw[u] = reinterpret_cast<device const uint*>(v)[lane];
+            vscale[u] = reinterpret_cast<device const half*>(v + packed_bytes)[g_idx];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint u = 0; u < q_per_group; ++u) {
+        if (live[u]) {
+            const uint word = vw[u];
+            const uint lower = word >> 8;
+            const float4 ve = float4(qsa_q4_even_centered_u8(word, lower));
+            const float4 vo = float4(qsa_q4_odd_centered_u8(word, lower));
+            #pragma clang loop unroll(full)
+            for (uint qh = 0; qh < q_per_group; ++qh) {
+                const float ws = simd_shuffle(weight[qh], local_simd * 4u + u) * float(vscale[u]);
+                acc_e[qh] = fma(ws, ve, acc_e[qh]);
+                acc_o[qh] = fma(ws, vo, acc_o[qh]);
+            }
+        }
+    }
+
+    const uint first = part_pair * 4u;
+    const auto reduce = [&](threadgroup const float4 (*v)[32]) {
+        return ((v[first][lane] + v[first + 1u][lane]) +
+                (v[first + 2u][lane] + v[first + 3u][lane])) + float4(0.0f);
+    };
+    for (uint qh = 0; qh < q_per_group; ++qh) {
+        const ulong pid = (ulong(m) * heads + q_base + qh) * parts + part;
+        scratch.query[sg][lane] = acc_e[qh];
+        scratch.odd_partial[sg][lane] = acc_o[qh];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (local_simd == 0u) {
+            auto out4 = reinterpret_cast<device float4*>(partial_o + pid * d);
+            const float4 e = reduce(scratch.query), o = reduce(scratch.odd_partial);
+            out4[2u * lane] = float4(e.x, o.x, e.z, o.z);
+            out4[2u * lane + 1u] = float4(e.y, o.y, e.w, o.w);
+            if (lane == 0u) partial_ml[pid] = float2(maxima[qh], sums[qh]);
+        }
+        if (qh + 1u < q_per_group) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
     constant DecodeStepState& step [[buffer(0)]],
     device const half* query [[buffer(1)]],
@@ -4193,9 +4331,24 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup QsaFlashScratch scratch;
-    qsa_sparse_attn_flash_batch_q4kv(scratch, step, query, key_cache, value_cache, selected,
-                                     partial_o, partial_ml, group, num_groups, tid, sg, lane);
+    union Scratch {
+        QsaFlashScratch full;
+        QsaShortScratch short_tile;
+    };
+    threadgroup Scratch scratch;
+    const uint kv_len = step.pos + step.query_tokens;
+    if (step.head_dim == 256u && num_groups.y == 8u && num_groups.z == step.query_tokens &&
+        kv_len <= min(step.kv_capacity, 128u) && kv_len <= step.token_budget &&
+        ((reinterpret_cast<ulong>(key_cache) | reinterpret_cast<ulong>(value_cache)) & 3ul) == 0ul) {
+        // Four groups write eight unchanged logical partitions. The remaining
+        // groups are empty, so short and long contexts can share a verifier ICB.
+        if (group.y < 4u)
+            qsa_sparse_attn_short_q4kv(scratch.short_tile, step, query, key_cache, value_cache,
+                                        partial_o, partial_ml, group, tid, sg, lane);
+    } else {
+        qsa_sparse_attn_flash_batch_q4kv(scratch.full, step, query, key_cache, value_cache, selected,
+                                         partial_o, partial_ml, group, num_groups, tid, sg, lane);
+    }
 }
 
 kernel void qsa_verify_sparse_fallback_kernel(
