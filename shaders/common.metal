@@ -3199,7 +3199,7 @@ struct alignas(16) LmHeadTopKParams {
     float presence_penalty; // flat logit subtraction for seen tokens
     float repeat_penalty;   // multiplicative penalty (> 0) for seen tokens
     uint shortlist_size;    // 0 = full vocab [0..vocab_size); >0 = gather via shortlist_ids
-    uint seen_row_stride;   // 0 = shared mask, otherwise byte stride for each prediction row
+    uint seen_row_bits;     // 0 = any nonzero byte, 1 = bit m for prediction row m
     uint reserved1;
     uint reserved2;
 };
@@ -3310,7 +3310,7 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
     const bool x_aligned = ((reinterpret_cast<ulong>(x_base) | ulong(k * 4u)) & 15ul) == 0ul;
     const bool w_aligned = ((ulong(stride) | reinterpret_cast<ulong>(lm_head_q4_g64)) & 15ul) == 0ul;
     const bool fast_aligned = k >= 1024u && x_aligned && w_aligned;
-    device const uchar* row_seen = token_seen + ulong(min(lane, M - 1u)) * p.seen_row_stride;
+    const uchar seen_mask = p.seen_row_bits ? uchar(1u << lane) : uchar(0xffu);
     const float pres = p.presence_penalty;
     const float rep = p.repeat_penalty;
 
@@ -3342,10 +3342,10 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
                 float v0[M], v1[M], v2[M], v3[M];
                 q4_dot_batch_4row_h<64, M>(ax, w0, stride, k, lane, v0, v1, v2, v3);
                 if (lane < M) {
-                    const uchar s0 = row_seen[col0 + 0u];
-                    const uchar s1 = row_seen[col0 + 1u];
-                    const uchar s2 = row_seen[col0 + 2u];
-                    const uchar s3 = row_seen[col0 + 3u];
+                    const uchar s0 = uchar(token_seen[col0 + 0u] & seen_mask);
+                    const uchar s1 = uchar(token_seen[col0 + 1u] & seen_mask);
+                    const uchar s2 = uchar(token_seen[col0 + 2u] & seen_mask);
+                    const uchar s3 = uchar(token_seen[col0 + 3u] & seen_mask);
                     const float r0 = q4_pick_m<M>(v0, lane);
                     const float r1 = q4_pick_m<M>(v1, lane);
                     const float r2 = q4_pick_m<M>(v2, lane);
@@ -3378,7 +3378,7 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
                         const float r = q4_pick_m<M>(v, lane);
                         if (is_nonfinite_bits(r)) my_nan = 1u;
                         else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
-                                            lm_apply_penalty(r, row_seen[id], pres, rep), id,
+                                            lm_apply_penalty(r, uchar(token_seen[id] & seen_mask), pres, rep), id,
                                             count, min_v, min_id, min_slot, my_nan);
                     }
                 }
@@ -3409,13 +3409,13 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
                 const float r0 = q4_pick_m<M>(v0, lane);
                 if (is_nonfinite_bits(r0)) my_nan = 1u;
                 else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
-                                    lm_apply_penalty(r0, row_seen[id0], pres, rep), id0,
+                                    lm_apply_penalty(r0, uchar(token_seen[id0] & seen_mask), pres, rep), id0,
                                     count, min_v, min_id, min_slot, my_nan);
                 if (has_s1) {
                     const float r1 = q4_pick_m<M>(v1, lane);
                     if (is_nonfinite_bits(r1)) my_nan = 1u;
                     else lm_topk_insert(sg_top_v[sg][lane], sg_top_id[sg][lane], top_k,
-                                        lm_apply_penalty(r1, row_seen[id1], pres, rep), id1,
+                                        lm_apply_penalty(r1, uchar(token_seen[id1] & seen_mask), pres, rep), id1,
                                         count, min_v, min_id, min_slot, my_nan);
                 }
             }
@@ -3485,7 +3485,7 @@ inline void lm_head_topk_penalized_impl(constant LmHeadTopKParams& p,
 //   0: constant LmHeadTopKParams& p
 //   1: device const float* hidden         ([first_row + M, hidden_size], FP32)
 //   2: device const uchar* lm_head_q4_g64 ([vocab_size, q4_g64_row_bytes(hidden_size)])
-//   3: device const uchar* token_seen     (one shared mask or [rows, vocab_size], uint8)
+//   3: device const uchar* token_seen     ([vocab_size], shared or one bit per speculative row)
 //   4: device const uint* shortlist_ids   ([shortlist_size]; unused when shortlist_size==0)
 //   5: device float* partial_vals         ([num_tgs, M, top_k], FP32 sorted desc)
 //   6: device uint* partial_ids           ([num_tgs, M, top_k], uint32 global vocab IDs, ~0u sentinel)

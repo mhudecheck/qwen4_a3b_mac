@@ -291,7 +291,7 @@ struct alignas(16) LmHeadTopKParams {
     std::uint32_t rows, hidden_size, vocab_size, first_row;
     std::uint32_t top_k, num_tgs;
     float presence_penalty, repeat_penalty;
-    std::uint32_t shortlist_size, seen_row_stride, reserved1, reserved2;
+    std::uint32_t shortlist_size, seen_row_bits, reserved1, reserved2;
 };
 static_assert(std::is_trivial_v<LmHeadTopKParams> && std::is_standard_layout_v<LmHeadTopKParams> &&
               alignof(LmHeadTopKParams) == 16 && sizeof(LmHeadTopKParams) == 48);
@@ -486,35 +486,11 @@ struct SamplingTracker {
         return token_seen_buf.buffer.id ? mapped<const std::uint8_t>(rt, token_seen_buf) : nullptr;
     }
 
-    // Row m predicts after drafts[0..m), with the same window as sequential decoding.
-    void write_verify_masks(Metal4Runtime& rt, std::span<const TokenId> drafts, std::uint8_t* rows) const {
-        std::memcpy(rows, seen_ptr(rt), V);
-        std::unordered_map<TokenId, std::uint32_t> updated_counts;
-        const auto count_for = [&](TokenId id) -> std::uint32_t& {
-            return updated_counts.try_emplace(id, counts[id]).first->second;
-        };
-        std::size_t expired = 0;
-        for (std::size_t i = 0; i < drafts.size(); ++i) {
-            auto* next = rows + V;
-            std::memcpy(next, rows, V);
-            const TokenId added = drafts[i];
-            ++count_for(added);
-            next[added] = 1;
-            const auto total = recent.size() + i + 1;
-            while (opts.repeat_last_n && total - expired > opts.repeat_last_n) {
-                const TokenId old = expired < recent.size() ? recent[expired] : drafts[expired - recent.size()];
-                if (--count_for(old) == 0) next[old] = 0;
-                ++expired;
-            }
-            rows = next;
-        }
-    }
-
     void record_token(Metal4Runtime& rt, TokenId tok) {
         if (!opts.active() || tok >= V) return;
         ensure_buffers(rt);
         auto* seen = mapped<std::uint8_t>(rt, token_seen_buf);
-        if (++counts[tok] == 1u) seen[tok] = 1u;
+        if (++counts[tok] == 1u) seen[tok] = UINT8_MAX;
         if (opts.repeat_last_n > 0u) {
             recent.push_back(tok);
             while (recent.size() > opts.repeat_last_n) {
@@ -532,6 +508,48 @@ struct SamplingTracker {
         rng_state += engram::splitmix_gamma;
         const std::uint64_t z = engram::splitmix64(rng_state);
         return static_cast<double>(z >> 11) * 0x1.0p-53;
+    }
+};
+
+// Outside verification, a token is either absent (0) or present in every row (0xff).
+// Bit m describes history after drafts[0..m). Only tokens entering or leaving the
+// window change. The tracker belongs to this sequence and is idle until the GPU
+// finishes. Undo the tentative counts on every exit, including submission errors.
+class VerifySeenMask {
+    SamplingTracker& tracker;
+    const std::span<const TokenId> drafts;
+    std::uint8_t* const seen;
+    std::size_t expired = 0;
+
+    TokenId oldest(std::size_t i) const noexcept {
+        const auto& recent = tracker.recent;
+        return i < recent.size() ? recent[i] : drafts[i - recent.size()];
+    }
+public:
+    VerifySeenMask(SamplingTracker& history, Metal4Runtime& rt, std::span<const TokenId> ids)
+        : tracker(history), drafts(ids), seen(mapped<std::uint8_t>(rt, history.token_seen_buf)) {
+        if (ids.size() >= 8 || std::ranges::any_of(ids, [](TokenId id) { return id >= V; }))
+            throw std::invalid_argument("invalid draft for penalty projection");
+        const auto window = history.opts.repeat_last_n;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const auto future = static_cast<std::uint8_t>(0xffu << (i + 1u));
+            if (++history.counts[ids[i]] == 1) seen[ids[i]] |= future;
+            while (window && history.recent.size() + i + 1 - expired > window) {
+                const auto id = oldest(expired++);
+                if (--history.counts[id] == 0) seen[id] &= ~future;
+            }
+        }
+    }
+    VerifySeenMask(const VerifySeenMask&) = delete;
+    VerifySeenMask& operator=(const VerifySeenMask&) = delete;
+    ~VerifySeenMask() {
+        for (std::size_t i = 0; i < expired; ++i) {
+            const auto id = oldest(i);
+            ++tracker.counts[id];
+            seen[id] = UINT8_MAX;
+        }
+        for (const auto id : drafts)
+            seen[id] = --tracker.counts[id] ? UINT8_MAX : 0;
     }
 };
 
@@ -3194,7 +3212,7 @@ struct SpecVerifyPlan {
     // Lazy Penalized Top-K scratch (allocated only when sampling.active()):
     BufferSlice topk_params{}, topk_partial_vals{}, topk_partial_ids{}, topk_partial_has_nan{};
     BufferSlice topk_out_vals{}, topk_out_ids{}, topk_out_has_nan{};
-    BufferSlice dflash2_taps{}, topk_seen_rows{};
+    BufferSlice dflash2_taps{};
 
     // Layer zero uses DeltaNet and shares its dispatches across QSA layouts.
     static constexpr std::size_t state_banks = 2;
@@ -3208,7 +3226,6 @@ struct SpecVerifyPlan {
     void ensure_topk_buffers() {
         if (topk_params.buffer.id) return;
         topk_params = arena.take(sizeof(LmHeadTopKParams), "Spec LmHeadTopKParams", true);
-        topk_seen_rows = arena.take(std::uint64_t{max_spec_m} * V, "Speculative prefix token masks", true);
         topk_partial_vals = arena.elements(std::uint64_t{topk_groups} * max_spec_m * max_gpu_top_k);
         topk_partial_ids = arena.elements<std::uint32_t>(std::uint64_t{topk_groups} * max_spec_m * max_gpu_top_k);
         topk_partial_has_nan = arena.elements<std::uint32_t>(std::uint64_t{topk_groups} * max_spec_m);
@@ -4717,14 +4734,14 @@ struct Qwen4Engine::Impl {
                     rt.begin_reusable_batch("Qwen4 Spec Batch B Sample (Layers 1..39 + TopK)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
-                                        options.q4_kv_cache, path, dflash2_cache.loaded, plan.topk_seen_rows);
+                                        options.q4_kv_cache, path, dflash2_cache.loaded, sampling.token_seen_buf);
                     slot.batch_b_sample = rt.finish_reusable_batch();
                 }
                 if (need_qsa_topk && !slot.batch_b_long_sample.id) {
                     rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx Sample (Layers 1..39 + TopK)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
-                                        options.q4_kv_cache, path, dflash2_cache.loaded, plan.topk_seen_rows);
+                                        options.q4_kv_cache, path, dflash2_cache.loaded, sampling.token_seen_buf);
                     slot.batch_b_long_sample = rt.finish_reusable_batch();
                 }
             } else {
@@ -6767,17 +6784,18 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     const bool need_qsa_topk = step_st.use_identity_mask == 0;
     const auto bank = s.state_bank;
     const auto t_slot0 = Clock::now();
+    static_assert(max_spec_m <= 8u);
+    std::optional<VerifySeenMask> projected_mask;
     std::uint32_t verify_eff_k = 1u;
     if (do_sample) {
         sampling.ensure_buffers(rt);
         sp.ensure_topk_buffers();
         const bool use_penalties = sampling.opts.presence_penalty != 0.0f || sampling.opts.repeat_penalty != 1.0f;
-        if (use_penalties)
-            sampling.write_verify_masks(rt, drafts, mapped<std::uint8_t>(rt, sp.topk_seen_rows));
+        if (use_penalties) projected_mask.emplace(sampling, rt, drafts);
         verify_eff_k = effective_top_k(sampling.opts);
         *mapped<LmHeadTopKParams>(rt, sp.topk_params) = LmHeadTopKParams{
             M, H, V, 0u, verify_eff_k, SpecVerifyPlan::topk_groups,
-            sampling.opts.presence_penalty, sampling.opts.repeat_penalty, 0u, use_penalties ? V : 0u, 0u, 0u};
+            sampling.opts.presence_penalty, sampling.opts.repeat_penalty, 0u, use_penalties ? 1u : 0u, 0u, 0u};
     }
     const bool early_context = !do_sample && spec.mode == SpeculativeMode::dflash2 && options.runtime.max_in_flight >= 3u &&
         dflash2_plan && s.dflash2_pending_count == 0u && s.dflash2_kv_pos == pos && use_ane_draft_context(1u);
@@ -6854,6 +6872,8 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     double verify_gpu_ms = 0.0;
     if (timing_a.gpu_ms && timing_b.gpu_ms && (!early_context || timing_tail.gpu_ms))
         verify_gpu_ms = *timing_a.gpu_ms + *timing_b.gpu_ms + timing_tail.gpu_ms.value_or(0.0);
+
+    projected_mask.reset();
 
     // 3. Accept against the full-vocabulary batched target (exact rejection sampling when sampling.active()).
     std::uint32_t accepted = 0;
@@ -12048,14 +12068,23 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const auto out_nan = mem.elements<std::uint32_t>(max_m);
 
         std::vector<float> raw_logits(max_m * V_test);
-        cpu_ref::matmul2d(hid_vec, lm_q4_w.ref, raw_logits, max_m, V_test, H, H, H, V_test, false, true);
+        // A serial 2048-term FP32 sum can reverse adjacent logits even with
+        // exactly representable Q4 weights. Round once for the strict rank oracle.
+        for (std::size_t m = 0; m < max_m; ++m) {
+            for (std::size_t v = 0; v < V_test; ++v) {
+                double sum = 0;
+                for (std::size_t i = 0; i < H; ++i)
+                    sum += double(hid_vec[m * H + i]) * lm_q4_w.ref[v * H + i];
+                raw_logits[m * V_test + v] = static_cast<float>(sum);
+            }
+        }
 
         const auto run_and_check = [&](std::uint32_t M, std::uint32_t top_k, float pres, float rep,
                                        std::span<const std::uint32_t> sl_ids, BufferSlice sl_buf,
                                        std::span<const std::uint8_t> row_masks = {}, BufferSlice mask_buf = {}) {
             const std::uint32_t sl_len = static_cast<std::uint32_t>(sl_ids.size());
             const auto mask_stride = row_masks.empty() ? 0u : V_test;
-            const LmHeadTopKParams p{M, H, V_test, 0u, top_k, ntgs, pres, rep, sl_len, mask_stride, 0u, 0u};
+            const LmHeadTopKParams p{M, H, V_test, 0u, top_k, ntgs, pres, rep, sl_len, row_masks.empty() ? 0u : 1u, 0u, 0u};
             {
                 Batch batch(rt, "Part E Penalized Top-K LM Head");
                 launch(rt, pipes.get<lm_topk_penalized_batch>(), p, {ntgs}, tg128, groups,
@@ -12125,21 +12154,36 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             const auto row = std::span(raw_logits).subspan(m * V_test, V_test);
             row_masks[m * V_test + (std::ranges::max_element(row) - row.begin())] = 1u;
         }
-        const auto mask_buf = mem.put(std::span<const std::uint8_t>(row_masks));
+        std::vector<std::uint8_t> packed_mask(V_test);
+        for (std::uint32_t m = 0; m < max_m; ++m)
+            for (std::uint32_t i = 0; i < V_test; ++i)
+                packed_mask[i] |= row_masks[m * V_test + i] << m;
+        const auto mask_buf = mem.put(std::span<const std::uint8_t>(packed_mask));
+        run_and_check(max_m, 20u, 10.0f, 1.0f, sl_vec, sl_buf, row_masks, mask_buf);
         run_and_check(max_m, 1u, 10.0f, 1.0f, {}, dummy_buf, row_masks, mask_buf);
 
         // Compare projected masks to the actual sequential tracker across duplicate tokens and evictions.
-        const std::array<TokenId, 4> draft_ids{5u, 13u, 13u, 17u};
-        std::vector<std::uint8_t> projected((draft_ids.size() + 1u) * V);
-        for (const std::uint32_t window : {0u, 1u, 3u}) {
+        const std::array<TokenId, 7> draft_ids{5u, 13u, 13u, 17u, 3u, 13u, 5u};
+        std::vector<std::uint8_t> projected(V);
+        for (const std::uint32_t window : {0u, 1u, 2u, 3u, 7u, 256u}) {
             SamplingTracker tracker(rt);
             tracker.opts.presence_penalty = 1.0f;
             tracker.opts.repeat_last_n = window;
             for (const TokenId id : {3u, 3u, 5u}) tracker.record_token(rt, id);
-            tracker.write_verify_masks(rt, draft_ids, projected.data());
+            const auto before = tracker.counts;
+            const auto recent = tracker.recent;
+            {
+                VerifySeenMask mask(tracker, rt, draft_ids);
+                std::copy_n(tracker.seen_ptr(rt), V, projected.begin());
+            }
+            check.require(tracker.counts == before && tracker.recent == recent,
+                          "penalty projection changed committed counts or eviction order");
             for (std::size_t m = 0; m <= draft_ids.size(); ++m) {
-                check.require(std::memcmp(projected.data() + m * V, tracker.seen_ptr(rt), V) == 0,
-                              "speculative history differs from sequential history");
+                const auto* seen = tracker.seen_ptr(rt);
+                bool match = true;
+                for (std::size_t id = 0; id < V; ++id)
+                    match &= seen[id] == ((projected[id] & (1u << m)) ? UINT8_MAX : 0u);
+                check.require(match, "speculative history differs from sequential history");
                 if (m < draft_ids.size()) tracker.record_token(rt, draft_ids[m]);
             }
         }
