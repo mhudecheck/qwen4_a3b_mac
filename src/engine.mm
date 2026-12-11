@@ -594,7 +594,33 @@ TokenId sample_from_full_logits(std::span<const float> logits, SamplingTracker& 
     return (sampling.opts.temperature <= 0.0f) ? dist.ids[0] : sample_from_dist(dist, sampling.next_uniform());
 }
 
-void dflash2_cpu_candidate_select_sampled(const Half* pred_cb, const Half* succ_cb,
+// The two selector tables are file-backed. Keep a bounded set of exact rows
+// together in CPU memory so repeated proposals need fewer random file reads.
+class SelectorCodebook {
+    struct Entry {
+        std::uint32_t token = ~0u;
+        std::array<Half, dflash2_selector_rank> values;
+    };
+    const Half* source_ = nullptr;
+    std::vector<Entry> cache_;
+
+public:
+    SelectorCodebook() = default;
+    SelectorCodebook(const Half* source, std::size_t capacity) : source_(source), cache_(capacity) {}
+
+    const Half* row(std::uint32_t token) {
+        const auto* source = source_ + std::size_t{token} * dflash2_selector_rank;
+        if (cache_.empty()) return source;
+        auto& entry = cache_[token % cache_.size()];
+        if (entry.token != token) {
+            std::memcpy(entry.values.data(), source, sizeof(entry.values));
+            entry.token = token;
+        }
+        return entry.values.data();
+    }
+};
+
+void dflash2_cpu_candidate_select_sampled(SelectorCodebook& pred_cb, SelectorCodebook& succ_cb,
                                           const float* proj_h, const float* unary,
                                           const std::uint32_t* cand_ids, std::uint32_t anchor_id,
                                           std::uint32_t k_drafts, const SamplingOptions& opts,
@@ -610,7 +636,7 @@ void dflash2_cpu_candidate_select_sampled(const Half* pred_cb, const Half* succ_
     const bool use_pen = (opts.presence_penalty != 0.0f || opts.repeat_penalty != 1.0f);
 
     for (std::uint32_t pos = 0; pos < k_drafts; ++pos) {
-        const Half* p_row = pred_cb + std::uint64_t{pred} * R;
+        const Half* p_row = pred_cb.row(pred);
         const float* h_row = proj_h + std::uint64_t{pos} * R;
         for (std::uint32_t r = 0; r < R; ++r) query[r] = static_cast<float>(p_row[r]) * h_row[r];
 
@@ -631,7 +657,7 @@ void dflash2_cpu_candidate_select_sampled(const Half* pred_cb, const Half* succ_
                     }
                     u_val = apply_logit_penalty_cpu(u_val, seen, opts.presence_penalty, opts.repeat_penalty);
                 }
-                const Half* s_row = succ_cb + std::uint64_t{cid} * R;
+                const Half* s_row = succ_cb.row(cid);
                 float dot = 0.0f;
                 for (std::uint32_t r = 0; r < R; ++r) dot += query[r] * static_cast<float>(s_row[r]);
                 sc = u_val + dot;
@@ -679,7 +705,7 @@ void dflash2_cpu_candidate_select_sampled(const Half* pred_cb, const Half* succ_
     }
 }
 
-void dflash2_cpu_candidate_select(const Half* pred_cb, const Half* succ_cb,
+void dflash2_cpu_candidate_select(SelectorCodebook& pred_cb, SelectorCodebook& succ_cb,
                                   const float* proj_h, const float* unary,
                                   const std::uint32_t* cand_ids, std::uint32_t anchor_id,
                                   std::uint32_t k_drafts, TokenId* out_path,
@@ -688,7 +714,7 @@ void dflash2_cpu_candidate_select(const Half* pred_cb, const Half* succ_cb,
     std::uint32_t pred = anchor_id;
     float query[R];
     for (std::uint32_t pos = 0; pos < k_drafts; ++pos) {
-        const Half* p_row = pred_cb + std::uint64_t{pred} * R;
+        const Half* p_row = pred_cb.row(pred);
         const float* h_row = proj_h + std::uint64_t{pos} * R;
         for (std::uint32_t r = 0; r < R; ++r) query[r] = static_cast<float>(p_row[r]) * h_row[r];
         float best_sc = -std::numeric_limits<float>::infinity();
@@ -697,7 +723,7 @@ void dflash2_cpu_candidate_select(const Half* pred_cb, const Half* succ_cb,
             const std::uint32_t cid = cand_ids[pos * Top + k];
             float sc = -std::numeric_limits<float>::infinity();
             if (cid < V) {
-                const Half* s_row = succ_cb + std::uint64_t{cid} * R;
+                const Half* s_row = succ_cb.row(cid);
                 float dot = 0.0f;
                 for (std::uint32_t r = 0; r < R; ++r) dot += query[r] * static_cast<float>(s_row[r]);
                 sc = unary[pos * Top + k] + dot;
@@ -2714,8 +2740,7 @@ struct DFlash2Cache {
     };
     WeightSlice fc{}, hidden_norm{}, norm{}, hidden_proj{};
     std::array<Layer, dflash2_num_layers> layers{};
-    const Half* pred_cb_cpu = nullptr;
-    const Half* succ_cb_cpu = nullptr;
+    SelectorCodebook pred_cb_cpu, succ_cb_cpu;
     std::array<float, H> mask_embed{};
     std::uint64_t gpu_prefix_bytes = 0;
     bool is_q4 = false;
@@ -2749,8 +2774,11 @@ struct DFlash2Cache {
             L.up_proj = get(p + "mlp.up_proj.weight");
             L.down_proj = get(p + "mlp.down_proj.weight");
         }
-        pred_cb_cpu = reinterpret_cast<const Half*>(df.address(df.entry("candidate_selector.predecessor_codebook").offset));
-        succ_cb_cpu = reinterpret_cast<const Half*>(df.address(df.entry("candidate_selector.successor_codebook").offset));
+        const auto codebook = [&](std::string_view name, std::size_t rows) {
+            return SelectorCodebook(reinterpret_cast<const Half*>(df.address(df.entry(name).offset)), rows);
+        };
+        pred_cb_cpu = codebook("candidate_selector.predecessor_codebook", 4096);
+        succ_cb_cpu = codebook("candidate_selector.successor_codebook", 16384);
         gpu_prefix_bytes = gpu_prefix;
         is_q4 = q4_flag;
         loaded = true;
@@ -11800,10 +11828,24 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                     const std::uint32_t anchor = 19u;
                     std::array<TokenId, 7> got_path{};
                     std::array<float, 7 * 16> got_scores{};
-                    dflash2_cpu_candidate_select(pred_cb.data(), succ_cb.data(),
+                    SelectorCodebook pred_rows(pred_cb.data(), 4), succ_rows(succ_cb.data(), 16);
+                    for (auto id : {7u, 7u, 23u, 7u}) {
+                        const auto* source = succ_cb.data() + id * dflash2_selector_rank;
+                        check.require(std::memcmp(succ_rows.row(id), source, dflash2_selector_rank * sizeof(Half)) == 0,
+                                      "selector row cache returned the wrong token after a collision");
+                    }
+                    dflash2_cpu_candidate_select(pred_rows, succ_rows,
                                                  mapped<const float>(rt, plan.proj_h),
                                                  unary_v.data(), cand_v.data(), anchor, 7u,
                                                  got_path.data(), got_scores.data());
+                    SelectorCodebook direct_pred(pred_cb.data(), 0), direct_succ(succ_cb.data(), 0);
+                    std::array<TokenId, 7> direct_path{};
+                    std::array<float, 7 * 16> direct_scores{};
+                    dflash2_cpu_candidate_select(direct_pred, direct_succ, mapped<const float>(rt, plan.proj_h),
+                                                 unary_v.data(), cand_v.data(), anchor, 7u,
+                                                 direct_path.data(), direct_scores.data());
+                    check.require(got_path == direct_path && got_scores == direct_scores,
+                                  "selector row cache changed scores or draft tokens");
                     std::vector<float> ref_scores(7u * 16u);
                     std::uint32_t pred = anchor;
                     const float* ph = mapped<const float>(rt, plan.proj_h);
