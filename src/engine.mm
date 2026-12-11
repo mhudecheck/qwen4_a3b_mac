@@ -4558,9 +4558,24 @@ struct Qwen4Engine::Impl {
         return has_gpu ? std::optional<double>(total_gpu) : std::nullopt;
     }
 
+    // A pending ANE result borrows the verifier's raw taps until the next
+    // draft consumes it. The sequence and both plans park and resume together.
+    // Only a mode change or continuation needs a private copy before reuse.
+    bool borrowed_draft_taps() const noexcept {
+        return dflash2_plan && dflash2_plan->pending_projected_rows != 0;
+    }
+
+    void materialize_draft_taps() {
+        if (!borrowed_draft_taps()) return;
+        auto& s = *sequence;
+        std::memcpy(mapped<float>(rt, s.dflash2_pending_taps), mapped<const float>(rt, spec_plan->dflash2_taps),
+                    std::size_t{s.dflash2_pending_count} * dflash2_fc_in_dim * sizeof(float));
+        dflash2_plan->pending_projected_rows = 0;
+    }
+
     std::optional<double> append_dflash2_pending_taps(BufferSlice taps_src, std::uint32_t count) {
         if (!dflash2_cache.loaded || !sequence || count == 0u) return 0.0;
-        if (dflash2_plan) dflash2_plan->pending_projected_rows = 0;
+        materialize_draft_taps();
         auto& s = *sequence;
         std::optional<double> gpu_ms = 0.0;
         if (s.dflash2_pending_count + count > max_spec_m) {
@@ -5276,6 +5291,7 @@ DecodeResult Qwen4Engine::Impl::append_tokens(std::span<const TokenId> tokens, s
     // Flush any pending DFlash2 target taps from earlier decode steps into the sliding KV ring before appending.
     if (p.dflash2_cache.loaded && p.sequence->dflash2_pending_count > 0u) {
         auto& s = *p.sequence;
+        p.materialize_draft_taps();
         if (old_len > df2_keep_from) {
             const std::uint32_t off = (df2_keep_from > s.dflash2_kv_pos) ? (df2_keep_from - s.dflash2_kv_pos) : 0u;
             const std::uint32_t cnt = s.dflash2_pending_count - off;
@@ -5395,7 +5411,7 @@ void Qwen4Engine::Impl::save_state(PrefixCheckpoint& cp, std::span<const float> 
             copy_out(s.dflash2_k_cache[l]);
             copy_out(s.dflash2_v_cache[l]);
         }
-        copy_out(s.dflash2_pending_taps);
+        copy_out(borrowed_draft_taps() ? spec_plan->dflash2_taps : s.dflash2_pending_taps);
         cp.dflash2_kv_pos = s.dflash2_kv_pos;
         cp.dflash2_pending_count = s.dflash2_pending_count;
         cp.has_dflash2_state = true;
@@ -6671,6 +6687,7 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         s.valid = false;
         {
             const bool projected = use_ane_draft_context(C);
+            if (!projected) materialize_draft_taps();
             const auto projected_rows = dp.pending_projected_rows;
             dp.pending_projected_rows = 0;
             if (projected && !projected_rows) project_draft_context(s.dflash2_pending_taps, C);
@@ -6756,6 +6773,8 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     const auto t_spec0 = Clock::now();
     ensure_spec_state();
     const double spec_state_ms = ms_since(t_spec0);
+    // A different proposer (e.g. prompt lookup) may skip draft consumption.
+    materialize_draft_taps();
     auto& sp = *spec_plan;
     std::array<TokenId, max_spec_m> cand{};
     cand[0] = current_token;
@@ -7059,12 +7078,13 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         s.has_last_trunk_h = true;
         if (spec.mode == SpeculativeMode::mtp || mixed_ngram_mtp_sync) s.mtp_pos = pos + accepted;
     }
-    if (dflash2_cache.loaded) {
+    if (early_context || overlap_context) {
+        // Both paths require an empty pending prefix. Retain the full projection
+        // stride, but expose only the accepted prefix to the next draft.
+        s.dflash2_pending_count = committed;
+        dflash2_plan->pending_projected_rows = early_context ? M : committed;
+    } else if (dflash2_cache.loaded) {
         const auto df2_gpu = append_dflash2_pending_taps(sp.dflash2_taps, committed);
-        // Keep the original stride so Metal can read each committed prefix
-        // without moving the ten K/V parts on the CPU.
-        if (early_context || overlap_context)
-            dflash2_plan->pending_projected_rows = early_context ? M : committed;
         if (df2_gpu) verify_gpu_ms += *df2_gpu;
     }
     s.tokens.insert(s.tokens.end(), cand.begin(), cand.begin() + committed);

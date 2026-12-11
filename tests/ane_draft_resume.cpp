@@ -55,6 +55,25 @@ void check(Qwen4Engine& engine) {
     // saved pending row even when a stale projection would produce the same tokens.
     if (engine.ane_draft_rows() - after_restore != normal_work + pending)
         throw std::runtime_error("Restored sequence used stale ANE context");
+    // Continue first with a borrowed prefix, then with the owned copy after replay.
+    std::array<TokenId, 2> extension{replay.tokens.back(), 198};
+    const auto borrowed = engine.prefill_continue(extension);
+    const auto next = engine.decode_speculative_step(borrowed.greedy_token, spec);
+    if (engine.restore_prefix_checkpoint(requested) != requested.size() - 1)
+        throw std::runtime_error("Second prefix restore failed");
+    const auto again = engine.decode_speculative_step(saved_input, spec);
+    if (again.tokens != replay.tokens) throw std::runtime_error("Repeated prefix restore changed tokens");
+    engine.save_prefix_checkpoint(1);
+    auto longer = requested;
+    longer.insert(longer.end(), again.tokens.begin(), again.tokens.end());
+    if (engine.restore_prefix_checkpoint(longer, 1) != longer.size() - 1)
+        throw std::runtime_error("Continuation checkpoint was not restored");
+    const auto owned = engine.prefill_continue(extension);
+    if (owned.greedy_token != borrowed.greedy_token || owned.logits != borrowed.logits)
+        throw std::runtime_error("Borrowed and restored continuations differ");
+    const auto check_next = engine.decode_speculative_step(owned.greedy_token, spec);
+    if (next.tokens != check_next.tokens || next.accepted_count != check_next.accepted_count)
+        throw std::runtime_error("Draft after continuation changed");
     engine.reset_sequence();
     if (engine.restore_prefix_checkpoint(requested) != 0 || engine.prefill(prompt).greedy_token != first_input)
         throw std::runtime_error("Sequence reset retained old draft state");
