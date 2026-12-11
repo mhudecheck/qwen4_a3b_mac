@@ -669,6 +669,34 @@ The native prefill path can also collect draft training examples in batches. On 
 
 Rates count all 11,128 prompt and continuation rows and use the native prefill wall time. The overlapping windows use continuation tokens only. These are labels from supplied trajectories. The mismatches measure the difference between the batched labeling path and the live production path, and the window counts do not measure draft acceptance on unseen prompts.
 
+#### Sharing a target prefix between two draft candidates
+
+A native shadow worker captured the projected DFlash2 scores before applying the production confidence cutoff. At each fork it took the runner-up token and rescored its suffix using the alternate predecessor. This reused the original five-layer draft pass. All 36 coding responses matched production in text, token usage and finish reason, and all 31 executable passes were retained. The run recorded 1,970 verifier cycles. Of those, 1,936 had the eight continuation labels required by this replay, including 721 held-out windows. Policy thresholds were selected on 1,029 windows from passing training tasks.
+
+| Replay on 721 held-out windows | Matching proposals | Estimated decode tok/s |
+|---|---:|---:|
+| Serving linear draft | 2,400 | 172.50 |
+| Always replace the final two proposals with two siblings | 2,164 | 159.40 |
+| Replace only at the selected confidence thresholds | 2,400 | 172.44 |
+| Always add a sibling at the tail when a row is available | 2,442 | 166.36 |
+| Add only at the selected confidence thresholds | 2,404 | 172.44 |
+| Best tail replacement with advance knowledge of the answer | 2,450 | 175.26 |
+| Best single fork anywhere with advance knowledge, same row budget | 2,661 | 186.93 |
+
+The replay kept the original anchor positions, credited a corrective or bonus token after each accepted prefix, and used the training set's median verifier time differences to price added rows. The last two rows use future token labels and measure the room for a better selector under these assumptions. Full-model tree verification would also need branch-aware convolution, attention, and cache commit. The Pi server kept the linear draft.
+
+The Metal 4 DeltaNet recurrence prototype processes an already-convolved trunk once. It computes the sibling predictions across a shared barrier and returns both gated FP16 outputs and both terminal FP32 states. With two batches and all 32 value heads, the native check matched both independent paths bit for bit at every tested width and verified that the input state stayed intact.
+
+| Physical rows including two sibling leaves | Shared recurrence time as % of one linear run at that width | Shared recurrence time as % of two independent paths |
+|---:|---:|---:|
+| 4 | 113.0% | 54.7% |
+| 5 | 111.6% | 53.6% |
+| 6 | 112.9% | 53.1% |
+| 7 | 110.9% | 52.7% |
+| 8 | 110.2% | 52.5% |
+
+Timings use one batch and 32 heads with synthetic activations, three runs of 80 measured Metal 4 submissions per arm and width, and the median ratio of the runs' median GPU times. The independent arm ran both paths in one submission, each with one fewer physical row. Timings cover the recurrence stage only.
+
 #### Learning embeddings for longer drafts
 
 The M5 Pro generated answers to 48 new Python and JavaScript problems in 12 task families. Forty answers passed their executable checks, including 21 of 24 Python responses and 19 of 24 JavaScript responses. The native capture labeled 8,977 prompt and continuation rows from those answers at 611.82 rows/s. It agreed with 6,152 of 6,247 continuation tokens. Three new families were reserved for validation, and the earlier twelve held-out tasks remained outside training and validation.

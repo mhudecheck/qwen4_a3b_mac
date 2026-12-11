@@ -137,6 +137,7 @@ constexpr auto dn_conv_rollback = "deltanet_conv1d_rollback_kernel"sv;
 constexpr auto dn_regtiled_verify = "deltanet_decode_regtiled_verify_kernel"sv;
 constexpr auto dn_regtiled_commit = "deltanet_decode_regtiled_commit_kernel"sv;
 constexpr auto dn_verify_rows = "deltanet_regtiled_verify_rows_kernel"sv;
+constexpr auto dn_verify_tail_fork = "deltanet_regtiled_verify_tail_fork_kernel"sv;
 constexpr auto dn_commit_rows = "deltanet_regtiled_commit_rows_kernel"sv;
 constexpr auto qsa_qkv_idx_proj_batch = "qsa_qkv_idx_proj_q4_g64_batch_kernel"sv;
 constexpr auto qsa_norm_rope_batch = "qsa_norm_rope_cache_batch_kernel"sv;
@@ -8511,7 +8512,8 @@ void verify_wave2c_fused(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRu
 }
 
 // Part C comprehensive GPU-vs-FP32-CPU parity tests (0 skips!).
-void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng) {
+void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng,
+                   const ShaderCompileOptions& shaders) {
     // 1. MTP pre-FC + full 1-layer MTP forward parity vs cpu_ref::mtp_pre_fc_ref & cpu_ref::mtp_layer_ref.
     vr.test("Part C MTP pre-FC + full 1-layer MTP forward parity", [&](Comparison& check) {
         Arena mem(rt);
@@ -9264,6 +9266,81 @@ void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             check.require(std::memcmp(mapped<float>(rt, states[0]), mapped<float>(rt, states[1]),
                                       state_size * sizeof(float)) == 0, "prefix commit FP32 state mismatch");
         }
+    });
+
+    vr.test("DeltaNet tail fork matches two independent verifier paths bitwise", [&](Comparison& check) {
+        constexpr std::uint32_t batches = 2, heads = DH, max_rows = 8;
+        constexpr auto state_size = batches * heads * DKD * DVD;
+        auto fork_rng = rng;
+        Metal4Runtime fork_rt({rt.device_info().registry_id});
+        constexpr std::array entries{dn_verify_rows, dn_verify_tail_fork};
+        fork_rt.compile_shaders(entries, shaders);
+        Arena mem(fork_rt);
+        const auto fork = fork_rt.pipeline(dn_verify_tail_fork);
+        const auto linear = fork_rt.pipeline(dn_verify_rows);
+        const auto log_a = half_random(mem, fork_rng, heads, 0.4f, -1.0f).buffer;
+        const auto dt = half_random(mem, fork_rng, heads, 0.4f).buffer;
+        const auto norm = half_random(mem, fork_rng, DVD, 0.2f, 1.0f).buffer;
+        const auto rec = floats(fork_rng, state_size, 0.3f);
+        const auto initial = upload(mem, rec);
+        const auto state_a = mem.elements(state_size), state_b = mem.elements(state_size);
+        const auto state_ref = mem.elements(state_size);
+        const auto out = mem.elements<Half>(batches * max_rows * DV);
+        const auto out_ref = mem.elements<Half>(batches * (max_rows - 1) * DV);
+        for (std::uint32_t rows = 4; rows <= max_rows; ++rows) {
+            Arena inputs(fork_rt);
+            const auto x = floats(fork_rng, batches * rows * DQKV, 0.7f);
+            const auto z = floats(fork_rng, batches * rows * DV, 0.7f);
+            const auto a = floats(fork_rng, batches * rows * heads, 0.4f);
+            const auto b = floats(fork_rng, batches * rows * heads, 0.4f);
+            auto p = delta_params(rows);
+            p.batch_size = batches;
+            p.normalize_qk = rows & 1u;
+            const auto xf = upload(inputs, x), zf = upload(inputs, z);
+            const auto af = upload(inputs, a), bf = upload(inputs, b);
+            {
+                Batch batch(fork_rt, "DeltaNet tail fork");
+                launch(fork_rt, fork, p, {heads, batches}, Grid{512}, groups,
+                       {xf, zf, af, bf, log_a, dt, norm, initial, state_a, out, state_b});
+                (void)batch.finish();
+            }
+            --p.seq_len;
+            for (unsigned leaf = 0; leaf < 2; ++leaf) {
+                const auto pack_path = [&](const std::vector<float>& source, unsigned stride) {
+                    std::vector<float> path(batches * p.seq_len * stride);
+                    for (unsigned batch = 0; batch < batches; ++batch) {
+                        const auto* src = source.data() + batch * rows * stride;
+                        auto* dst = path.data() + batch * p.seq_len * stride;
+                        std::copy_n(src, (rows - 2u) * stride, dst);
+                        std::copy_n(src + (rows - 2u + leaf) * stride, stride, dst + (rows - 2u) * stride);
+                    }
+                    return upload(inputs, path);
+                };
+                const auto xp = pack_path(x, DQKV), zp = pack_path(z, DV);
+                const auto ap = pack_path(a, heads), bp = pack_path(b, heads);
+                {
+                    Batch batch(fork_rt, "DeltaNet independent path");
+                    launch(fork_rt, linear, p, {heads, batches}, Grid{512}, groups,
+                           {xp, zp, ap, bp, log_a, dt, norm, initial, state_ref, out_ref});
+                    (void)batch.finish();
+                }
+                const auto state = leaf ? state_b : state_a;
+                check.require(std::memcmp(mapped<float>(fork_rt, state), mapped<float>(fork_rt, state_ref),
+                                          state_size * sizeof(float)) == 0, "tail fork leaf state mismatch");
+                const auto* actual = mapped<Half>(fork_rt, out);
+                const auto* expected = mapped<Half>(fork_rt, out_ref);
+                for (unsigned batch = 0; batch < batches; ++batch) {
+                    const auto* got = actual + batch * rows * DV;
+                    const auto* want = expected + batch * p.seq_len * DV;
+                    check.require(std::memcmp(got, want, (rows - 2u) * DV * sizeof(Half)) == 0,
+                                  "tail fork trunk output mismatch");
+                    check.require(std::memcmp(got + (rows - 2u + leaf) * DV, want + (rows - 2u) * DV,
+                                              DV * sizeof(Half)) == 0, "tail fork leaf output mismatch");
+                }
+            }
+        }
+        check.require(std::memcmp(rec.data(), mapped<float>(fork_rt, initial), state_size * sizeof(float)) == 0,
+                      "tail fork overwrote input state");
     });
 
     // 6. Batched M=4 QSA (short + long ctx > 2048) + accepted=2 ring rollback + batched PLE + accepted=2 rollback.
@@ -11638,7 +11715,7 @@ VerifyReport Qwen4Engine::Impl::verify(const VerifyOptions& opts) {
     verify_ple_affine(rt, pipes, vr, rng, DType::Q4_G64);
     verify_qsa_quant(rt, pipes, vr, rng, DType::Q4_G64);
     verify_wave2c_fused(rt, pipes, vr, rng);
-    verify_part_c(rt, pipes, vr, rng);
+    verify_part_c(rt, pipes, vr, rng, options.shaders);
     verify_part_d(rt, pipes, vr, rng);
     verify_part_e(rt, pipes, vr, rng);
     // Use a separate transient runtime so verify_all() can be called twice and

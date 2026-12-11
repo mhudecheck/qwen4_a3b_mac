@@ -1744,16 +1744,19 @@ inline void dn_emit_regtiled_output(threadgroup const float2 partials[8][64],
     reinterpret_cast<device packed_half4*>(output)[lane] = half4((value * inv) * norm_weight * gate);
 }
 
-template<bool emit_output>
+template<bool emit_output, bool fork_tail = false>
 inline void dn_regtiled_rows(constant DeltaNetParams& p, device const float* convolved,
                              device const float* z, device const float* a, device const float* b,
                              device const half* a_log, device const half* dt_bias, device const half* norm_w,
                              device const float* state_in, device float* state_out, device half* out_half,
                              threadgroup float keys[8][128], threadgroup float queries[8][128],
                              threadgroup float2 control[8], threadgroup float2 pred_banks[2][8][64],
-                             threadgroup float2 out_banks[2][8][64], uint2 group, uint tid, uint sg, uint lane) {
+                             threadgroup float2 out_banks[2][8][64], uint2 group, uint tid, uint sg, uint lane,
+                             device float* alternate_state = nullptr,
+                             threadgroup float2 alternate_pred[8][64] = nullptr) {
+    static_assert(emit_output || !fork_tail);
     const uint tokens = p.seq_len, heads = p.num_value_heads;
-    if (tokens < 3 || tokens > 8 || group.x >= heads || group.y >= p.batch_size ||
+    if (tokens < (fork_tail ? 4u : 3u) || tokens > 8 || group.x >= heads || group.y >= p.batch_size ||
         p.key_head_dim != 128 || p.value_head_dim != 128 || p.num_key_heads == 0 || heads % p.num_key_heads)
         return;
     const uint key_dim = p.num_key_heads * 128u;
@@ -1790,7 +1793,8 @@ inline void dn_regtiled_rows(constant DeltaNetParams& p, device const float* con
     for (uint i = 0; i < 16; ++i) state[i] = input[(k0 + i) * 64u + col];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint t = 0; t < tokens; ++t) {
+    const uint trunk = tokens - (fork_tail ? 2u : 0u);
+    for (uint t = 0; t < trunk; ++t) {
         const ulong row = row0 + t;
         const float2 scalars = control[t];
         float2 partial = 0.0f;
@@ -1822,6 +1826,56 @@ inline void dn_regtiled_rows(constant DeltaNetParams& p, device const float* con
         }
         if constexpr (emit_output) out_banks[t & 1u][tile][col] = y;
     }
+    if constexpr (fork_tail) {
+        // Each leaf reads the same parent. Both predictions cross one barrier.
+        #pragma clang loop unroll(full)
+        for (uint leaf = 0; leaf < 2u; ++leaf) {
+            const uint t = trunk + leaf;
+            const float decay = control[t].x;
+            float2 partial = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 16u; ++i)
+                partial = fma(state[i] * decay, keys[t][k0 + i], partial);
+            auto pred = leaf ? alternate_pred : pred_banks[trunk & 1u];
+            pred[tile][col] = partial;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong trunk_off = ((row0 + trunk - 1u) * heads + group.x) * 128ul;
+        if (sg == 0)
+            dn_emit_regtiled_output(out_banks[(trunk - 1u) & 1u], z + trunk_off, out_half + trunk_off,
+                                    norm_weight, p.rms_eps, lane);
+        #pragma clang loop unroll(full)
+        for (uint leaf = 0; leaf < 2u; ++leaf) {
+            const uint t = trunk + leaf;
+            const float2 scalars = control[t];
+            auto pred = leaf ? alternate_pred : pred_banks[trunk & 1u];
+            const float2 p0 = (pred[0][col] + pred[1][col]) + (pred[2][col] + pred[3][col]);
+            const float2 p1 = (pred[4][col] + pred[5][col]) + (pred[6][col] + pred[7][col]);
+            const auto v = convolved + (row0 + t) * conv_dim + 2u * key_dim + group.x * 128u;
+            const float2 delta = (float2(reinterpret_cast<device const packed_float2*>(v)[col]) - (p0 + p1)) * scalars.y;
+            const auto leaf_state = leaf ? reinterpret_cast<device float2*>(alternate_state + state_offset) : output;
+            float2 y = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 16u; ++i) {
+                const float2 next = fma(delta, keys[t][k0 + i], state[i] * scalars.x);
+                leaf_state[(k0 + i) * 64u + col] = next;
+                y = fma(next, queries[t][k0 + i], y);
+            }
+            // The barrier retired the last trunk prediction bank, so the
+            // second leaf can write its output partials there.
+            auto parts = leaf ? pred_banks[(trunk - 1u) & 1u] : out_banks[trunk & 1u];
+            parts[tile][col] = y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const ulong off = trunk_off + heads * 128ul;
+            dn_emit_regtiled_output(out_banks[trunk & 1u], z + off, out_half + off, norm_weight, p.rms_eps, lane);
+            const auto next = off + heads * 128ul;
+            dn_emit_regtiled_output(pred_banks[(trunk - 1u) & 1u], z + next, out_half + next,
+                                    norm_weight, p.rms_eps, lane);
+        }
+        return;
+    }
     if constexpr (emit_output) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
@@ -1846,6 +1900,24 @@ kernel void deltanet_regtiled_verify_rows_kernel(
     threadgroup float2 control[8];
     dn_regtiled_rows<true>(p, x, z, a, b, log_a, dt, norm, state_in, state_out, out, keys, queries,
                           control, pred, partials, group, tid, sg, lane);
+}
+
+// Fixed tail fork: M-2 already-convolved trunk rows, then two sibling rows.
+// Buffers 9 and 11 hold the respective leaf states in the regular state layout.
+kernel void deltanet_regtiled_verify_tail_fork_kernel(
+    constant DeltaNetParams& p [[buffer(0)]], device const float* x [[buffer(1)]],
+    device const float* z [[buffer(2)]], device const float* a [[buffer(3)]], device const float* b [[buffer(4)]],
+    device const half* log_a [[buffer(5)]], device const half* dt [[buffer(6)]], device const half* norm [[buffer(7)]],
+    device const float* state_in [[buffer(8)]], device float* state_out [[buffer(9)]], device half* out [[buffer(10)]],
+    device float* alternate_state [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float keys[8][128], queries[8][128];
+    alignas(16) threadgroup float2 pred[2][8][64], partials[2][8][64];
+    alignas(16) threadgroup float2 alternate_pred[8][64];
+    threadgroup float2 control[8];
+    dn_regtiled_rows<true, true>(p, x, z, a, b, log_a, dt, norm, state_in, state_out, out, keys, queries,
+                                control, pred, partials, group, tid, sg, lane, alternate_state, alternate_pred);
 }
 
 kernel void deltanet_regtiled_commit_rows_kernel(
