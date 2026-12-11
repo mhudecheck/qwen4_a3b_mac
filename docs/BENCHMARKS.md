@@ -280,6 +280,10 @@ All 80 fixtures matched partial outputs, softmax metadata and merged FP16 output
 
 All 36 replies matched exactly. The paired query path was eligible on 233 of 1,973 verifier cycles. The measured end-to-end rates were within 0.2% of each other.
 
+After the restart, the cold 23,559-token coding prompt returned the same passing 637-token answer at 148.34 tok/s, with 23,552 Engram rows and 2,840 draft-context rows on the Neural Engine. The streamed verbatim-copy fixture also matched its original source.
+
+An isolated extension for 129–256 cached tokens reduced median attention-plus-merge time by 14.25% on 63 eligible fixtures. It preserved the eight-SIMD reduction tree and matched every partial and merged output bit for bit. It improved 51 fixtures and remains a kernel prototype.
+
 ### Adaptive prompt verification and Pi
 
 A new match in consistent-verifier mode now checks its first eight target rows through the regular native verifier. When the entire segment agrees, the next matching segment can use the wide prompt-copy path. In the ratio-normalization task, the previous flow committed a short prompt copy using prefill arithmetic. The relative RMS difference in the next target input to the language head was 11.06% across the two draft profiles. The first selected token differed 141 positions later.
