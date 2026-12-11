@@ -506,6 +506,22 @@ The 512-candidate path also ran one native request per task in the 36-task suite
 | Passing tok/s | 96.18 | 86.59 |
 | Held-out passing tok/s | 75.92 | 53.04 |
 
+Eight targeted live comparisons reproduced the first differences between the fixed shortlist and the screen from exact emitted token IDs. The final target hidden vectors already differed at those positions, with relative RMS differences from 2.2% to 26.8%. Four first divergences occurred in the same verifier width and at the same row index in both runs. The separate generation histories had diverged numerically before those token choices.
+
+A replay restored the same checkpoint at each of the eight affected positions and varied target width, matrix DeltaNet and the QSA path. All arms agreed on the first two argmax predictions. With scalar DeltaNet and the existing router, fifteen of sixteen row comparisons first differed at layer-zero MoE between widths two and eight. The remaining row first differed at layer-one MoE. Using the router's compact FP32 accumulation for every width made all captured stages bit-identical at widths two, four, six and eight. Switching from scalar to matrix DeltaNet still changed the layer-zero attention state. In a live run, the compact router alone with the projected screen passed 25 of 36 checks, including six of twelve held-out checks, at 166.68 raw decode tok/s and 96.20 passing tok/s.
+
+A further native trial used the compact router and one matrix DeltaNet projection across verifier widths two through eight. In a separate layer-zero check with Kitani weights, the matrix path produced bit-identical common-prefix projection values, convolution outputs and saved convolution backups at all seven widths. The request comparison kept the scalar QSA path across widths. The two draft heads alternated on the same worker for each coding task at temperature zero. All 36 texts, decoded lengths and finish reasons matched between draft heads. The projected head reduced their pooled decode time from 52.53 to 49.49 seconds for the same 8,415 decoded tokens.
+
+| Native coding metric | Serving profile | Consistent verifier with fixed shortlist | Consistent verifier with projected screen |
+|---|---:|---:|---:|
+| Coding checks passed | 25/36 | 31/36 | 31/36 |
+| Held-out checks passed | 7/12 | 9/12 | 9/12 |
+| All decoded tok/s | 163.97 | 160.19 | 170.05 |
+| Passing tok/s | 96.18 | 127.13 | 134.95 |
+| Held-out passing tok/s | 75.92 | 109.41 | 119.87 |
+
+Both consistent-verifier arms recovered eight previously failing tasks and regressed exact steps and exact tags. The serving figures are from the archived run. This trial covered the short coding suite. Pi resumed the serving profile pending long-context validation of the consistent verifier.
+
 #### Draft fitting and acceptance
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
