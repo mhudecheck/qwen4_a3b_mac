@@ -255,6 +255,32 @@ The first-token reranker used MTP scores only when DFlash2's first-token probabi
 
 A separate recurrent-state trial fitted one four-by-four map per hidden channel using paired MTP and target streams from passing training tasks. It reduced held-out normalized hidden-state mean squared error from 1.078 to 0.681. The native four-proposal replay accepted 1,680 contiguous proposals with the fitted map, compared with 1,909 without it. With the training-selected confidence cutoff, estimated throughput fell from 144.5 to 138.4 tok/s. Pi uses DFlash2 for fresh generation.
 
+### Full-vocabulary projection during verification
+
+On M5, running the existing eight-row Q4 output projection is faster for five to seven verifier rows. The projection uses the verifier's eight-row scratch allocation. Argmax reduction reads only the requested rows. In an isolated test on the full Kitani vocabulary, the live rows had bit-identical partial scores, winning token IDs and nonfinite flags. The native test also fills the extra input rows with NaNs and checks that the live rows remain bit-identical.
+
+| Live verifier rows | Matching-width projection and merge | Eight-row projection and live-row merge |
+|---|---:|---:|
+| 5 | 2.607 ms | 2.230 ms |
+| 6 | 3.069 ms | 2.234 ms |
+| 7 | 2.328 ms | 2.230 ms |
+
+Each value is the median of the per-batch GPU medians on held-out native activations. Each width covered two or three recorded batches with 20 timed runs per batch.
+
+| Matched native coding run | Matching-width projection | Eight-row projection for widths 5–7 |
+|---|---:|---:|
+| All 36 tasks, wall decode tok/s | 162.2 | 163.8 |
+| All 36 tasks, GPU decode tok/s | 171.8 | 172.8 |
+| 12 held-out tasks, wall decode tok/s | 157.3 | 158.2 |
+| 25 passing tasks, wall decode tok/s | 167.7 | 169.7 |
+| Passing coding tasks | 25/36 | 25/36 |
+
+Each task ran once per configuration on the same Pi profile. All 36 responses matched in text, decoded length and finish reason. The updated build passed 93 native checks and 40 Python tests.
+
+The cold 23,559-token interval-merging request completed at 1,007.4 prefill tok/s and 147.3 decode tok/s. Its 770-token answer matched the previous release and passed its executable check. The Neural Engine processed 23,552 Engram rows and 3,088 draft-context rows.
+
+A second experiment screened vocabulary rows using the high three bits from each Q4 code. It evaluated the approximate winner with the original Q4 weights, then used conservative group bounds to decide which other rows could beat it. On 158 held-out activations, the approximate winner alone agreed with the Q4 winner 153 times. Group bounds retained a median of eight exact candidates per activation and retained the Q4 winner on every replayed activation. The full Metal pipeline matched the native winner on all 87 GPU-tested rows. At six verifier rows, it took a median 2.99 ms with the original Q4 rescoring pass. At eight rows it took 3.15 ms. The serving engine keeps the direct Q4 projection.
+
 ### MoE arithmetic across verifier widths
 
 A native diagnostic replayed 27 fixed token prefixes from five synthetic coding tasks. At each prefix the verifier consumed the same first two tokens at widths two, four, six and eight. Repeating width two after the other trials produced bit-identical stage captures for both rows. The 54 first-two-row next-token predictions agreed across the tested variants. The first FP32 difference between scalar widths two and eight appeared at layer-zero MoE in 49 of 54 comparisons. Recomputing router scores from the captured inputs showed a different top-eight expert set later in the network for 23 of the 54 rows. At width eight, toggling the matrix DeltaNet projection changed layer-zero attention. Toggling the partitioned MPP QSA path first changed the attention output at layer three on the prefixes where that path was eligible.

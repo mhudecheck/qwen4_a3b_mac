@@ -3593,7 +3593,10 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
                {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan,
                 plan.topk_out_vals, plan.topk_out_ids, plan.topk_out_has_nan}, false);
     } else {
-        launch(rt, pipes.get<lm_q4_g64_argmax_batch>(), LmHeadParams{M, H, V, 0}, {SpecVerifyPlan::lm_groups},
+        // On M5 the eight-row specialization projects five to seven rows faster.
+        // The verifier scratch has capacity for all eight and the merge reads only live rows.
+        const auto projection_rows = pipes.has_mpp && M >= 5u ? max_spec_m : M;
+        launch(rt, pipes.get<lm_q4_g64_argmax_batch>(), LmHeadParams{projection_rows, H, V, 0}, {SpecVerifyPlan::lm_groups},
                tg256, groups, {plan.mixed, model_cache.lm_head.slice, plan.lm_partial_vals,
                                plan.lm_partial_idxs, plan.lm_partial_has_nan});
         launch(rt, pipes.get<argmax2_safe_batch>(), SpecVerifyPlan::lm_groups, {M}, tg256, groups,
@@ -4311,7 +4314,7 @@ struct Qwen4Engine::Impl {
             plan->step_state = mem.take(sizeof(DecodeStepState), "Spec DecodeStepState", true);
             plan->dense_qsa_params = mem.take(sizeof(QSAParams), "verifier QSA parameters", true);
             plan->streams = mem.elements(std::uint64_t{max_spec_m} * SH);
-            plan->mixed = mem.elements(std::uint64_t{max_spec_m} * H);
+            plan->mixed = mem.elements(std::uint64_t{max_spec_m} * H, true);
             plan->inject = mem.elements(std::uint64_t{max_spec_m} * S);
             plan->low = mem.elements(std::uint64_t{max_spec_m} * R);
             plan->dummy = mem.take(16, "spec dummy", true);
@@ -8709,6 +8712,41 @@ void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
         check.require(got[1] == 0u && got[3] == 0u && got[5] == 1u && got[7] == 0u,
                       "batched LM head per-token NaN isolation failed");
+    });
+
+    vr.test("Eight-row vocabulary projection preserves verifier rows", [&](Comparison& check) {
+        Arena mem(rt);
+        constexpr std::uint32_t vocab = 3007, groups_n = 64;
+        Random projection_rng{6843};
+        const auto weights = affine_q4(mem, projection_rng, vocab, H, 64, 0x1p-11f);
+        const auto hidden = floats(projection_rng, max_spec_m * H, 0.4f);
+        const auto input = upload(mem, hidden);
+        const auto vals = mem.elements(max_spec_m * groups_n);
+        const auto ids = mem.elements<std::uint32_t>(max_spec_m * groups_n);
+        const auto flags = mem.elements<std::uint32_t>(max_spec_m * groups_n);
+        const auto project = [&](std::uint32_t rows) {
+            Batch batch(rt, lm_q4_g64_argmax_batch);
+            launch(rt, pipes.get<lm_q4_g64_argmax_batch>(), LmHeadParams{rows, H, vocab, 0}, {groups_n},
+                   tg256, groups, {input, weights.buffer, vals, ids, flags}, false);
+            (void)batch.finish();
+        };
+        for (auto rows : {7u, 6u, 5u}) {
+            const auto count = rows * groups_n;
+            // Pad with NaNs to catch cross-row interference as well as changes to logits.
+            std::fill_n(mapped<float>(rt, input) + rows * H, (max_spec_m - rows) * H,
+                        std::numeric_limits<float>::quiet_NaN());
+            project(rows);
+            const auto* v = mapped<const float>(rt, vals);
+            const auto* i = mapped<const std::uint32_t>(rt, ids);
+            const auto* f = mapped<const std::uint32_t>(rt, flags);
+            const std::vector<float> ref_vals(v, v + count);
+            const std::vector<std::uint32_t> ref_ids(i, i + count), ref_flags(f, f + count);
+            project(max_spec_m);
+            check.require(std::memcmp(ref_vals.data(), v, count * sizeof(float)) == 0 &&
+                              std::equal(ref_ids.begin(), ref_ids.end(), i) &&
+                              std::equal(ref_flags.begin(), ref_flags.end(), f),
+                          "padded vocabulary projection changed a live verifier row");
+        }
     });
 
     vr.test("Wide vocabulary argmax handles ties, nonfinite logits and empty stripes", [&](Comparison& check) {
