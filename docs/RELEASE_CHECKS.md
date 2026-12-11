@@ -7,7 +7,8 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 | Check | Result |
 |---|---|
 | Native Metal verification | Seeds 0, 1 and 3 passed 99/99, including bit-for-bit Q4 attention, paired Q3 expert output and DeltaNet sibling state and output. Seed 2 passed 98/99 and reproduced the previous release's penalized top-k ID mismatch. [Seed 2 diagnostic](#seed-2-penalized-top-k) |
-| Python unit tests | 40/40 passed with Python 3.12 and NumPy 2.5.3. The default interpreter passed 38 and skipped both NumPy-dependent Kitani tests. |
+| Python unit tests | 44/44 passed with Python 3.12 and NumPy 2.5.3. The default interpreter passed 42 and skipped both NumPy-dependent Kitani tests. |
+| Coding suite audit | All 36 reference solutions passed, and all 84 negative controls failed as expected. The [tracked checker](../tools/coding_suite/README.md) reproduced the 31/36 release score. Reply digests, lengths, finish reasons and verdicts matched across all three release tables. |
 | Native fresh coding | The paired cutoff comparison reached 177.88 pooled decode tok/s and 141.16 passing tok/s at 0.45, versus 176.65 and 140.19 at 0.40. All 36 replies matched exactly, and the same 31 passed, including nine held-out tasks. |
 | Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
 | Native reasoning guard and retry | Guard unit test and Pi streaming smoke passed. Live retry preserved the requested integer, JSON, SQL and tool call in the successful cases. The tool call needed a larger output cap in this test. |

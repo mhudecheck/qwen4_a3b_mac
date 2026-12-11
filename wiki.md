@@ -1,8 +1,10 @@
 # Qwen4 A3B on M5 Pro
 
-Technical review for December 11, 2026. Pi runs the native worker at `17758c6` on a 24 GiB M5 Pro with macOS 26.6.2. This release parallelizes the hyperconnection mixer and routed expert projections, and reads the Neural Engine’s draft output in place after partial acceptance. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+Technical review for December 11, 2026. The last qualified release is the native Pi worker at `17758c6` on a 24 GiB M5 Pro with macOS 26.6.2. This release parallelizes the hyperconnection mixer and routed expert projections, and reads the Neural Engine’s draft output in place after partial acceptance. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Release assessment
+
+**Keep the native Kitani profile for Pi.** It has the fastest measured GPU time among the three releases with complete per-task tables. The older DeltaNet run still holds the wall-clock record for fresh code. SQLite is the largest accuracy gap. The current data supports the two Neural Engine projections in production. The full draft and target still depend on Metal.
 
 The deployed worker delivered **180.12 decode tok/s** and **142.94 passing tok/s** on 36 fresh coding tasks. It passed 31, including nine of the 12 held-out tasks. All replies matched the earlier **182.41 tok/s** DeltaNet run, which remains the highest recorded rate on this suite. The parallel mixer improved wall throughput by 1.70% in its paired comparison. The routed expert kernel added 0.99% in two further paired rounds. [Mixer comparison](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Expert comparison](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Per-task timings and reply hashes](docs/reference/experts-17758c6.csv)
 
@@ -20,7 +22,9 @@ The current run took 0.58 seconds longer than the earlier peak, with 1.19 extra 
 
 In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds across 1,973 verifier cycles. At that target cost, free drafting and rollback would still require at least 5.92 output tokens per cycle, up from 4.27. The 425 fully accepted eight-row cycles in that trace averaged 270.1 tok/s, 2.95 ms per cycle over budget. [Cost by verifier width](docs/BENCHMARKS.md#cost-of-fully-accepted-verifier-cycles)
 
-The earlier 578.77 tok/s result verified code already in the prompt. [Prompt copy](docs/BENCHMARKS.md#verifying-code-copied-from-the-prompt)
+A second measure matters for coding. The suite spent 9.86 seconds generating 1,737 tokens in five failed answers. Even if those five answers had passed at the same length and speed, useful throughput would rise only to 180.12 tok/s. Getting 300 useful tokens per second at the current passing-token share would require about 378 raw tok/s. The stated decode target remains 300 raw tok/s.
+
+The earlier 578.77 tok/s result verified code already in the prompt. It measures an editing workload where most text can be copied. [Prompt copy](docs/BENCHMARKS.md#verifying-code-copied-from-the-prompt)
 
 ## Serving stack and model choice
 
@@ -77,6 +81,18 @@ The packed QSA comparison covered the same 1,973 verifier cycles per arm. The 95
 
 An older hybrid A3B profile measured 127.1–132.3 wall decode tok/s on a coding refactor and 171.2 on structured math. NanoAttention’s archived RTX PRO 6000 results were 370.1 output tok/s at one concurrent request and 6,950 aggregate tok/s at 640 concurrent requests. Those measurements use different hardware, workloads or formats. The directly comparable speed claim for this release comes from the local paired coding suite. [Older native results](README.md#historical-m5-pro-summary-b1095d6-131072-configured-capacity-q4_0-kv) · [NanoAttention comparison](docs/GSQ_RCO.md#nanoattention-comparison)
 
+### Independent audit of the release tables
+
+The [tracked runner](tools/coding_suite/README.md) recomputes every rate below from per-task measurements. Each release generated the same 8,415 tokens across 36 tasks. All 36 SHA-256 reply hashes, decoded lengths, finish reasons and verdicts matched across the three tables. The local executable checker also reproduced all 36 verdicts from the saved replies for `17758c6`.
+
+| Standard worker | Decode time | GPU time | Wall tok/s | Passing tok/s | Held-out tok/s |
+|---|---:|---:|---:|---:|---:|
+| [Selector cache](docs/reference/selector-ef61979.csv) | 48.38 s | 43.88 s | 173.94 | 138.03 | 174.55 |
+| [Mixer and strided draft output](docs/reference/mixer-63d6486.csv) | 49.69 s | 44.17 s | 169.35 | 134.39 | 170.21 |
+| [Parallel expert activation](docs/reference/experts-17758c6.csv) | 46.72 s | 42.95 s | 180.12 | 142.94 | 179.17 |
+
+The measurements vary more across sessions than many of the kernel gains. For example, the standard worker at `17758c6` ran 6.4% faster than the preceding release in separate sessions. The controlled comparison found a 0.99% gain for the kernel. Use the paired comparison to estimate the change attributable to the code. GPU time is reconstructed from rounded per-task rates.
+
 ## Output quality
 
 The production run used temperature zero, reasoning disabled and a 768-token output cap. Each task requested one fenced implementation or query. Passing throughput counts generated tokens from successful replies over the time spent decoding all replies, including failed attempts. This measures usable output under the suite's checks. It does not measure the time to complete an interactive Pi session.
@@ -88,7 +104,9 @@ The production run used temperature zero, reasoning disabled and a 768-token out
 | SQLite | 8/12 | 1,762 | 178.57 | 74.39 |
 | **Total** | **31/36** | **8,415** | **180.12** | **142.94** |
 
-All five failed replies reached a normal stop. Three contained two code blocks. Testing those blocks separately helped distinguish format problems from incorrect implementations. The original scores stand.
+The 24 training-family prompts contributed 5,244 tokens and 22 passes. The 12 held-out prompts contributed 3,171 tokens and nine passes, yielding **125.66 passing tok/s**. These families were excluded from fitting the draft. Their repeated use to assess releases makes a fresh independent set important for judging generalization.
+
+All five failed replies reached a normal stop. The checker accepts a single recognized code block or unfenced source. It ignores surrounding prose when there is a single block. Three contained two code blocks. Testing those blocks separately helped distinguish format problems from incorrect implementations. The original scores stand.
 
 | Failed task | Observed failure |
 |---|---|
@@ -98,13 +116,16 @@ All five failed replies reached a normal stop. Three contained two code blocks. 
 | `exact_tags` | Both alternatives referenced a missing `item_id` column. The supplied schema uses `id`. |
 | `expand_bands` | The derived table defined `k` while the query referenced `n`. It also bounded output values to 0–39 instead of applying offsets to each lower bound. |
 
+The Python formatting failure alone cost 3.96 seconds. The four SQLite failures consumed 5.90 seconds, about 60% of SQLite decode time. In a separate Pi CLI check, an interval-expansion query initially failed. Giving Pi the actual SQLite diagnostic produced a passing repair. That extra attempt is outside the 36-task totals. A single repaired example does not establish a general benefit.
+
 All three held-out failures were SQLite tasks. The highest-value quality check is a fresh set of SQL schemas with NULLs, empty sets and nonzero lower bounds. A retry should be judged on its final executable result and the time spent on both attempts. Selecting whichever block passes a hidden fixture would overstate production quality.
 
 ## Correctness and operational review
 
 | Check | Evidence and remaining scope |
 |---|---|
-| Host checks | Public header checks, bounds, reasoning guard, draft shortlist and packer output passed. Python 3.12 with NumPy passed 40/40 tests. The default interpreter passed 38 with two NumPy-dependent skips. [Hosted build history](https://github.com/mhudecheck/qwen4_a3b_mac/actions/workflows/build.yml) |
+| Host checks | Public header checks, bounds, reasoning guard, draft shortlist and packer output passed. Python 3.12 with NumPy passed 44/44 tests, including four checks of the coding runner. The default interpreter passed 42 with two NumPy-dependent skips. [Hosted build history](https://github.com/mhudecheck/qwen4_a3b_mac/actions/workflows/build.yml) |
+| Coding fixtures | All 36 reference answers passed. The checker rejected 36 constant answers, 36 truncated answers and 12 targeted mistakes. The 114 fixed and 288 seeded function cases check outputs and input preservation. SQLite runs 74 queries with empty and reordered data. [Fixtures and restrictions](tools/coding_suite/README.md#check-the-fixtures-on-macos) |
 | Native Metal | The deployed build passed 99/99 checks on seeds 0, 1 and 3, including partial tiles, routed expert slot parity and draft K/V ring wrap. Seed 2 passed 98/99. IDs 376 and 3428 swapped positions 45 and 46 in a top-64 fixture. That pair is below Pi's default top-20 cutoff. Both checkpoint-specific Neural Engine tests passed, including every partial draft tile and the Engram multi-tile case. [Exact scores](docs/RELEASE_CHECKS.md#seed-2-penalized-top-k) |
 | Verifier semantics | The default CLI verifier uses the canonical single-token target for greedy parity. Pi enables batched verification for speed. `--consistent-verify` aligns arithmetic across supported widths, and the paired checks establish parity between the specific release arms. Near-tie selections can still vary across verifier paths. [Parity investigation](docs/RELEASE_CHECKS.md#two-token-parity-finding-and-correction) |
 | Metal prefill failure | The reported timeout coincided with a second full-size worker on the 24 GiB machine. The serving fix splits long prefill submissions and retries once with a smaller chunk on a fresh worker before the first response token. A failure after streaming begins is reported to the client. Later runs completed at 20,558 and 23,559 input tokens. A 17,974-token record lookup completed but returned the adjacent value. [Timeout investigation](docs/BENCHMARKS.md#metal-prefill-timeout-recovery) |
@@ -118,23 +139,23 @@ All three held-out failures were SQLite tasks. The highest-value quality check i
 | Worker lifecycle | [The adapter](tools/serve_openai.py) serializes generation, drains cancellation and reaps an incomplete worker before another request can use its pipes. A prefill timeout lowers the adapter's chunk setting for subsequent requests too. | Keep the one-worker limit on this machine. After recovery, check the active chunk size before comparing prefill rates. Cover cancellation while queued and after the first streamed token in [serving tests](tests/test_serving.py). |
 | Speculative state | [The native engine](src/engine.mm) reuses scratch buffers across projection stages. Partial acceptance must restore the DeltaNet state, QSA ring and Engram history at the same committed position. | Keep raw projection comparisons and rollback tests together. A test of only the final winning token can miss corruption that affects the next request. |
 | Neural Engine boundary | [Package validation](src/ane_model.hpp) checks compute-plan placement and weight digests. Row counters show submitted work. Neither is a measurement of hardware utilization. | Keep the checkpoint-specific [context](tests/ane_draft_context.cpp) and [Engram](tests/ane_ple.cpp) tests. Compare total latency including copies before extending offload. |
-| Test ownership | The 12,216-line `src/engine.mm` combines dispatch, state management, fixtures and CPU reference checks. The 36-task run publishes audited timing data, while its workload and executable checker are still local. | Extract fixture generation first. Track the larger suite and its execution environment so another M5 owner can reproduce the published comparison. |
+| Conversation state | [The worker](src/main.cpp) can preserve a long conversation while serving a short, unrelated request. [The engine](src/engine.mm) checks the available working set before allocating the temporary state. | Log the parked flag and newly processed prompt tokens in local performance work. A missed prefix can cost more than a complete short answer. [Context measurements](docs/BENCHMARKS.md#pi-conversation-replay) |
+| Verification and release tooling | The 12,216-line `src/engine.mm` combines dispatch, state management, fixtures and CPU references. The [coding suite](tools/coding_suite/README.md) now tracks its prompts, fixtures, runner and table auditor. | Move fixture generation out of the inference translation unit first. Keep the measured model and package identities with future performance tables so a passing run can be attributed to the exact binaries and weights. |
 
 ## Remaining work
 
 1. **Reduce target cost and improve accepted tokens per cycle together.** The instrumented stage profile makes routed experts the largest measured target block at eight rows. Packing another expert input layout increased isolated gate/up time by 2.20%, including the transpose. An earlier held-out replay capped out at an estimated 262.0 tok/s even with perfect proposals at the available widths and the costs used in that replay. Wider drafts, branch verification and learned suffix predictors need fresh trajectory benchmarks with executable checks before they can justify a release. [Stage profile](docs/BENCHMARKS.md#time-by-native-verifier-stage) · [DeltaNet and expert packing](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands) · [Held-out replay](docs/BENCHMARKS.md#direct-block-prediction-from-target-activations)
 2. **Reduce time outside GPU execution.** In separate 36-task runs the difference between wall and GPU decode time ranged from 2.58 to 5.52 seconds. A scheduling override produced nearly identical held-out rates. Caching exact selector rows cut candidate selection time by 39.16% and raised paired throughput by 1.34%, with a 95% task-bootstrap interval of +0.43% to +2.35%. Next, separate submission delays from time waiting for completion and measure variation over multiple paired rounds. [Host timing](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Cache comparison](docs/BENCHMARKS.md#caching-dflash2-selector-rows)
 3. **Measure Neural Engine work on the full critical path.** Keep coverage for package binding, device placement, fallback and checkpoint numerical parity. Future groups of operations need to offset Core ML submission, conversion and transfer costs while retaining held-out completion quality. [Neural Engine trials](docs/BENCHMARKS.md#dedicated-neural-engine-during-generation)
-4. **Improve release reproducibility and ownership boundaries.** The tracked coding runner provides a small executable suite. The latest 36-task comparison has published result tables and local run artifacts. Versioned workload definitions and a tracked paired runner would make that larger comparison directly reproducible from a clean checkout. Hosted CI covers the arm64 build and host checks. Native Metal and checkpoint-backed release checks remain local. Continue extracting verification, benchmark and reference code from `src/engine.mm` in small moves that preserve fixture names, operation order and rollback assertions. [Coding runner](tools/bench_coding.py) · [CI workflow](.github/workflows/build.yml) · [Refactor plan](docs/IMPLEMENTATION_PLAN.md)
+4. **Preserve reproducibility across machines.** The release tables and checker can now be audited from a clean checkout. Repeating inference still requires the fitted model files. Record model digests, OS, compiler, power state and exact server flags on each run. The same-process paired experiment used a private diagnostic binary. A tracked build option for alternating between implementations would let another M5 owner repeat that comparison. Keep real requests out of diagnostic traces. [Runner](tools/coding_suite/README.md) · [CI workflow](.github/workflows/build.yml) · [Refactor plan](docs/IMPLEMENTATION_PLAN.md)
 
 ## Checking the release locally
 
-Use the existing Pi provider and the model ID shown above. The commands below check service readiness, build and verify the native engine, and show the tracked coding benchmark options. Schedule heavyweight checkpoint comparisons separately from interactive Pi use on the 24 GiB machine. [Pi setup](README.md#kitani-qwen4-35b-a3b-uncensored) · [Manual release gates](docs/RELEASE_CHECKS.md#manual-m5-gates)
+The first two commands audit the published results and test the fixtures without loading model weights. The remaining commands check the local listener and open Pi. For a fresh 36-task run, see the [exact launch flags, artifacts and benchmark command](tools/coding_suite/README.md#measure-the-running-profile). Keep one full-size worker on this 24 GiB machine. Run checkpoint-backed tests separately from interactive inference. [Manual release gates](docs/RELEASE_CHECKS.md#manual-m5-gates)
 
 ```sh
+python3 -B tools/coding_suite/bench.py --csv docs/reference/experts-17758c6.csv --compare docs/reference/mixer-63d6486.csv
+make test-coding-suite
 curl -fsS http://127.0.0.1:8080/health
 pi --provider local-qwen4 --model qwen4-35b-a3b-kitani-uncensored
-make -j4 check-headers test
-./build/qwen4_m5 verify --seed 1
-python3 tools/bench_coding.py --help
 ```

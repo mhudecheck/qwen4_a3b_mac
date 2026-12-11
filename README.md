@@ -10,7 +10,7 @@ By default, draft acceptance uses the canonical single-token target (`verifier=g
 
 ### Current native Kitani profile on the M5 Pro
 
-Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4 KV and a configured capacity of 262,144 tokens. Decode rates exclude prefill and include drafting, verification and rollback. [Pi coding profile](#kitani-qwen4-35b-a3b-uncensored)
+Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4 KV and a configured capacity of 262,144 tokens. Decode rates exclude prefill and include drafting, verification and rollback. [Measured Pi launch flags and 36-task benchmark](tools/coding_suite/README.md) · [Kitani setup](#kitani-qwen4-35b-a3b-uncensored)
 
 | Native Pi run | 36 fresh-coding tasks, wall tok/s | Passing tok/s | Held-out wall tok/s | Executable checks |
 |---|---:|---:|---:|---:|
