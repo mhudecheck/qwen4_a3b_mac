@@ -109,6 +109,19 @@ void verify(const std::filesystem::path& checkpoint, const std::filesystem::path
         }
         if (!(squared_error <= 1e-4 * squared_ref)) throw std::runtime_error("ANE projection differs from FP32 reference");
     }
+
+    // Target verification can project a whole proposal before deciding which rows to commit.
+    constexpr unsigned max_verifier_rows = 8;
+    std::vector<float> projected_prefix(max_verifier_rows * Projection::parts * kv_dim);
+    for (unsigned rows = 1; rows <= max_verifier_rows; ++rows) {
+        backend.project(taps, rows, projected_prefix);
+        const auto bytes = std::size_t{rows} * kv_dim * sizeof(float);
+        for (unsigned part = 0; part < Projection::parts; ++part) {
+            if (std::memcmp(full.data() + part * tile * kv_dim,
+                            projected_prefix.data() + part * rows * kv_dim, bytes) != 0)
+                throw std::runtime_error("ANE projection changed with the number of committed rows");
+        }
+    }
 }
 } // namespace
 

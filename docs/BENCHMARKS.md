@@ -101,6 +101,23 @@ The serving flags are `--ane-ple models/qwen4_a3b_kitani_ple.mlpackage` and `--a
 
 A Core ML graph also ran one complete eight-row DFlash2 feed-forward block from the serving Q4 draft. The compute plan placed its gate, up and down projections, SiLU and multiplication on the Neural Engine. Over 30 warmed calls, median prediction took 668 µs and the full call including input packing and output unpacking took 690 µs. Metal took 407 µs of GPU time and 613 µs from submission through completion. With layer-zero inputs reconstructed from three coding requests, relative RMS differences from Metal ranged from 0.58% to 0.73%. The serving engine keeps the feed-forward block on Metal.
 
+### Overlapping draft context with target verification
+
+During greedy DFlash2 verification, the GPU releases the five target taps after layer 36. The Neural Engine projects context keys and values from the full candidate batch while Metal finishes the last three layers and the full-vocabulary output projection. The verifier keeps only the committed context rows. The projection produced bit-identical prefixes across three captured inputs, using every verified width from two through eight.
+
+| Matched native coding run | Before overlap | With overlap |
+|---|---:|---:|
+| All 36 tasks, wall decode tok/s | 159.8 | 162.3 |
+| 12 held-out tasks, wall decode tok/s | 155.2 | 157.1 |
+| All 36 tasks, GPU decode tok/s | 171.4 | 171.3 |
+| All 36 tasks, decode seconds | 54.71 | 53.89 |
+| Draft-context rows projected on the Neural Engine | 11,430 | 14,525 |
+| Passing coding tasks | 25/36 | 25/36 |
+
+Each task ran once in each configuration. All 36 responses matched in text, decoded length and finish reason. Projecting some rejected rows ahead of time increased Neural Engine work and shortened the critical path on this workload. The measured GPU rate was nearly unchanged.
+
+After deployment, all four live coding replies matched the preceding release and passed their checks. The three fresh tasks pooled to 157.4 decode tok/s. The tokenizer edit reached 344.0 tok/s with prompt copying. A separate cold 23,559-token request ran both Neural Engine paths, prefilling at 1,009.5 tok/s. It produced the same passing 770-token answer at 145.6 decode tok/s.
+
 ### M5 attention during verification
 
 Dense Q4 KV verification shares each 32-token key/value tile across four query positions and eight query heads. Eight partitions compute FP32 softmax statistics and weighted values, then a second kernel merges them and applies the gate. The engine selects this path for five to eight target rows from 512 cached tokens until sparse index selection takes over. The native test checks partially populated tiles, completely masked partitions and the merged result against scalar causal attention.
@@ -128,6 +145,8 @@ A subsequent native trace retained the expert IDs for all 40 layers on deduplica
 In that trace, two-row verification committed 1.55 tokens per call, compared with 6.75 when the confidence policy selected eight rows. Counting the dense weight pass and each distinct layer-and-expert weight once gives 2.02 GB and 3.15 GB per call respectively. Eight-row calls committed 2.8 times as many tokens per logical weight byte. These figures exclude KV, activations, rollback and the draft. The policy selected eight rows on higher-confidence positions, so the trace cannot predict acceptance if the same width is used everywhere.
 
 Two exact gate/up scheduling variants shared activation loads or split batches by how many tokens selected the same expert. Neither consistently beat the current kernel across three real weight samples. A two-pass down projection reused packed expert weights and kept the existing reduction order. It matched every FP32 output bit in the kernel fixture and matched the live coding responses. The four-task comparison showed about 1% lower GPU decode throughput on the two-pass path across two rounds. Pi continues to use the fused down projection.
+
+A later prototype sorted the expert routes once in the planner and passed that order to the down projection. On actual Kitani layer-zero weights at two rows, an isolated warmed sample went from 29.8 to 26.3 µs with bit-identical outputs. The native request comparison retained all 36 texts, decoded lengths and finish reasons. Pooled decode changed from 159.8 to 160.5 tok/s across one pass through the 36-task suite. The held-out rate was 155.2 versus 155.0 tok/s. The serving build keeps the existing order calculation.
 
 ### Metal prefill timeout recovery
 

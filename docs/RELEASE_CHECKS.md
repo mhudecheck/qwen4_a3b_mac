@@ -12,12 +12,13 @@ Measured on an M5 Pro with 24 GiB unified memory, macOS 26.6.2 and SDK 26.5. A c
 | Comparison bounds, reasoning loop guard, draft shortlist and packer output | Pass |
 | Python unit tests | 40/40 passed with NumPy. The default environment passed 38 and skipped the two NumPy-dependent Kitani tests. |
 | Native Metal verification | 92/92 passed with the default seed |
+| Neural Engine draft context and verifier overlap | The checkpoint binding and projection passed. Projected prefixes matched bit for bit across verifier widths, and all 36 coding responses matched the previous profile. |
 | Q3 expert arithmetic across route multiplicities | Same-expert output matched bit for bit. The previous shader failed the new regression. |
 | Four live coding tasks | 8/8 passed across two rounds |
 | 36-task native coding comparison | 25/36 passed, up from 24/36. Seven of the 12 held-out tasks passed. |
 | 23,559-token coding prompt with both Neural Engine packages | The implementation passed its checks. The full response stopped at 770 tokens with a larger output cap. |
 
-The [benchmark tables](BENCHMARKS.md#moe-arithmetic-across-verifier-widths) include the short-suite slowdown, broader-suite speedup and effect of the output cap.
+The [benchmark tables](BENCHMARKS.md#overlapping-draft-context-with-target-verification) include the two verifier changes, workload results and effect of the output cap.
 
 ## Manual M5 gates
 

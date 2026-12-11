@@ -12,14 +12,14 @@ By default, draft acceptance uses the canonical single-token target (`verifier=g
 
 Measured on an M5 Pro with 24 GiB unified memory using the [Pi coding profile](#kitani-qwen4-35b-a3b-uncensored), Q4 KV and a configured capacity of 262,144 tokens. Decode rates exclude prefill and include drafting, verification and rollback.
 
-| Workload | Previous kernel | Current kernel | Current executable checks |
+| Workload | Before Neural Engine overlap | Current profile | Current executable checks |
 |---|---:|---:|---:|
-| 36 fresh coding tasks in Python, JavaScript and SQLite | 154.5 tok/s | **161.2 tok/s** | 25/36 passed, up from 24/36 |
-| Three fresh coding tasks in the live suite | 159.4 tok/s | **151.6–152.2 tok/s** | 6/6 passed across two rounds |
-| Tokenizer edit with prompt copying | 320.2 tok/s | **330.5–338.9 tok/s** | 2/2 passed |
-| Cold prefill on a 23,559-token coding prompt | See benchmark notes | **999.5 tok/s** | Engram and draft context ran on the Neural Engine |
+| 36 fresh coding tasks in Python, JavaScript and SQLite | 159.8 tok/s | **162.3 tok/s** | 25/36 passed on both profiles |
+| Three fresh coding tasks in the live suite | 151.6–152.2 tok/s | **157.4 tok/s** | 3/3 passed |
+| Tokenizer edit with prompt copying | 330.5–338.9 tok/s | **344.0 tok/s** | 1/1 passed |
+| Cold prefill on a 23,559-token coding prompt | 999.5 tok/s | **1,009.5 tok/s** | The interval solution passed and both Neural Engine paths ran |
 
-The 36-task comparison ran each task once per kernel. The previous live-suite numbers come from one round. The current kernel passed all 92 native verification cases. [Detailed results](docs/BENCHMARKS.md#moe-arithmetic-across-verifier-widths)
+The 36-task comparison ran each task once per profile. The previous live-suite numbers come from two rounds and the current numbers come from one. The current engine passed all 92 native verification cases. [Detailed results](docs/BENCHMARKS.md#overlapping-draft-context-with-target-verification)
 
 ### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 

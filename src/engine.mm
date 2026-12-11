@@ -2984,6 +2984,8 @@ struct SpecVerifyPlan {
         ReusableBatchHandle batch_b_long{};
         ReusableBatchHandle batch_b_sample{};
         ReusableBatchHandle batch_b_long_sample{};
+        std::array<ReusableBatchHandle,2> early_context{};
+        std::array<ReusableBatchHandle,2> after_context{};
         BufferSlice bound_engram{};
     };
 
@@ -3035,6 +3037,11 @@ struct SpecVerifyPlan {
     void release_batches() noexcept {
         for (auto& m_slots : slots) {
             for (auto& s : m_slots) {
+                for (auto* segment : {&s.early_context, &s.after_context}) {
+                    for (auto& batch : *segment) {
+                        if (batch.id) { try { arena.rt.release_reusable_batch(batch); } catch (...) {} batch = {}; }
+                    }
+                }
                 if (s.batch_b_long_sample.id) { try { arena.rt.release_reusable_batch(s.batch_b_long_sample); } catch (...) {} s.batch_b_long_sample = {}; }
                 if (s.batch_b_sample.id) { try { arena.rt.release_reusable_batch(s.batch_b_sample); } catch (...) {} s.batch_b_sample = {}; }
                 if (s.batch_b_long.id) { try { arena.rt.release_reusable_batch(s.batch_b_long); } catch (...) {} s.batch_b_long = {}; }
@@ -3531,26 +3538,29 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
                          const SpecVerifyPlan& plan, BufferSlice engram_staged, DType engram_row_format,
                          std::uint32_t M, std::uint32_t state_bank, std::uint32_t max_context,
                          bool norm_topk, bool interleaved_gate_up, bool include_qsa_topk, bool q4_kv,
-                         bool partitioned_mpp, bool capture_dflash2, BufferSlice token_seen = {}) {
+                         bool partitioned_mpp, bool capture_dflash2, BufferSlice token_seen = {},
+                         std::uint32_t first_layer = 1u, std::uint32_t end_layer = num_hidden_layers) {
     const auto& pipes = model_cache.pipes;
-    // Layer 1 PLE (1-based Layer 2): FP32-native batched Engram injection + history snapshot + stream_sq[0].
-    const auto token_bytes = static_cast<std::uint32_t>(engram_staged.size_bytes / M);
-    const auto pp = ple_params(M, token_bytes == page_bytes_per_token ? format::engram_page_bytes : token_bytes,
-                               engram_row_format);
-    const auto& ple_w = model_cache.ple;
-    if (!model_cache.use_ane_ple(M)) {
-        launch(rt, pipes.get<ple_unpack>(), pp, {M * ple_embed_dim}, tg128, threads, {engram_staged, plan.ple_embed});
-        launch(rt, pipes.get<linear_q4_batch>(), LmHeadParams{M, ple_embed_dim, SH, 0}, {ceil_div(SH, 8u)}, tg128, groups,
-               {plan.ple_embed, ple_w.key.slice, plan.ple_keys}, false);
-        launch(rt, pipes.get<linear_q4_batch>(), LmHeadParams{M, ple_embed_dim, H, 0}, {ceil_div(H, 8u)}, tg128, groups,
-               {plan.ple_embed, ple_w.value.slice, plan.ple_values}, true);
-    }
-    launch(rt, pipes.get<ple_fp32_batch>(), pp, {S, 1}, tg256, groups,
-           {plan.streams, plan.ple_keys, plan.ple_values, ple_w.norm_key.slice, ple_w.norm_query.slice,
-            ple_w.norm_conv.slice, ple_w.conv.slice, seq.ple_history, seq.ple_history_backup, plan.stream_sq[0]});
+    if (first_layer == 1u) {
+        // Layer 1 PLE (1-based Layer 2): FP32-native batched Engram injection + history snapshot + stream_sq[0].
+        const auto token_bytes = static_cast<std::uint32_t>(engram_staged.size_bytes / M);
+        const auto pp = ple_params(M, token_bytes == page_bytes_per_token ? format::engram_page_bytes : token_bytes,
+                                   engram_row_format);
+        const auto& ple_w = model_cache.ple;
+        if (!model_cache.use_ane_ple(M)) {
+            launch(rt, pipes.get<ple_unpack>(), pp, {M * ple_embed_dim}, tg128, threads, {engram_staged, plan.ple_embed});
+            launch(rt, pipes.get<linear_q4_batch>(), LmHeadParams{M, ple_embed_dim, SH, 0}, {ceil_div(SH, 8u)}, tg128, groups,
+                   {plan.ple_embed, ple_w.key.slice, plan.ple_keys}, false);
+            launch(rt, pipes.get<linear_q4_batch>(), LmHeadParams{M, ple_embed_dim, H, 0}, {ceil_div(H, 8u)}, tg128, groups,
+                   {plan.ple_embed, ple_w.value.slice, plan.ple_values}, true);
+        }
+        launch(rt, pipes.get<ple_fp32_batch>(), pp, {S, 1}, tg256, groups,
+               {plan.streams, plan.ple_keys, plan.ple_values, ple_w.norm_key.slice, ple_w.norm_query.slice,
+                ple_w.norm_conv.slice, ple_w.conv.slice, seq.ple_history, seq.ple_history_backup, plan.stream_sq[0]});
 
-    // Layers 1..39
-    for (std::uint32_t l = 1; l < num_hidden_layers; ++l) {
+    }
+
+    for (std::uint32_t l = first_layer; l < end_layer; ++l) {
         const auto& layer = model_cache.layers[l];
         const auto& state = seq.layers[l];
         encode_spec_hc(rt, pipes, plan, layer.attn_mix, M, true, 0u);
@@ -3568,6 +3578,8 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
         encode_spec_hc(rt, pipes, plan, layer.mlp_mix, M, true, 1u);
         encode_spec_moe(rt, pipes, plan, layer.moe, M, norm_topk, interleaved_gate_up, 0u, true);
     }
+
+    if (end_layer < num_hidden_layers) return;
 
     // Final HC (reads plan.streams -> writes plan.mixed; plan.streams retains verify_trunk_h[0..M-1] intact!).
     encode_spec_hc(rt, pipes, plan, model_cache.final_mix, M, false, 0u);
@@ -4353,7 +4365,7 @@ struct Qwen4Engine::Impl {
     }
 
     SpecVerifyPlan::BatchSlot& ensure_spec_batch_slot(std::uint32_t M, std::uint32_t bank,
-                                                      bool need_qsa_topk, bool sampled = false) {
+                                                      bool need_qsa_topk, bool sampled = false, bool early_context = false) {
         auto& plan = *spec_plan;
         const bool partitioned_mpp = options.q4_kv_cache && !need_qsa_topk && M >= 5 &&
                                      model_cache.pipes.has_mpp && sequence->tokens.size() + M >= 512;
@@ -4372,6 +4384,26 @@ struct Qwen4Engine::Impl {
                 rt.begin_reusable_batch("Qwen4 Spec Batch A (Layer 0)");
                 encode_spec_batch_a(rt, model_cache, *sequence, plan, M, bank, norm_topk, interleaved_gate_up);
                 slot.batch_a = rt.finish_reusable_batch();
+            }
+            if (early_context) {
+                const auto key = std::size_t{need_qsa_topk};
+                constexpr auto after_taps = dflash2_tap_layers.back() + 1;
+                if (!slot.early_context[key].id) {
+                    rt.begin_reusable_batch("Qwen4 verifier through DFlash2 taps");
+                    encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
+                                        M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up,
+                                        need_qsa_topk, options.q4_kv_cache, partitioned_mpp, true, {}, 1u, after_taps);
+                    slot.early_context[key] = rt.finish_reusable_batch();
+                }
+                if (!slot.after_context[key].id) {
+                    rt.begin_reusable_batch("Qwen4 verifier after DFlash2 taps");
+                    encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
+                                        M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up,
+                                        need_qsa_topk, options.q4_kv_cache, partitioned_mpp, false, {},
+                                        after_taps, num_hidden_layers);
+                    slot.after_context[key] = rt.finish_reusable_batch();
+                }
+                return slot;
             }
             if (sampled) {
                 sampling.ensure_buffers(rt);
@@ -6396,9 +6428,11 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
             M, H, V, 0u, verify_eff_k, SpecVerifyPlan::topk_groups,
             sampling.opts.presence_penalty, sampling.opts.repeat_penalty, 0u, use_penalties ? V : 0u, 0u, 0u};
     }
-    auto& slot = ensure_spec_batch_slot(M, bank, need_qsa_topk, do_sample);
+    const bool early_context = !do_sample && spec.mode == SpeculativeMode::dflash2 && options.runtime.max_in_flight >= 3u &&
+        dflash2_plan && s.dflash2_pending_count == 0u && s.dflash2_kv_pos == pos && use_ane_draft_context(1u);
+    auto& slot = ensure_spec_batch_slot(M, bank, need_qsa_topk, do_sample, early_context);
     const double slot_ms = ms_since(t_slot0);
-    const auto active_batch_b = do_sample
+    const auto active_batch_b = early_context ? slot.early_context[need_qsa_topk] : do_sample
         ? (need_qsa_topk ? slot.batch_b_long_sample : slot.batch_b_sample)
         : (need_qsa_topk ? slot.batch_b_long : slot.batch_b);
 
@@ -6431,8 +6465,8 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     }
 
     s.valid = false;
-    Submission sub_a{}, sub_b{};
-    Timing timing_a{}, timing_b{};
+    Submission sub_a{}, sub_b{}, sub_tail{};
+    Timing timing_a{}, timing_b{}, timing_tail{};
     try {
         sub_a = rt.submit_reusable(slot.batch_a);
         if (model_cache.use_ane_ple(M)) {
@@ -6443,11 +6477,19 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         sub_b = use_event_overlap
             ? rt.submit_reusable(active_batch_b, std::pair{engram_event, wait_val})
             : rt.submit_reusable(active_batch_b);
+        if (early_context) sub_tail = rt.submit_reusable(slot.after_context[need_qsa_topk]);
         timing_b = rt.wait(sub_b);
         sub_b = {};
+        if (early_context) {
+            // The last target layers and LM head can finish while the ANE projects the taps.
+            project_draft_context(sp.dflash2_taps, M);
+            timing_tail = rt.wait(sub_tail);
+            sub_tail = {};
+        }
         timing_a = rt.wait(sub_a);
         sub_a = {};
     } catch (...) {
+        if (sub_tail.id) { try { (void)rt.wait(sub_tail); } catch (...) {} }
         if (sub_b.id) { try { (void)rt.wait(sub_b); } catch (...) {} }
         if (sub_a.id) { try { (void)rt.wait(sub_a); } catch (...) {} }
         throw;
@@ -6459,7 +6501,8 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     }
 
     double verify_gpu_ms = 0.0;
-    if (timing_a.gpu_ms && timing_b.gpu_ms) verify_gpu_ms = *timing_a.gpu_ms + *timing_b.gpu_ms;
+    if (timing_a.gpu_ms && timing_b.gpu_ms && (!early_context || timing_tail.gpu_ms))
+        verify_gpu_ms = *timing_a.gpu_ms + *timing_b.gpu_ms + timing_tail.gpu_ms.value_or(0.0);
 
     // 3. Accept against the full-vocabulary batched target (exact rejection sampling when sampling.active()).
     std::uint32_t accepted = 0;
@@ -6580,9 +6623,9 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
             }
         }
     };
-    // The target verifier has completed. Rollback mutates recurrent state and cache rings,
-    // while the ANE reads only the committed prefix of its finished target-tap buffer.
-    const bool overlap_context = need_rollback && spec.mode == SpeculativeMode::dflash2 &&
+    // Rollback can overlap the ANE projection of the committed taps when the
+    // projection has not already run alongside the tail of target verification.
+    const bool overlap_context = !early_context && need_rollback && spec.mode == SpeculativeMode::dflash2 &&
                                  dflash2_plan && s.dflash2_pending_count == 0 && s.dflash2_kv_pos == pos &&
                                  use_ane_draft_context(committed);
     const auto finish_rollback = [&](Batch& batch) {
@@ -6629,8 +6672,10 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         std::cerr << "  [spec pos=" << pos << " M=" << M << " acc=" << accepted
                   << "] draft_w=" << draft_ms << " draft_g=" << draft_gpu_ms
                   << " state=" << spec_state_ms << " icb=" << slot_ms
-                  << " ver_sub_w=" << (timing_a.host_encode_ms + timing_b.host_encode_ms + timing_b.host_submit_to_feedback_ms)
-                  << " ver_g=" << (timing_a.gpu_ms.value_or(0.0) + timing_b.gpu_ms.value_or(0.0))
+                  << " ver_sub_w=" << (timing_a.host_encode_ms + timing_b.host_encode_ms + timing_tail.host_encode_ms +
+                      (early_context ? timing_tail.host_submit_to_feedback_ms : timing_b.host_submit_to_feedback_ms))
+                  << " ver_g=" << (timing_a.gpu_ms.value_or(0.0) + timing_b.gpu_ms.value_or(0.0) +
+                                      timing_tail.gpu_ms.value_or(0.0))
                   << " rb_w=" << rb_wall_ms << " sync_w=" << sync_wall_ms
                   << " tot_w=" << ms_since(step_start) << '\n';
     }
@@ -6645,7 +6690,15 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     }
     if (dflash2_cache.loaded) {
         const auto df2_gpu = append_dflash2_pending_taps(sp.dflash2_taps, committed);
-        if (overlap_context) dflash2_plan->pending_context_projected = true;
+        if (early_context && committed < M) {
+            // Each output part keeps the committed prefix and drops the rejected rows.
+            constexpr auto stride = AneDraftContext::kv_dim;
+            auto* projected = mapped<float>(rt, dflash2_plan->ane_context_kv);
+            for (std::size_t part = 1; part < AneDraftContext::parts; ++part)
+                std::memmove(projected + part * committed * stride, projected + part * M * stride,
+                             committed * stride * sizeof(float));
+        }
+        if (early_context || overlap_context) dflash2_plan->pending_context_projected = true;
         if (df2_gpu) verify_gpu_ms += *df2_gpu;
     }
     s.tokens.insert(s.tokens.end(), cand.begin(), cand.begin() + committed);
