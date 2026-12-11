@@ -56,6 +56,7 @@ struct alignas(16) QSAParams {
 enum : u32 {
     qsa_union_rows = 4,
     qsa_union_groups_per_row = 513,
+    qsa_short_cache_tokens = 128,
 };
 
 struct alignas(16) QSAIndexerParams {

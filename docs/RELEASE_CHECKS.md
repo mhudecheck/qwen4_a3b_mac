@@ -16,6 +16,7 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 | Trained draft after restart | The cold 23,559-token coding request produced the same passing 637-token answer at 147.60 decode tok/s. Both Neural Engine projections and Pi streaming passed. |
 | Consistent prompt-copy probe | All 222 compared target activations matched across the original and fitted drafts. A 969-token verbatim code copy returned the full source at 578.77 decode tok/s. |
 | Confidence cutoff after restart | The cold 23,559-token coding request returned the same passing 637-token answer at 146.32 decode tok/s. Both Neural Engine paths and streaming passed. |
+| Shared Q4 key and value loads | All 80 isolated fixtures matched bit for bit. The eligible attention shapes ran 13.04% faster by median. The paired full-suite rates were 178.16 and 177.88 tok/s with identical replies. |
 
 The [updated benchmark tables](BENCHMARKS.md#integrated-server-validation) report the per-task timing, reasoning retry and draft experiments.
 

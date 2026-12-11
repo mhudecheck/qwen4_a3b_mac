@@ -155,6 +155,7 @@ constexpr auto qsa_norm_rope_batch_q4kv = "qsa_norm_rope_cache_batch_q4kv_kernel
 constexpr auto qsa_sparse_prefill_q4kv = "qsa_sparse_attn_q4kv_prefill_kernel"sv;
 constexpr auto qsa_sparse_flash_q4kv = "qsa_sparse_attn_flash_q4kv_kernel"sv;
 constexpr auto qsa_sparse_flash_batch_q4kv = "qsa_sparse_attn_flash_batch_q4kv_kernel"sv;
+constexpr auto qsa_query_pair_q4kv = "qsa_query_pair_q4kv_kernel"sv;
 constexpr auto qsa_verify_union = "qsa_verify_union_kernel"sv;
 constexpr auto qsa_verify_sparse_fallback = "qsa_verify_sparse_fallback_kernel"sv;
 constexpr auto moe_q3_gu_v2 = "moe_q3_gate_up_swiglu_v2_kernel"sv;
@@ -223,7 +224,7 @@ constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2_screen
     qsa_idx_score_batch, qsa_idx_topk_batch, qsa_sparse_flash_batch, qsa_sparse_combine_batch,
     ple_fp32_batch, ple_history_rollback,
     qsa_norm_cache_q4kv, qsa_norm_rope_fused_q4kv, qsa_norm_rope_batch_q4kv,
-    qsa_sparse_prefill_q4kv, qsa_sparse_flash_q4kv, qsa_sparse_flash_batch_q4kv,
+    qsa_sparse_prefill_q4kv, qsa_sparse_flash_q4kv, qsa_sparse_flash_batch_q4kv, qsa_query_pair_q4kv,
     qsa_verify_union, qsa_verify_sparse_fallback,
     moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_dedup, moe_q3_dr_dedup, moe_q3_dr_paired,
     q4_dequant_half, cast_f32_to_f16, moe_prefill_plan, moe_prefill_gather, moe_prefill_scatter,
@@ -3056,6 +3057,17 @@ struct DFlash2Plan {
     explicit DFlash2Plan(Metal4Runtime& rt) : arena(rt, false, ResidencyGroup::mtp) {}
 };
 
+enum class SpecQsaPath : std::uint32_t { split, partitioned_mpp, paired_queries };
+
+bool qsa_query_pairs_share_splits(std::size_t pos, std::uint32_t rows) {
+    constexpr std::uint32_t partitions = 8;
+    // Between two adjacent query rows a split grows only if the first
+    // causal key count is a multiple of the number of partitions.
+    const auto last_pair_key_count = pos + (rows / 2u) * 2u - 1u;
+    const auto next_boundary = ((pos + partitions) / partitions) * partitions;
+    return (pos & 1u) == 0 || next_boundary > last_pair_key_count;
+}
+
 // Persistent batched M=2..8 speculative verify scratch & lazily cached reusable ICBs (Parts C & E).
 struct SpecVerifyPlan {
     static constexpr std::uint32_t qsa_partitions = 8;
@@ -3103,8 +3115,8 @@ struct SpecVerifyPlan {
     BufferSlice topk_out_vals{}, topk_out_ids{}, topk_out_has_nan{};
     BufferSlice dflash2_taps{}, topk_seen_rows{};
 
-    // Indexed by [M - 2][state_bank] for M in 2..8 and state_bank in 0..1.
-    std::array<std::array<BatchSlot, 4>, max_spec_m - 1> slots{};
+    // Each attention path has separate recorded dispatches for the two state banks.
+    std::array<std::array<BatchSlot, 6>, max_spec_m - 1> slots{};
 
     explicit SpecVerifyPlan(Metal4Runtime& rt) : arena(rt) {}
     ~SpecVerifyPlan() { release_batches(); }
@@ -3541,7 +3553,7 @@ void encode_spec_deltanet(Metal4Runtime& rt, const PipelineCache& pipes, const S
 void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVerifyPlan& plan,
                      const QsaWeights& w, const LayerState& state, std::uint32_t M,
                      std::uint32_t max_context, std::uint32_t sq_out_idx, bool include_topk, bool q4_kv,
-                     bool partitioned_mpp) {
+                     SpecQsaPath path) {
     const QSAParams qp{1, M, 1, max_context, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim, 0,
                        rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))};
     constexpr std::uint32_t total_qsa_rows = 2 * Q + 2 * KV + indexer_qk_dim;
@@ -3574,10 +3586,14 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
                {num_key_value_heads, tiles, SpecVerifyPlan::qsa_partitions}, tg128, groups,
                {plan.qsa_query, plan.qsa_gate, state.keys, state.values, plan.qsa_partial_ml,
                 plan.qsa_partial_o, plan.qsa_union_keys, plan.qsa_union_counts});
-    } else if (partitioned_mpp) {
+    } else if (path == SpecQsaPath::partitioned_mpp) {
         launch(rt, pipes.get_mpp<qsa_dense_prefill_q4kv_mpp>(), plan.dense_qsa_params,
                {num_key_value_heads, ceil_div(M, 4u), SpecVerifyPlan::qsa_partitions}, tg128, groups,
                {plan.qsa_query, plan.qsa_gate, state.keys, state.values, plan.qsa_partial_ml, plan.qsa_partial_o});
+    } else if (path == SpecQsaPath::paired_queries) {
+        launch(rt, pipes.get<qsa_query_pair_q4kv>(), plan.step_state,
+               {4, SpecVerifyPlan::qsa_partitions, ceil_div(M, 2u)}, tg128, groups,
+               {plan.qsa_query, state.keys, state.values, plan.qsa_partial_o, plan.qsa_partial_ml});
     } else {
         launch(rt, q4_kv ? pipes.get<qsa_sparse_flash_batch_q4kv>() : pipes.get<qsa_sparse_flash_batch>(),
                plan.step_state, {4, SpecVerifyPlan::qsa_partitions, M}, tg256, groups,
@@ -3648,7 +3664,7 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
                          const SpecVerifyPlan& plan, BufferSlice engram_staged, DType engram_row_format,
                          std::uint32_t M, std::uint32_t state_bank, std::uint32_t max_context,
                          bool norm_topk, bool interleaved_gate_up, bool include_qsa_topk, bool q4_kv,
-                         bool partitioned_mpp, bool capture_dflash2, BufferSlice token_seen = {},
+                         SpecQsaPath path, bool capture_dflash2, BufferSlice token_seen = {},
                          std::uint32_t first_layer = 1u, std::uint32_t end_layer = num_hidden_layers) {
     const auto& pipes = model_cache.pipes;
     if (first_layer == 1u) {
@@ -3683,7 +3699,7 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
             encode_spec_deltanet(rt, pipes, plan, layer.delta, state, M, state_bank, 1u);
         } else {
             encode_spec_qsa(rt, pipes, plan, layer.qsa, state, M, max_context, 1u, include_qsa_topk, q4_kv,
-                            partitioned_mpp);
+                            path);
         }
         encode_spec_hc(rt, pipes, plan, layer.mlp_mix, M, true, 1u);
         encode_spec_moe(rt, pipes, plan, layer.moe, M, norm_topk, interleaved_gate_up, 0u, true);
@@ -4524,7 +4540,12 @@ struct Qwen4Engine::Impl {
         auto& plan = *spec_plan;
         const bool partitioned_mpp = !plan.consistent_verify && options.q4_kv_cache && !need_qsa_topk && M >= 5 &&
                                      model_cache.pipes.has_mpp && sequence->tokens.size() + M >= 512;
-        auto& slot = plan.slots[M - 2][bank + (partitioned_mpp ? 2u : 0u)];
+        const bool paired_queries = options.q4_kv_cache && !need_qsa_topk && M >= 3 &&
+                                    sequence->tokens.size() + M <= qsa_short_cache_tokens &&
+                                    qsa_query_pairs_share_splits(sequence->tokens.size(), M);
+        const auto path = paired_queries ? SpecQsaPath::paired_queries
+                         : partitioned_mpp ? SpecQsaPath::partitioned_mpp : SpecQsaPath::split;
+        auto& slot = plan.slots[M - 2][bank + 2u * static_cast<std::uint32_t>(path)];
         const auto row_format = streamer ? streamer->header().row_format : DType::Q4_BLOCK32;
         if (!slot.bound_engram.buffer.id) {
             const auto bytes_tok = streamer ? streamer->staged_bytes() : std::uint64_t{page_bytes_per_token};
@@ -4547,14 +4568,14 @@ struct Qwen4Engine::Impl {
                     rt.begin_reusable_batch("Qwen4 verifier through DFlash2 taps");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up,
-                                        need_qsa_topk, options.q4_kv_cache, partitioned_mpp, true, {}, 1u, after_taps);
+                                        need_qsa_topk, options.q4_kv_cache, path, true, {}, 1u, after_taps);
                     slot.early_context[key] = rt.finish_reusable_batch();
                 }
                 if (!slot.after_context[key].id) {
                     rt.begin_reusable_batch("Qwen4 verifier after DFlash2 taps");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up,
-                                        need_qsa_topk, options.q4_kv_cache, partitioned_mpp, false, {},
+                                        need_qsa_topk, options.q4_kv_cache, path, false, {},
                                         after_taps, num_hidden_layers);
                     slot.after_context[key] = rt.finish_reusable_batch();
                 }
@@ -4567,14 +4588,14 @@ struct Qwen4Engine::Impl {
                     rt.begin_reusable_batch("Qwen4 Spec Batch B Sample (Layers 1..39 + TopK)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
-                                        options.q4_kv_cache, partitioned_mpp, dflash2_cache.loaded, plan.topk_seen_rows);
+                                        options.q4_kv_cache, path, dflash2_cache.loaded, plan.topk_seen_rows);
                     slot.batch_b_sample = rt.finish_reusable_batch();
                 }
                 if (need_qsa_topk && !slot.batch_b_long_sample.id) {
                     rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx Sample (Layers 1..39 + TopK)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
-                                        options.q4_kv_cache, partitioned_mpp, dflash2_cache.loaded, plan.topk_seen_rows);
+                                        options.q4_kv_cache, path, dflash2_cache.loaded, plan.topk_seen_rows);
                     slot.batch_b_long_sample = rt.finish_reusable_batch();
                 }
             } else {
@@ -4582,14 +4603,14 @@ struct Qwen4Engine::Impl {
                     rt.begin_reusable_batch("Qwen4 Spec Batch B (Layers 1..39 + LM)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
-                                        options.q4_kv_cache, partitioned_mpp, dflash2_cache.loaded);
+                                        options.q4_kv_cache, path, dflash2_cache.loaded);
                     slot.batch_b = rt.finish_reusable_batch();
                 }
                 if (need_qsa_topk && !slot.batch_b_long.id) {
                     rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx (Layers 1..39 + LM)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
-                                        options.q4_kv_cache, partitioned_mpp, dflash2_cache.loaded);
+                                        options.q4_kv_cache, path, dflash2_cache.loaded);
                     slot.batch_b_long = rt.finish_reusable_batch();
                 }
             }
@@ -10632,8 +10653,8 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             return std::memcmp(rt.map_shared(a).data(), rt.map_shared(b).data(), size) == 0;
         };
 
-        for (const std::uint32_t rows : {2u, 3u, 4u, 7u, 8u}) {
-            for (const std::uint32_t pos : {0u, 7u, 16u, 63u, 128u - rows, 129u - rows}) {
+        for (const std::uint32_t rows : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
+            for (const std::uint32_t pos : {0u, 1u, 7u, 8u, 16u, 63u, 128u - rows, 129u - rows}) {
                 const auto step = make_decode_step_state(pos, cap, rows);
                 Batch batch(rt, "Q4 paired short attention parity");
                 // A zero union count selects the full scalar implementation.
@@ -10653,6 +10674,22 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 check.require(same(ml0, ml1, rows * num_attention_heads * partitions * 2 * sizeof(float)),
                               "partial softmax changed" + location);
                 check.require(same(result0, result1, rows * Q * sizeof(Half)), "merged attention changed" + location);
+                if (pos + rows <= qsa_short_cache_tokens && qsa_query_pairs_share_splits(pos, rows)) {
+                    Batch paired(rt, "Q4 attention query row pairs");
+                    launch(rt, pipes.get<qsa_query_pair_q4kv>(), step,
+                           {4, partitions, ceil_div(rows, 2u)}, tg128, groups,
+                           {query.buffer, state.keys, state.values, o1, ml1});
+                    const auto pair_count = constant(rt, partitions);
+                    launch(rt, pipes.get<qsa_sparse_combine_batch>(), step, grid, qsa_merge_group(partitions), groups,
+                           {o1, ml1, gate.buffer, result1, pair_count}, false);
+                    (void)paired.finish();
+                    check.require(same(o0, o1, rows * Q * partitions * sizeof(float)),
+                                  "query pairs changed partial vectors" + location);
+                    check.require(same(ml0, ml1, rows * num_attention_heads * partitions * 2 * sizeof(float)),
+                                  "query pairs changed partial softmax" + location);
+                    check.require(same(result0, result1, rows * Q * sizeof(Half)),
+                                  "query pairs changed merged attention" + location);
+                }
             }
         }
     });

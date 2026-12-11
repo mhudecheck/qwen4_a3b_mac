@@ -254,7 +254,31 @@ An isolated Metal trial reused packed key and value loads for two adjacent query
 | 8 | 7.54% |
 | All fixtures | 8.07% |
 
-The 128-thread version improved 37 of 50 fixtures. A variant sharing both query rows and partitions in the serving 256-thread grid took 28.24% longer by median. These are isolated timings. Pi uses the existing short-attention kernel.
+The first 128-thread version improved 37 of 50 fixtures. A variant sharing both query rows and partitions in the serving 256-thread grid took 28.24% longer by median. These are isolated timings from the first implementation.
+
+The refined kernel keeps one set of packed keys and values in registers. The native verifier selects it when both rows of every pair use the same split boundaries, with at least three rows and at most 128 cached tokens. Each row still applies its own causal mask. Odd batches handle the last row in the same dispatch. The verifier records separate command buffers when the kernel or grid changes.
+
+| Verifier rows | Refined median paired GPU time reduction |
+|---:|---:|
+| 2 | −11.31% |
+| 3 | 3.78% |
+| 4 | 14.17% |
+| 5 | 19.42% |
+| 6 | 16.26% |
+| 7 | 16.86% |
+| 8 | 10.99% |
+| All 80 fixtures | 13.04% |
+
+All 80 fixtures matched partial outputs, softmax metadata and merged FP16 outputs bit for bit. Across widths four through eight the refined kernel improved every eligible isolated fixture. The native numerical suite also exercised odd row counts, split boundaries and the transition to the longer-context path.
+
+| Paired 36-task live run | Serving split path | Shared query-row loads |
+|---|---:|---:|
+| Pooled wall decode tok/s | 178.16 | 177.88 |
+| Passing tok/s | 141.39 | 141.16 |
+| Held-out wall decode tok/s | 175.69 | 175.15 |
+| Executable coding checks passed | 31/36 | 31/36 |
+
+All 36 replies matched exactly. The paired query path was eligible on 233 of 1,973 verifier cycles. The measured end-to-end rates were within 0.2% of each other.
 
 ### Adaptive prompt verification and Pi
 
@@ -738,6 +762,24 @@ A native shadow run tested whether replacing the first few DFlash2 mask embeddin
 | Rerun twenty-three with first seven embeddings blended halfway | 4.620 | 2,864 | 1,564 | 9 | 0 |
 
 Every rerun also paid for the initial seven-proposal pass. Among the 168 held-out windows where both unmodified drafts got the first seven tokens right, blending those embeddings halfway matched 463 suffix tokens compared with 466 for the unmodified twenty-three-proposal draft. A timing replay charged 48.993 ms for sixteen verifier rows and 72.057 ms for twenty-four, from the native wide-verifier measurements. It used the captured draft and verifier times for the stock path and gave the wide paths credit for every matching proposal before the confidence cutoff. Always verifying fifteen estimated 97.36 tok/s and the fastest rerun estimated 65.00 tok/s, compared with 168.67 tok/s for stock over the same anchors. Choosing with advance knowledge of every accepted length estimated 173.92 tok/s. The confidence policy selected on 960 passing training windows kept the stock draft. These rates replay the same anchor positions and differ from end-to-end throughput measurements.
+
+#### Training the suffix draft on seven known tokens
+
+The fitted draft learned to continue after seven supplied token embeddings. The fit folded group-bias updates into the deployed Q4 draft and used the archived target scores where they agreed with the emitted tokens. On the offline held-out split, the fifteen-proposal draft matched 738 suffix tokens after the known prefix, compared with 508 before fitting. The twenty-three-proposal draft matched 723, compared with 492.
+
+The native shadow reproduced all 36 production replies and all 31 executable passes. It retained 518 windows with complete labels where the first draft reached seven proposals at the 0.45 confidence cutoff. On 138 held-out windows, all seven of those proposals matched the emitted target tokens.
+
+| Native replay on those 138 held-out windows | Matching tokens after the first seven | Matching suffix at the cutoff | Windows with 15 or more matches | Optimistic decode tok/s |
+|---|---:|---:|---:|---:|
+| Original seven-proposal draft | 0 | 0 | 0 | 269.71 |
+| Original fifteen-proposal draft with masks | 418 | 356 | 7 | 199.41 |
+| Original fifteen-proposal draft with supplied prefix | 201 | 179 | 2 | 171.07 |
+| Trained fifteen-proposal draft with supplied prefix | 303 | 277 | 4 | 184.41 |
+| Original twenty-three-proposal draft with masks | 426 | 363 | 7 | 139.94 |
+| Original twenty-three-proposal draft with supplied prefix | 201 | 179 | 2 | 119.36 |
+| Trained twenty-three-proposal draft with supplied prefix | 299 | 281 | 4 | 128.30 |
+
+The timing replay adds each measured wide draft call and the previously measured wide target cost to the initial seven-proposal draft call. It gives the longer paths credit for all matches before the first rejection and assumes advance knowledge that the initial seven are correct. The fifteen-proposal fitted path averaged 10.20 emitted tokens including the target bonus. It would need about 34 ms per full cycle to reach 300 tok/s on these selected anchors. The target pass alone currently costs about 49 ms.
 
 The native prefill path can also collect draft training examples in batches. On all 36 synthetic coding requests, it consumed the archived prompt followed by the exact production output IDs in chunks up to 128 tokens. The full-vocabulary head labeled every row, and the capture saved the five target activations used by DFlash2. To check whether those labels can supervise multi-token drafts, each row was compared with the next token from the original production reply.
 

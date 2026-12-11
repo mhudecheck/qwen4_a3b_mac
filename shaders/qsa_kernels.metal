@@ -4318,6 +4318,119 @@ inline void qsa_sparse_attn_short_q4kv(
     }
 }
 
+// Dispatch one four-SIMD group per logical split and pair of consecutive query rows.
+kernel void qsa_query_pair_q4kv_kernel(
+    constant DecodeStepState& step [[buffer(0)]], device const half* query [[buffer(1)]],
+    device const uchar* key_cache [[buffer(2)]], device const uchar* value_cache [[buffer(3)]],
+    device float* partial_o [[buffer(4)]], device float2* partial_ml [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint heads = 16, head_width = 256, partitions = 8, head_bytes = 144;
+    const uint row0 = group.z * 2u;
+    if (row0 >= step.query_tokens || step.head_dim != head_width || group.x >= 4u || group.y >= partitions ||
+        step.pos > qsa_short_cache_tokens || step.query_tokens > qsa_short_cache_tokens - step.pos ||
+        step.pos + step.query_tokens > min(step.kv_capacity, step.token_budget))
+        return;
+    const uint count = min(step.query_tokens - row0, 2u);
+    const uint part = group.y;
+    const uint kv_head = group.x / 2u, q_base = group.x * 4u;
+    const uint first_kv_len = step.pos + row0 + 1u;
+    if (count == 2u && first_kv_len % partitions == 0u) return;
+    const uint chunk = (first_kv_len + partitions - 1u) / partitions;
+    const uint split_begin = part * chunk;
+    const uint split_end = split_begin + chunk;
+    const uint visible_end = min(split_end, first_kv_len + count - 1u);
+    threadgroup float4 q_even[2][4][32], q_odd[2][4][32];
+    threadgroup float partial_qk[2][4][16];
+    threadgroup float4 partial_e_tg[4][32], partial_o_tg[4][32];
+
+    for (uint r = 0; r < count; ++r) {
+        const auto q = reinterpret_cast<device const half4*>(
+            query + ((ulong(row0 + r) * heads + q_base + sg) * head_width));
+        const float4 q0 = float4(q[2u * lane]) * step.softmax_scale;
+        const float4 q1 = float4(q[2u * lane + 1u]) * step.softmax_scale;
+        q_even[r][sg][lane] = float4(q0.x, q1.x, q0.z, q1.z);
+        q_odd[r][sg][lane] = float4(q0.y, q1.y, q0.w, q1.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint keys[4], values[4];
+    half key_scales[4], value_scales[4];
+    uint positions[4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i) {
+        const uint pos = split_begin + sg * 4u + i;
+        positions[i] = pos;
+        if (pos < visible_end) {
+            const ulong offset = (ulong(pos) * 2u + kv_head) * head_bytes;
+            const auto k = key_cache + offset;
+            const auto v = value_cache + offset;
+            keys[i] = reinterpret_cast<device const uint*>(k)[lane];
+            key_scales[i] = reinterpret_cast<device const half*>(k + 128u)[lane >> 2u];
+            values[i] = reinterpret_cast<device const uint*>(v)[lane];
+            value_scales[i] = reinterpret_cast<device const half*>(v + 128u)[lane >> 2u];
+        }
+    }
+    for (uint row = 0; row < count; ++row) {
+        const uint end = min(split_end, first_kv_len + row);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            if (positions[i] < end) {
+                const uint word = keys[i];
+                const float scale = float(key_scales[i]);
+                const float4 ke = float4(qsa_q4_even_centered_u8(word, word >> 8u));
+                const float4 ko = float4(qsa_q4_odd_centered_u8(word, word >> 8u));
+                #pragma clang loop unroll(full)
+                for (uint q = 0; q < 4u; ++q) {
+                    const float score = simd_sum((dot(q_even[row][q][lane], ke) + dot(q_odd[row][q][lane], ko)) * scale);
+                    if (lane == 0) partial_qk[row][q][sg * 4u + i] = score;
+                }
+            } else if (lane == 0) {
+                #pragma clang loop unroll(full)
+                for (uint q = 0; q < 4u; ++q)
+                    partial_qk[row][q][sg * 4u + i] = -INFINITY;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint row = 0; row < count; ++row) {
+        const uint end = min(split_end, first_kv_len + row);
+        for (uint q = 0; q < 4u; ++q) {
+            const float score = lane < 16u ? partial_qk[row][q][lane] : -INFINITY;
+            const float max_score = simd_max(score);
+            const float w = score > -INFINITY ? exp(score - max_score):0.0f;
+            const float sum = simd_sum(w);
+            float4 even = 0.0f, odd = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4u; ++i) {
+                if (positions[i] < end) {
+                    const uint word = values[i];
+                    const float scale = float(value_scales[i]);
+                    const float ws = simd_shuffle(w, sg * 4u + i) * scale;
+                    even = fma(ws, float4(qsa_q4_even_centered_u8(word, word >> 8u)), even);
+                    odd = fma(ws, float4(qsa_q4_odd_centered_u8(word, word >> 8u)), odd);
+                }
+            }
+            partial_e_tg[sg][lane] = even;
+            partial_o_tg[sg][lane] = odd;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                const ulong output = ((ulong(row0 + row) * heads + q_base + q) * partitions + part);
+                auto dst = reinterpret_cast<device float4*>(partial_o + output * head_width);
+                const float4 even_sum = ((partial_e_tg[0][lane] + partial_e_tg[1][lane]) +
+                                         (partial_e_tg[2][lane] + partial_e_tg[3][lane])) + 0.0f;
+                const float4 odd_sum = ((partial_o_tg[0][lane] + partial_o_tg[1][lane]) +
+                                         (partial_o_tg[2][lane] + partial_o_tg[3][lane])) + 0.0f;
+                dst[2u * lane] = float4(even_sum.x, odd_sum.x, even_sum.z, odd_sum.z);
+                dst[2u * lane + 1u] = float4(even_sum.y, odd_sum.y, even_sum.w, odd_sum.w);
+                if (lane == 0) partial_ml[output] = float2(max_score, sum);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
     constant DecodeStepState& step [[buffer(0)]],
     device const half* query [[buffer(1)]],
@@ -4338,7 +4451,7 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
     threadgroup Scratch scratch;
     const uint kv_len = step.pos + step.query_tokens;
     if (step.head_dim == 256u && num_groups.y == 8u && num_groups.z == step.query_tokens &&
-        kv_len <= min(step.kv_capacity, 128u) && kv_len <= step.token_budget &&
+        kv_len <= min(step.kv_capacity, uint(qsa_short_cache_tokens)) && kv_len <= step.token_budget &&
         ((reinterpret_cast<ulong>(key_cache) | reinterpret_cast<ulong>(value_cache)) & 3ul) == 0ul) {
         // Four groups write eight unchanged logical partitions. The remaining
         // groups are empty, so short and long contexts can share a verifier ICB.
