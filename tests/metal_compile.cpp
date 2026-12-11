@@ -2,6 +2,8 @@
 #include "qwen4/metal4_runtime.hpp"
 
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <unistd.h>
 #include <filesystem>
 #include <fstream>
@@ -64,11 +66,48 @@ void check() {
     if (rt.pipeline("alpha").handle.id != 1 || rt.pipeline("beta").handle.id != 2 ||
         rt.pipeline("gamma").handle.id != 3)
         throw std::runtime_error("failed or out-of-order compilation changed pipeline handles");
+    opts.project_include_dir = "shaders";
+    fixture.write("helpers.metal", R"msl(
+#include "math_utils.h"
+#include "q4_decode.h"
+kernel void helpers(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    uint packed = i == 0 ? 0x76543210u : 0xfedcba98u;
+    half4 a, b, c, d;
+    q4_decode_word_f16(packed, 0.25h, 1.0h, a, b);
+    q4_decode_word_f16<false>(packed, 0.25h, -1.0h, c, d);
+    for (uint j = 0; j < 4; ++j) {
+        out[i * 8 + j] = a[j]; out[i * 8 + 4 + j] = b[j];
+        out[16 + i * 8 + j] = c[j]; out[20 + i * 8 + j] = d[j];
+    }
+    const float sign = i == 0 ? -1.0f : 1.0f;
+    out[32 + i] = qwen_sigmoid(sign * 1000.0f);
+    out[34 + i] = qwen_sigmoid<true>(sign * 1000.0f);
+    out[36 + i] = qwen_sigmoid(sign * 0.0f);
+    out[38 + i] = qwen_sigmoid<true>(sign * INFINITY);
+    out[40 + i] = qwen_sigmoid(sign * NAN);
+}
+)msl");
+    rt.compile_shaders(std::array{"helpers"sv}, opts);
+    std::array<float, 42> output{};
+    const auto buffer = rt.allocate_buffer(sizeof(output));
+    const std::array args{BufferBinding{0, {buffer, 0, sizeof(output)}}};
+    rt.begin_batch("Math and Q4 contracts");
+    rt.dispatch({rt.pipeline("helpers").handle, {2}, {1}, DispatchMode::threadgroups, args});
+    (void)rt.wait(rt.submit());
+    std::memcpy(output.data(), rt.map_shared(args.front().slice).data(), sizeof(output));
+    rt.release_buffer(buffer);
+    for (unsigned i = 0; i < 32; ++i)
+        if (output[i] != float(i % 16) * 0.25f - 1.0f)
+            throw std::runtime_error("Q4 centering or nibble order changed");
+    for (unsigned i = 0; i < 2; ++i)
+        if (output[32 + i] != i || output[34 + i] != i || output[36 + i] != 0.5f ||
+            output[38 + i] != i || !std::isnan(output[40 + i]))
+            throw std::runtime_error("sigmoid edge cases changed");
 }
 } // namespace
 
 int main() {
     try { check(); }
     catch (const std::exception& ex) { std::cerr << ex.what() << '\n'; return 1; }
-    std::cout << "PASS Metal compilation errors, deterministic handles and recovery\n";
+    std::cout << "PASS Metal compilation errors, deterministic handles, recovery, Q4 decode and sigmoid\n";
 }

@@ -1,6 +1,8 @@
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "qwen4/shader_types.h"
+#include "math_utils.h"
+#include "q4_decode.h"
 
 using namespace metal;
 using namespace qwen4::shader;
@@ -374,34 +376,6 @@ inline float2 q4_dot(X x, device const uchar* w, device const uchar* up, uint k,
 // Speculative Batch-M (1 <= M <= 8) 1x-Weight-Read Q4 Helpers (Shared w/ MoE & DFlash2)
 // ============================================================================
 
-struct Q4WordNibbles {
-    half2 q04, q15, q26, q37;
-};
-
-// Decode 8 centered unsigned nibbles [-8, +7] ONCE per packed uint32 word,
-// then reuse across all M token activations in registers.
-inline Q4WordNibbles q4_decode_word(uint packed) {
-    const half2 q04 = as_type<half2>((packed & 0x000f000fu) | 0x64006400u) - half2(1032.0h);
-    const half2 q15 = as_type<half2>((packed & 0x00f000f0u) | 0x54005400u) - half2(72.0h);
-    const uint p8 = packed >> 8;
-    const half2 q26 = as_type<half2>((p8 & 0x000f000fu) | 0x64006400u) - half2(1032.0h);
-    const half2 q37 = as_type<half2>((p8 & 0x00f000f0u) | 0x54005400u) - half2(72.0h);
-    return {q04, q15, q26, q37};
-}
-
-// Low-register float2 accumulator: M >= 2 already provides >= 4 independent FMA chains
-// while halving per-token accumulator register footprint (10 regs vs 20 regs at M=5).
-inline void q4_nibbles_accum2(Q4WordNibbles qn, float4 x0, float4 x1, thread float2& acc) {
-    acc.x = fma(x0.x, float(qn.q04.x), acc.x);
-    acc.y = fma(x0.y, float(qn.q15.x), acc.y);
-    acc.x = fma(x0.z, float(qn.q26.x), acc.x);
-    acc.y = fma(x0.w, float(qn.q37.x), acc.y);
-    acc.x = fma(x1.x, float(qn.q04.y), acc.x);
-    acc.y = fma(x1.y, float(qn.q15.y), acc.y);
-    acc.x = fma(x1.z, float(qn.q26.y), acc.x);
-    acc.y = fma(x1.w, float(qn.q37.y), acc.y);
-}
-
 struct BatchAlignedFloatIn {
     device const float4* base;
     ulong row_vecs;
@@ -455,17 +429,6 @@ inline float q4_pick_m(thread const float v[M], uint m) {
     #pragma clang loop unroll(full)
     for (uint i = 1; i < M; ++i) r = (m == i) ? v[i] : r;
     return r;
-}
-
-inline void q4_decode_word_f16(uint packed, half scale, half bias8,
-                               thread half4& w0, thread half4& w1) {
-    const half2 q04 = fma(as_type<half2>((packed & 0x000f000fu) | 0x64006400u) - half2(1032.0h), scale, bias8);
-    const half2 q15 = fma(as_type<half2>((packed & 0x00f000f0u) | 0x54005400u) - half2(72.0h), scale, bias8);
-    const uint p8 = packed >> 8;
-    const half2 q26 = fma(as_type<half2>((p8 & 0x000f000fu) | 0x64006400u) - half2(1032.0h), scale, bias8);
-    const half2 q37 = fma(as_type<half2>((p8 & 0x00f000f0u) | 0x54005400u) - half2(72.0h), scale, bias8);
-    w0 = half4(q04.x, q15.x, q26.x, q37.x);
-    w1 = half4(q04.y, q15.y, q26.y, q37.y);
 }
 
 struct BatchPackedHeadIn {
@@ -761,7 +724,6 @@ constant constexpr uint hc_max_rank = 256;
 struct LmQ4Block32 { half scale; uchar packed[16]; };
 static_assert(sizeof(LmQ4Block32) == 18);
 
-inline float common_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 inline float group_sum(float x, threadgroup float* subgroup_sums,
                        uint tid, uint lane, uint sg, uint simd_count) {
@@ -873,7 +835,7 @@ kernel void rmsnorm_kernel(constant RMSNormParams& p [[buffer(0)]],
             output[base + j] = x * (1.0f + w);
         } else {
             const float z = gate[base + j];
-            const float a = common_sigmoid(z);
+            const float a = qwen_sigmoid<true>(z);
             output[base + j] = (x * w) * (p.mode == RMSNormMode::gated_silu ? z * a : a);
         }
     }
@@ -932,8 +894,8 @@ kernel void hyper_connection_mix_kernel(constant HyperConnParams& p [[buffer(0)]
                 if (s + 1 < streams) proj[r] = sum;
                 else {
                     const float z = sum * inv_streams;
-                    if (r < rank) proj[r] = z * common_sigmoid(z);
-                    else inject_weights_out[ulong(row) * streams + r - rank] = 2.0f * common_sigmoid(z);
+                    if (r < rank) proj[r] = z * qwen_sigmoid<true>(z);
+                    else inject_weights_out[ulong(row) * streams + r - rank] = 2.0f * qwen_sigmoid<true>(z);
                 }
             }
         }
@@ -949,7 +911,7 @@ kernel void hyper_connection_mix_kernel(constant HyperConnParams& p [[buffer(0)]
             dot = simd_sum(dot);
             if (lane == 0) {
                 const float u = (input[col] * inv_rms[s]) * (1.0f + float(hc_norm_w[col]));
-                mixed = fma(common_sigmoid(dot), u, mixed);
+                mixed = fma(qwen_sigmoid<true>(dot), u, mixed);
             }
         }
         if (lane == 0) mixed_out[ulong(row) * h + j] = mixed * inv_streams;
@@ -1250,8 +1212,8 @@ kernel void hc_mix_down_q4_g64_kernel(constant HyperConnParams& p [[buffer(0)]],
         : q4_dot<64>(x, w, nullptr, k, lane).x;
     const float z = value / float(streams);
     if (lane == 0) {
-        if (inject) inject_out[ulong(row) * streams + col - rank] = 2.0f * common_sigmoid(z);
-        else low_out[ulong(row) * rank + col] = z * common_sigmoid(z);
+        if (inject) inject_out[ulong(row) * streams + col - rank] = 2.0f * qwen_sigmoid<true>(z);
+        else low_out[ulong(row) * rank + col] = z * qwen_sigmoid<true>(z);
     }
 }
 
@@ -1277,7 +1239,7 @@ kernel void hc_mix_up_q4_g64_kernel(constant HyperConnParams& p [[buffer(0)]],
         const ulong j = ulong(lane >> 3) * h + col;
         device const uchar* w = mix_up_q4_g64 + j * q4_row_bytes<64>(hc_max_rank);
         const float gate = q4_dot_words<64, 4, false, 8>(x, w, nullptr, hc_max_rank, lane).x;
-        const float contribution = (lane & 7u) == 0 ? common_sigmoid(gate) * u[j] : 0.0f;
+        const float contribution = (lane & 7u) == 0 ? qwen_sigmoid<true>(gate) * u[j] : 0.0f;
         const float mixed = simd_sum(contribution);
         if (lane == 0) mixed_out[ulong(row) * h + col] = 0.25f * mixed;
         return;
@@ -1296,7 +1258,7 @@ kernel void hc_mix_up_q4_g64_kernel(constant HyperConnParams& p [[buffer(0)]],
         device const uchar* w = mix_up_q4_g64 + j * stride;
         const float gate = cached ? q4_dot<64>(cache, w, nullptr, rank, lane).x
                                   : q4_dot<64>(x, w, nullptr, rank, lane).x;
-        if (lane == 0) mixed = fma(common_sigmoid(gate), u[j], mixed);
+        if (lane == 0) mixed = fma(qwen_sigmoid<true>(gate), u[j], mixed);
     }
     if (lane == 0) mixed_out[ulong(row) * h + col] = mixed / float(streams);
 }
@@ -1573,12 +1535,12 @@ kernel void hc_mix_down_fused_q4_g64_kernel(constant HyperConnParams& p [[buffer
             const float2 tot = (part_tg[pair_idx][0] + part_tg[pair_idx][1]) +
                                (part_tg[pair_idx][2] + part_tg[pair_idx][3]);
             const float z0 = tot.x * 0.25f;
-            if (r0 >= rank) inject_out[ulong(row) * 4u + (r0 - rank)] = 2.0f * common_sigmoid(z0);
-            else low_out[ulong(row) * rank + r0] = z0 * common_sigmoid(z0);
+            if (r0 >= rank) inject_out[ulong(row) * 4u + (r0 - rank)] = 2.0f * qwen_sigmoid<true>(z0);
+            else low_out[ulong(row) * rank + r0] = z0 * qwen_sigmoid<true>(z0);
             if (has_r1) {
                 const float z1 = tot.y * 0.25f;
-                if (r1 >= rank) inject_out[ulong(row) * 4u + (r1 - rank)] = 2.0f * common_sigmoid(z1);
-                else low_out[ulong(row) * rank + r1] = z1 * common_sigmoid(z1);
+                if (r1 >= rank) inject_out[ulong(row) * 4u + (r1 - rank)] = 2.0f * qwen_sigmoid<true>(z1);
+                else low_out[ulong(row) * rank + r1] = z1 * qwen_sigmoid<true>(z1);
             }
         }
         return;
@@ -1607,12 +1569,12 @@ kernel void hc_mix_down_fused_q4_g64_kernel(constant HyperConnParams& p [[buffer
     if (lane == 0) {
         const float inv_s = 1.0f / float(streams_n);
         const float z0 = v0 * inv_s;
-        if (r0 >= rank) inject_out[ulong(row) * streams_n + (r0 - rank)] = 2.0f * common_sigmoid(z0);
-        else low_out[ulong(row) * rank + r0] = z0 * common_sigmoid(z0);
+        if (r0 >= rank) inject_out[ulong(row) * streams_n + (r0 - rank)] = 2.0f * qwen_sigmoid<true>(z0);
+        else low_out[ulong(row) * rank + r0] = z0 * qwen_sigmoid<true>(z0);
         if (has_r1) {
             const float z1 = v1 * inv_s;
-            if (r1 >= rank) inject_out[ulong(row) * streams_n + (r1 - rank)] = 2.0f * common_sigmoid(z1);
-            else low_out[ulong(row) * rank + r1] = z1 * common_sigmoid(z1);
+            if (r1 >= rank) inject_out[ulong(row) * streams_n + (r1 - rank)] = 2.0f * qwen_sigmoid<true>(z1);
+            else low_out[ulong(row) * rank + r1] = z1 * qwen_sigmoid<true>(z1);
         }
     }
 }
@@ -1704,10 +1666,10 @@ kernel void hc_mix_up_repacked_q4_g64_kernel(constant HyperConnParams& p [[buffe
             const ulong stream_off = (ulong(row) * 4ul + s) * h + col0;
             const ulong norm_off = ulong(s) * h + col0;
             const float u0 = (streams[stream_off] * inv_rms_s) * (1.0f + float(hc_norm_w[norm_off]));
-            contrib.x = common_sigmoid(g0) * u0;
+            contrib.x = qwen_sigmoid<true>(g0) * u0;
             if (has_col1) {
                 const float u1 = (streams[stream_off + 1u] * inv_rms_s) * (1.0f + float(hc_norm_w[norm_off + 1u]));
-                contrib.y = common_sigmoid(g1) * u1;
+                contrib.y = qwen_sigmoid<true>(g1) * u1;
             }
         }
         contrib += simd_shuffle_xor(contrib, 8);
@@ -1737,7 +1699,7 @@ kernel void hc_mix_up_repacked_q4_g64_kernel(constant HyperConnParams& p [[buffe
             if (lane == 0) {
                 const ulong stream_off = (ulong(row) * streams_n + s) * h + col;
                 const float u = (streams[stream_off] * inv_rms[s]) * (1.0f + float(hc_norm_w[ulong(s) * h + col]));
-                mixed = fma(common_sigmoid(gate), u, mixed);
+                mixed = fma(qwen_sigmoid<true>(gate), u, mixed);
             }
         }
         if (lane == 0) mixed_out[ulong(row) * h + col] = mixed * inv_s;
@@ -2237,12 +2199,12 @@ inline void hc_mix_down_batch_4stream_chunk(constant HyperConnParams& p,
                            (part_tg[pair_idx][2][m] + part_tg[pair_idx][3][m]);
         const ulong dst_row = ulong(base_row + m);
         const float z0 = tot.x * 0.25f;
-        if (r0 >= rank) inject_out[dst_row * 4ul + (r0 - rank)] = 2.0f * common_sigmoid(z0);
-        else low_out[dst_row * rank + r0] = z0 * common_sigmoid(z0);
+        if (r0 >= rank) inject_out[dst_row * 4ul + (r0 - rank)] = 2.0f * qwen_sigmoid<true>(z0);
+        else low_out[dst_row * rank + r0] = z0 * qwen_sigmoid<true>(z0);
         if (has_r1) {
             const float z1 = tot.y * 0.25f;
-            if (r1 >= rank) inject_out[dst_row * 4ul + (r1 - rank)] = 2.0f * common_sigmoid(z1);
-            else low_out[dst_row * rank + r1] = z1 * common_sigmoid(z1);
+            if (r1 >= rank) inject_out[dst_row * 4ul + (r1 - rank)] = 2.0f * qwen_sigmoid<true>(z1);
+            else low_out[dst_row * rank + r1] = z1 * qwen_sigmoid<true>(z1);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2314,9 +2276,9 @@ inline void hc_mix_up_repacked_batch_chunk_fast(constant HyperConnParams& p,
         const float inv = Inverse ? sq : rsqrt(sq * (1.0f / float(h)) + p.eps);
         const ulong i = ulong(s) * h + col0;
         device const float* x = streams + ulong(row) * 4ul * h + i;
-        result.x = common_sigmoid(gate.x) * ((x[0] * inv) * (1.0f + float(hc_norm_w[i])));
+        result.x = qwen_sigmoid<true>(gate.x) * ((x[0] * inv) * (1.0f + float(hc_norm_w[i])));
         if (has_col1) {
-            result.y = common_sigmoid(gate.y) * ((x[1] * inv) * (1.0f + float(hc_norm_w[i + 1u])));
+            result.y = qwen_sigmoid<true>(gate.y) * ((x[1] * inv) * (1.0f + float(hc_norm_w[i + 1u])));
         }
     }
     result += simd_shuffle_xor(result, 8u);
@@ -2662,12 +2624,12 @@ kernel void hc_mix_down_fused_q4_g64_batch_kernel(constant HyperConnParams& p [[
         const float v1 = has_r1 ? q4_dot_fallback<64>(x, w1, k, lane) : 0.0f;
         if (lane == 0) {
             const float z0 = v0 * inv_s;
-            if (r0 >= rank) inject_out[ulong(row) * streams_n + (r0 - rank)] = 2.0f * common_sigmoid(z0);
-            else low_out[ulong(row) * rank + r0] = z0 * common_sigmoid(z0);
+            if (r0 >= rank) inject_out[ulong(row) * streams_n + (r0 - rank)] = 2.0f * qwen_sigmoid<true>(z0);
+            else low_out[ulong(row) * rank + r0] = z0 * qwen_sigmoid<true>(z0);
             if (has_r1) {
                 const float z1 = v1 * inv_s;
-                if (r1 >= rank) inject_out[ulong(row) * streams_n + (r1 - rank)] = 2.0f * common_sigmoid(z1);
-                else low_out[ulong(row) * rank + r1] = z1 * common_sigmoid(z1);
+                if (r1 >= rank) inject_out[ulong(row) * streams_n + (r1 - rank)] = 2.0f * qwen_sigmoid<true>(z1);
+                else low_out[ulong(row) * rank + r1] = z1 * qwen_sigmoid<true>(z1);
             }
         }
     }
@@ -2769,7 +2731,7 @@ kernel void hc_mix_up_repacked_q4_g64_batch_kernel(constant HyperConnParams& p [
                 if (lane == 0) {
                     const ulong stream_off = (ulong(row) * streams_n + s) * h + col;
                     const float u = (streams[stream_off] * inv_rms[s]) * (1.0f + float(hc_norm_w[ulong(s) * h + col]));
-                    mixed = fma(common_sigmoid(gate), u, mixed);
+                    mixed = fma(qwen_sigmoid<true>(gate), u, mixed);
                 }
             }
             if (lane == 0) mixed_out[ulong(row) * h + col] = mixed * inv_s;

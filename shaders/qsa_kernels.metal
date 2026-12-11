@@ -1,6 +1,7 @@
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "qwen4/shader_types.h"
+#include "math_utils.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -11,11 +12,6 @@ enum : uint {
     max_head_dim = 256, group_threads = 256, simd_width = 32,
     simds = group_threads / simd_width, max_topk_groups = 512,
 };
-
-inline float sigmoid(float x) {
-    const float t = exp(-abs(x));
-    return (x < 0.0f ? t : 1.0f) / (1.0f + t);
-}
 
 inline uint weight_stride(uint width, bool q4) {
     return q4 ? ((width + 31) / 32) * 18 : width * 2;
@@ -681,7 +677,7 @@ kernel void qsa_sparse_attn_kernel(
     }
     if (tid < d) {
         const float attended = denominator > 0.0f ? acc / denominator : 0.0f;
-        out[offset + tid] = half(attended * sigmoid(float(gate[offset + tid])));
+        out[offset + tid] = half(attended * qwen_sigmoid(float(gate[offset + tid])));
     }
 }
 
@@ -1500,7 +1496,7 @@ inline void qsa_merge_partitions(device const float* partial_o, device const flo
         const float4 g = float4(reinterpret_cast<device const half4*>(gate)[off]);
         const float4 attended = global_l > 0.0f ? acc / global_l : float4(0.0f);
         reinterpret_cast<device half4*>(out_half)[off] =
-            half4(attended * float4(sigmoid(g.x), sigmoid(g.y), sigmoid(g.z), sigmoid(g.w)));
+            half4(attended * float4(qwen_sigmoid(g.x), qwen_sigmoid(g.y), qwen_sigmoid(g.z), qwen_sigmoid(g.w)));
         return;
     }
 
@@ -1525,11 +1521,11 @@ inline void qsa_merge_partitions(device const float* partial_o, device const flo
 
     const ulong out_off = head_idx * d + tid;
     const float attended = global_l > 0.0f ? acc / global_l : 0.0f;
-    out_half[out_off] = half(attended * sigmoid(float(gate[out_off])));
+    out_half[out_off] = half(attended * qwen_sigmoid(float(gate[out_off])));
 }
 
 // Split-KV FlashDecoding combine + output sigmoid gate (P2.4).
-// Merges P partitions from qsa_sparse_attn_flash_kernel, applies * sigmoid(gate),
+// Merges P partitions from qsa_sparse_attn_flash_kernel, applies * qwen_sigmoid(gate),
 // and writes FP16 [B, 16, 256] (= [B, 4096]) directly for half-input o_proj + HC inject.
 //
 // Grid:        {16, B}   (16 Q heads x B)
@@ -2836,7 +2832,7 @@ kernel void qsa_sparse_attn_flash_batch_kernel(
 }
 
 // Batched M = 1..8 Split-KV FlashDecoding combine + output sigmoid gate.
-// Merges P partitions from qsa_sparse_attn_flash_batch_kernel, applies * sigmoid(gate),
+// Merges P partitions from qsa_sparse_attn_flash_batch_kernel, applies * qwen_sigmoid(gate),
 // and writes FP16 out_half [B, M, 16, 256] (= [M, 4096] for B=1) directly for
 // linear_q4_g64_half_hc_inject_sq_batch_kernel.
 //
@@ -3769,7 +3765,7 @@ kernel void qsa_sparse_attn_q4kv_prefill_kernel(
     }
     if (tid < d) {
         const float attended = denominator > 0.0f ? acc / denominator : 0.0f;
-        out[offset + tid] = half(attended * sigmoid(float(gate[offset + tid])));
+        out[offset + tid] = half(attended * qwen_sigmoid(float(gate[offset + tid])));
     }
 }
 
@@ -4903,7 +4899,7 @@ kernel void qsa_sparse_attn_q4kv_prefill_gqa_kernel(
             if (base + 32u < total_items) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // Phase D: Normalize by 1/l_tg[r], apply * sigmoid(gate), write coalesced half4 out!
+        // Phase D: Normalize by 1/l_tg[r], apply * qwen_sigmoid(gate), write coalesced half4 out!
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint col4 = tid & 63u;
         const uint r0 = tid >> 6;
@@ -4914,7 +4910,7 @@ kernel void qsa_sparse_attn_q4kv_prefill_gqa_kernel(
                 const ulong out_off = (row * p.query_heads + kv_head * gqa + r) * 256ul + col4 * 4u;
                 const float4 ov = o_tg4[r * 64u + col4] * inv_l;
                 const float4 gv = float4(*reinterpret_cast<device const half4*>(gate + out_off));
-                const float4 sgv = float4(sigmoid(gv.x), sigmoid(gv.y), sigmoid(gv.z), sigmoid(gv.w));
+                const float4 sgv = float4(qwen_sigmoid(gv.x), qwen_sigmoid(gv.y), qwen_sigmoid(gv.z), qwen_sigmoid(gv.w));
                 *reinterpret_cast<device half4*>(out + out_off) = half4(ov * sgv);
             }
         }
@@ -5024,8 +5020,8 @@ kernel void qsa_sparse_attn_q4kv_prefill_gqa_kernel(
             auto op = reinterpret_cast<device half4*>(out + q_off);
             const float4 g0 = float4(gp[2u * lane]);
             const float4 g1 = float4(gp[2u * lane + 1u]);
-            const float4 s0 = float4(sigmoid(g0.x), sigmoid(g0.y), sigmoid(g0.z), sigmoid(g0.w));
-            const float4 s1 = float4(sigmoid(g1.x), sigmoid(g1.y), sigmoid(g1.z), sigmoid(g1.w));
+            const float4 s0 = float4(qwen_sigmoid(g0.x), qwen_sigmoid(g0.y), qwen_sigmoid(g0.z), qwen_sigmoid(g0.w));
+            const float4 s1 = float4(qwen_sigmoid(g1.x), qwen_sigmoid(g1.y), qwen_sigmoid(g1.z), qwen_sigmoid(g1.w));
             op[2u * lane]      = half4(out0 * s0);
             op[2u * lane + 1u] = half4(out1 * s1);
         }
@@ -5286,7 +5282,7 @@ inline void qsa_attn_q4kv_mpp(threadgroup QsaMppScratch& scratch, constant QSAPa
         if (kv0 + 32u < tg_kv_end) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 5. Epilogue: normalize by 1/l_tg[r], apply * sigmoid(gate), write FP16 out coalesced via KV_tg!
+    // 5. Epilogue: normalize by 1/l_tg[r], apply * qwen_sigmoid(gate), write FP16 out coalesced via KV_tg!
     // Reuse KV_tg (8 KiB = 32 * 64 floats) to stage each 64-dim block with coalesced half4 stores.
     if (tid < 32u) {
         const float lv = scratch.mass[tid];
@@ -5324,7 +5320,7 @@ inline void qsa_attn_q4kv_mpp(threadgroup QsaMppScratch& scratch, constant QSAPa
                     const ulong out_off = head * 256ul + col;
                     const float4 ov = st4[r * 16u + oc4] * scratch.mass[r];
                     const float4 gv = float4(*reinterpret_cast<device const half4*>(gate + out_off));
-                    const float4 sgv = float4(sigmoid(gv.x), sigmoid(gv.y), sigmoid(gv.z), sigmoid(gv.w));
+                    const float4 sgv = float4(qwen_sigmoid(gv.x), qwen_sigmoid(gv.y), qwen_sigmoid(gv.z), qwen_sigmoid(gv.w));
                     *reinterpret_cast<device half4*>(out + out_off) = half4(ov * sgv);
                 }
             }

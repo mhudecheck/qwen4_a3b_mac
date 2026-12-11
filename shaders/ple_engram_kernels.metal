@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include "qwen4/shader_types.h"
+#include "math_utils.h"
 
 using namespace metal;
 using namespace qwen4::shader;
@@ -34,11 +35,6 @@ inline float read_q4_g64_scalar(device const uchar* row, uint col, uint dim) {
     const uint q = (uint(row[col / 2]) >> ((col & 1u) * 4)) & 15u;
     const half2 sb = reinterpret_cast<device const half2*>(row + dim / 2)[col / 64];
     return float(q) * float(sb.x) + float(sb.y);
-}
-
-inline float sigmoid(float x) {
-    const float t = exp(-abs(x));
-    return (x < 0.0f ? t : 1.0f) / (1.0f + t);
 }
 
 inline float sum_simds(threadgroup const float* values) {
@@ -171,7 +167,7 @@ kernel void ple_engram_inject_kernel(
             if (tid == 0) {
                 const float score = sum_simds(partial) * rsqrt(float(h));
                 const float signed_root = score == 0.0f ? 0.0f : copysign(sqrt(max(abs(score), p.gate_floor)), score);
-                gate = sigmoid(signed_root);
+                gate = qwen_sigmoid(signed_root);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -199,7 +195,7 @@ kernel void ple_engram_inject_kernel(
             for (uint i = 1; i < history_len; ++i) hist[i - 1] = hist[i];
             if (history_len != 0) hist[history_len - 1] = conv_in;
             // As in the reference, masking gates the inputs, not the convolution output.
-            residual[d] = half(float(residual[d]) + (direct + conv * sigmoid(conv)));
+            residual[d] = half(float(residual[d]) + (direct + conv * qwen_sigmoid(conv)));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -317,7 +313,7 @@ kernel void ple_engram_inject_fp32_kernel(
 
         const float score = sum_simds(pd) * rsqrt(float(h));
         const float signed_root = score == 0.0f ? 0.0f : copysign(sqrt(max(abs(score), p.gate_floor)), score);
-        const float gate = sigmoid(signed_root);
+        const float gate = qwen_sigmoid(signed_root);
         const float inv_conv = rsqrt((v_sq_sum * (gate * gate)) / float(h) + p.rms_eps);
 
         // Pass 3: Dilated causal conv1d + SiLU, history shift, FP32 residual update, and stream_sq_out.
@@ -337,7 +333,7 @@ kernel void ple_engram_inject_fp32_kernel(
                 conv = fma(conv_in, float(w[taps - 1]), conv);
                 for (uint j = 1; j < history_len; ++j) hist[j - 1] = hist[j];
                 if (history_len != 0) hist[history_len - 1] = conv_in;
-                const float updated = q_reg[u] + (direct + conv * sigmoid(conv));
+                const float updated = q_reg[u] + (direct + conv * qwen_sigmoid(conv));
                 residual[i] = updated;
                 out_ss = fma(updated, updated, out_ss);
             }
@@ -484,7 +480,7 @@ kernel void ple_engram_inject_fp32_batch_kernel(
 
         const float score = sum_simds(pd) * rsqrt(float(h));
         const float signed_root = score == 0.0f ? 0.0f : copysign(sqrt(max(abs(score), p.gate_floor)), score);
-        const float gate = sigmoid(signed_root);
+        const float gate = qwen_sigmoid(signed_root);
         const float inv_conv = rsqrt((v_sq_sum * (gate * gate)) / float(h) + p.rms_eps);
 
         // Pass 3: Causal dilated conv1d + SiLU, history shift, FP32 residual update, and stream_sq_out.
@@ -504,7 +500,7 @@ kernel void ple_engram_inject_fp32_batch_kernel(
                 conv = fma(conv_in, float(w[taps - 1u]), conv);
                 for (uint j = 1u; j < history_len; ++j) hist[j - 1u] = hist[j];
                 if (history_len != 0) hist[history_len - 1u] = conv_in;
-                const float updated = q_reg[u] + (direct + conv * sigmoid(conv));
+                const float updated = q_reg[u] + (direct + conv * qwen_sigmoid(conv));
                 residual[i] = updated;
                 out_ss = fma(updated, updated, out_ss);
             }

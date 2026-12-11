@@ -22,8 +22,7 @@ constant constexpr int mpp_simdgroups = 4;
 struct MoeQ4Block32 { half scale; uchar packed[16]; };
 static_assert(sizeof(MoeQ4Block32) == 18);
 
-inline float moe_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-inline float moe_swiglu(float gate, float up) { return (gate * moe_sigmoid(gate)) * up; }
+inline float moe_swiglu(float gate, float up) { return (gate * qwen_sigmoid<true>(gate)) * up; }
 
 inline float shared_half_dot(threadgroup const float* x, device const half* w, uint k,
                              uint lane, uint simd_width) {
@@ -345,7 +344,7 @@ kernel void moe_decode_fused_kernel(constant MoEParams& p [[buffer(0)]],
     // The shared sigmoid gate is from the input, not the SwiGLU activation.
     if (sg == 0) {
         const float gate = shared_half_dot(x, shared_gate_proj_w, h, lane, simd_width);
-        if (lane == 0) shared_weight = moe_sigmoid(gate);
+        if (lane == 0) shared_weight = qwen_sigmoid<true>(gate);
     }
     for (uint r = 0; r < p.top_k; ++r) {
         const int e = ids[r];
@@ -435,7 +434,7 @@ kernel void moe_decode_fused_q3_kernel(constant MoEParams& p [[buffer(0)]],
     // The shared sigmoid gate is from the input, not the SwiGLU activation.
     if (sg == 0) {
         const float gate = shared_half_dot(x, shared_gate_proj_w, h, lane, simd_width);
-        if (lane == 0) shared_weight = moe_sigmoid(gate);
+        if (lane == 0) shared_weight = qwen_sigmoid<true>(gate);
     }
     for (uint r = 0; r < p.top_k; ++r) {
         const int e = ids[r];
@@ -588,7 +587,7 @@ kernel void moe_q4_gate_up_swiglu_kernel(constant MoEParams& p [[buffer(0)]],
         if (is_shared && group.x == 0 && sg == 0) {
             const float gate = cached ? q4_dot<64>(cache, shared_gate_proj_q4_g64, nullptr, h, lane).x
                                       : q4_dot<64>(x, shared_gate_proj_q4_g64, nullptr, h, lane).x;
-            if (lane == 0) shared_weight_out[row] = moe_sigmoid(gate);
+            if (lane == 0) shared_weight_out[row] = qwen_sigmoid<true>(gate);
         }
         if (col < width) {
             float2 gu = 0.0f;
@@ -921,7 +920,7 @@ kernel void moe_q4_gate_up_swiglu_v2_kernel(constant MoEParams& p [[buffer(0)]],
             ? q4_dot_words<64, 4, false, 32, 2>(AlignedFloatIn{reinterpret_cast<device const float4*>(x)},
                                                 shared_gate_proj_q4_g64, nullptr, 2048u, lane).x
             : q4_dot_fallback<64>(x, shared_gate_proj_q4_g64, h, lane);
-        if (lane == 0) shared_weight_out[row] = moe_sigmoid(gate);
+        if (lane == 0) shared_weight_out[row] = qwen_sigmoid<true>(gate);
     }
 
     if (col0 < width) {
@@ -1332,7 +1331,7 @@ inline void moe_gu_shared_batch(constant MoEParams& p, device const float* hidde
         }
         if (lane == 0) {
             #pragma clang loop unroll(full)
-            for (uint m = 0; m < M; ++m) shared_weight_out[m] = moe_sigmoid(gate_v[m]);
+            for (uint m = 0; m < M; ++m) shared_weight_out[m] = qwen_sigmoid<true>(gate_v[m]);
         }
     }
 
@@ -2453,7 +2452,7 @@ kernel void moe_q2_gate_up_swiglu_v2_kernel(constant MoEParams& p [[buffer(0)]],
             ? q4_dot_words<64, 4, false, 32, 2>(AlignedFloatIn{reinterpret_cast<device const float4*>(x)},
                                                 shared_gate_proj_q4_g64, nullptr, 2048u, lane).x
             : q4_dot_fallback<64>(x, shared_gate_proj_q4_g64, h, lane);
-        if (lane == 0) shared_weight_out[row] = moe_sigmoid(gate);
+        if (lane == 0) shared_weight_out[row] = qwen_sigmoid<true>(gate);
     }
 
     if (col0 < width) {
@@ -3399,7 +3398,7 @@ kernel void moe_q3_gate_up_swiglu_v2_kernel(constant MoEParams& p [[buffer(0)]],
             ? q4_dot_words<64, 4, false, 32, 2>(AlignedFloatIn{reinterpret_cast<device const float4*>(x)},
                                                 shared_gate_proj_q4_g64, nullptr, 2048u, lane).x
             : q4_dot_fallback<64>(x, shared_gate_proj_q4_g64, h, lane);
-        if (lane == 0) shared_weight_out[row] = moe_sigmoid(gate);
+        if (lane == 0) shared_weight_out[row] = qwen_sigmoid<true>(gate);
     }
 
     if (col0 < width) {

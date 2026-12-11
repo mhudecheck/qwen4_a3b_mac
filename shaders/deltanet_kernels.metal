@@ -1,6 +1,8 @@
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "qwen4/shader_types.h"
+#include "math_utils.h"
+#include "q4_decode.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -16,11 +18,6 @@ struct DeltaScratch {
     float q_inv, k_inv;
     float decay[2], beta[2], out_inv[2];
 };
-
-inline float sigmoid(float x) {
-    const float t = exp(-abs(x));
-    return (x < 0.0f ? t : 1.0f) / (1.0f + t);
-}
 
 inline float softplus(float x) {
     if (x > 20.0f) return x; // PyTorch's default threshold.
@@ -40,7 +37,7 @@ inline float convolve(float x, device half* history, device const half* weight,
     // Chronological state: only the last taps-1 values participate in the next dot.
     for (uint j = 1; j < history_len; ++j) history[j - 1] = history[j];
     if (history_len != 0) history[history_len - 1] = half(x);
-    return s * sigmoid(s);
+    return s * qwen_sigmoid(s);
 }
 
 inline void delta_scan(constant DeltaNetParams& p, device const half* qkv,
@@ -98,7 +95,7 @@ inline void delta_scan(constant DeltaNetParams& p, device const half* qkv,
             if (vd == 0 && vh_local < copies) {
                 const ulong h = row * p.num_value_heads + vh;
                 s.decay[vh_local] = exp(-exp(a_log[vh]) * softplus(float(a[h]) + dt_bias[vh]));
-                s.beta[vh_local] = sigmoid(float(b[h]));
+                s.beta[vh_local] = qwen_sigmoid(float(b[h]));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (lane == 0) {
@@ -143,7 +140,7 @@ inline void delta_scan(constant DeltaNetParams& p, device const half* qkv,
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (active_v) {
                 const ulong offset = row * value_dim + vh * p.value_head_dim + vd;
-                out[offset] = half((result * s.out_inv[vh_local]) * float(norm_w[vd]) * sigmoid(float(z[offset])));
+                out[offset] = half((result * s.out_inv[vh_local]) * float(norm_w[vd]) * qwen_sigmoid(float(z[offset])));
             }
             // Ensure all lanes are done with shared data before reusing it.
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -262,7 +259,7 @@ inline void dn_proj_store_row(uint row, uint batch, float val, uint qkv_dim, uin
             hist[0] = h1;
             hist[1] = h2;
             hist[2] = half(val);
-            convolved_out[chan] = s * sigmoid(s);
+            convolved_out[chan] = s * qwen_sigmoid(s);
         } else if (taps == 4 && history_len == 4) {
             const half h1 = hist[1], h2 = hist[2], h3 = hist[3];
             s = fma(float(h1), float(cw[0]),
@@ -272,7 +269,7 @@ inline void dn_proj_store_row(uint row, uint batch, float val, uint qkv_dim, uin
             hist[1] = h2;
             hist[2] = h3;
             hist[3] = half(val);
-            convolved_out[chan] = s * sigmoid(s);
+            convolved_out[chan] = s * qwen_sigmoid(s);
         } else {
             convolved_out[chan] = convolve(val, hist, cw, taps, history_len);
         }
@@ -372,7 +369,7 @@ kernel void deltanet_decode_fast_kernel(
     }
     if (tid == 0) {
         decay = exp(-exp(a_log[group.x]) * softplus(float(a[head]) + dt_bias[group.x]));
-        beta = sigmoid(float(b[head]));
+        beta = qwen_sigmoid(float(b[head]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -402,7 +399,7 @@ kernel void deltanet_decode_fast_kernel(
     if (tid < dv) {
         const float sum = out_ss[0] + out_ss[1] + out_ss[2] + out_ss[3];
         const float inv = rsqrt(sum / float(dv) + p.rms_eps);
-        out[offset] = half((accum * inv) * float(norm_w[tid]) * sigmoid(float(z[offset])));
+        out[offset] = half((accum * inv) * float(norm_w[tid]) * qwen_sigmoid(float(z[offset])));
     }
 }
 
@@ -573,7 +570,7 @@ kernel void deltanet_decode_regtiled_kernel(
 
     // Uniform head scalars computed in registers (zero TG traffic).
     const float decay = exp(-exp(float(a_log[group.x])) * softplus(a[head] + float(dt_bias[group.x])));
-    const float beta = sigmoid(b[head]);
+    const float beta = qwen_sigmoid(b[head]);
 
     // Shared TG SRAM: 9.5 KiB total (< 16 KiB -> fits 2 TGs/core = all 32 TGs concurrent on M5 Pro!).
     alignas(16) threadgroup float q_tg[delta_width];
@@ -652,7 +649,7 @@ kernel void deltanet_decode_regtiled_kernel(
             const ulong head_off = head * 128;
             const float4 zv = float4(reinterpret_cast<device const packed_float4*>(z + head_off)[lane]);
             const float4 nw = float4(reinterpret_cast<device const packed_half4*>(norm_w)[lane]);
-            const float4 g = float4(sigmoid(zv.x), sigmoid(zv.y), sigmoid(zv.z), sigmoid(zv.w));
+            const float4 g = float4(qwen_sigmoid(zv.x), qwen_sigmoid(zv.y), qwen_sigmoid(zv.z), qwen_sigmoid(zv.w));
             reinterpret_cast<device packed_half4*>(out_half + head_off)[lane] = half4((out_val * inv) * nw * g);
         }
         return;
@@ -746,7 +743,7 @@ kernel void deltanet_decode_regtiled_kernel(
         const float sum = (out_ss[0] + out_ss[1]) + (out_ss[2] + out_ss[3]);
         const float inv = rsqrt(sum / float(dv) + p.rms_eps);
         const ulong out_off = head * dv + v_col;
-        out_half[out_off] = half((out_val * inv) * float(norm_w[v_col]) * sigmoid(z[out_off]));
+        out_half[out_off] = half((out_val * inv) * float(norm_w[v_col]) * qwen_sigmoid(z[out_off]));
     }
 }
 
@@ -754,40 +751,6 @@ kernel void deltanet_decode_regtiled_kernel(
 // Part C: Batched M=1..8 1x-Weight-Read DeltaNet + Ping-Pong Verify & Rollback
 // ============================================================================
 namespace {
-struct DnQ4Nibbles {
-    half2 q04, q15, q26, q37;
-};
-
-inline DnQ4Nibbles dn_q4_decode_word(uint packed) {
-    const half2 q04 = as_type<half2>((packed & 0x000f000fu) | 0x64006400u) - half2(1032.0h);
-    const half2 q15 = as_type<half2>((packed & 0x00f000f0u) | 0x54005400u) - half2(72.0h);
-    const uint p8 = packed >> 8;
-    const half2 q26 = as_type<half2>((p8 & 0x000f000fu) | 0x64006400u) - half2(1032.0h);
-    const half2 q37 = as_type<half2>((p8 & 0x00f000f0u) | 0x54005400u) - half2(72.0h);
-    return {q04, q15, q26, q37};
-}
-
-inline void dn_q4_nibbles_accum2(DnQ4Nibbles qn, float4 x0, float4 x1, thread float2& acc) {
-    acc.x = fma(x0.x, float(qn.q04.x), acc.x);
-    acc.y = fma(x0.y, float(qn.q15.x), acc.y);
-    acc.x = fma(x0.z, float(qn.q26.x), acc.x);
-    acc.y = fma(x0.w, float(qn.q37.x), acc.y);
-    acc.x = fma(x1.x, float(qn.q04.y), acc.x);
-    acc.y = fma(x1.y, float(qn.q15.y), acc.y);
-    acc.x = fma(x1.z, float(qn.q26.y), acc.x);
-    acc.y = fma(x1.w, float(qn.q37.y), acc.y);
-}
-
-inline void dn_q4_decode_word_f16(uint packed, half scale, half bias8,
-                                  thread half4& w0, thread half4& w1) {
-    const half2 q04 = fma(as_type<half2>((packed & 0x000f000fu) | 0x64006400u) - half2(1032.0h), scale, bias8);
-    const half2 q15 = fma(as_type<half2>((packed & 0x00f000f0u) | 0x54005400u) - half2(72.0h), scale, bias8);
-    const uint p8 = packed >> 8;
-    const half2 q26 = fma(as_type<half2>((p8 & 0x000f000fu) | 0x64006400u) - half2(1032.0h), scale, bias8);
-    const half2 q37 = fma(as_type<half2>((p8 & 0x00f000f0u) | 0x54005400u) - half2(72.0h), scale, bias8);
-    w0 = half4(q04.x, q15.x, q26.x, q37.x);
-    w1 = half4(q04.y, q15.y, q26.y, q37.y);
-}
 
 inline float dn_fma_dot4_h(float4 a, half4 b, float acc) {
     acc = fma(a.x, float(b.x), acc);
@@ -829,8 +792,8 @@ inline void dn_q4_g64_dot2_batch_aligned(device const float4* x_base, uint row_v
             const uint u0 = (word == 0u) ? p0.x : ((word == 1u) ? p0.y : ((word == 2u) ? p0.z : p0.w));
             const uint u1 = (word == 0u) ? p1.x : ((word == 1u) ? p1.y : ((word == 2u) ? p1.z : p1.w));
             half4 w0a, w0b, w1a, w1b;
-            dn_q4_decode_word_f16(u0, s0, bias0, w0a, w0b);
-            dn_q4_decode_word_f16(u1, s1, bias1, w1a, w1b);
+            q4_decode_word_f16(u0, s0, bias0, w0a, w0b);
+            q4_decode_word_f16(u1, s1, bias1, w1a, w1b);
             const uint j = i * 8u + 2u * word;
             #pragma clang loop unroll(full)
             for (uint m = 0; m < M; ++m) {
@@ -863,8 +826,8 @@ inline void dn_q4_g64_dot2_batch_fallback(device const float* x_base, uint k,
     for (uint m = 0; m < M; ++m) { out0[m] = 0.0f; out1[m] = 0.0f; }
 
     for (uint i = lane; i < k / 8u; i += simd_width) {
-        const DnQ4Nibbles qn0 = dn_q4_decode_word(pw0[i]);
-        const DnQ4Nibbles qn1 = dn_q4_decode_word(pw1[i]);
+        const Q4WordNibbles qn0 = q4_decode_word(pw0[i]);
+        const Q4WordNibbles qn1 = q4_decode_word(pw1[i]);
         const float2 sb0 = float2(m0[i / 8u]);
         const float2 sb1 = float2(m1[i / 8u]);
         const float bias0 = fma(8.0f, sb0.x, sb0.y);
@@ -877,8 +840,8 @@ inline void dn_q4_g64_dot2_batch_fallback(device const float* x_base, uint k,
             const float4 s01 = x0 + x1;
             const float xs = (s01.x + s01.y) + (s01.z + s01.w);
             float2 q0 = 0.0f, q1 = 0.0f;
-            dn_q4_nibbles_accum2(qn0, x0, x1, q0);
-            dn_q4_nibbles_accum2(qn1, x0, x1, q1);
+            q4_nibbles_accum2(qn0, x0, x1, q0);
+            q4_nibbles_accum2(qn1, x0, x1, q1);
             out0[m] = fma(q0.x + q0.y, sb0.x, fma(xs, bias0, out0[m]));
             out1[m] = fma(q1.x + q1.y, sb1.x, fma(xs, bias1, out1[m]));
         }
@@ -922,7 +885,7 @@ inline void dn_proj_store_row_batch(uint row, uint batch, uint seq_len, uint t0,
                 const float s = fma(float(h0), cw0,
                                 fma(float(h1), cw1,
                                 fma(float(h2), cw2, vt * cw3)));
-                convolved_out[tok_off] = s * sigmoid(s);
+                convolved_out[tok_off] = s * qwen_sigmoid(s);
                 h_old = h0;
                 h0 = h1;
                 h1 = h2;
@@ -1404,7 +1367,7 @@ kernel void deltanet_decode_regtiled_verify_kernel(
             device const float* x = convolved + tok * conv_dim;
 
             const float decay = exp(-exp_a_log * softplus(a[tok_head] + dt_bias_h));
-            const float beta = sigmoid(b[tok_head]);
+            const float beta = qwen_sigmoid(b[tok_head]);
 
             // Step 1: SIMD 0 loads & L2-normalizes q[128], k[128] and caches v[128].
             if (sg == 0) {
@@ -1472,7 +1435,7 @@ kernel void deltanet_decode_regtiled_verify_kernel(
                 const float inv = rsqrt(simd_sum(dot(out_val, out_val)) / 128.0f + p.rms_eps);
                 const ulong head_off = tok_head * 128ul;
                 const float4 zv = float4(reinterpret_cast<device const packed_float4*>(z + head_off)[lane]);
-                const float4 g = float4(sigmoid(zv.x), sigmoid(zv.y), sigmoid(zv.z), sigmoid(zv.w));
+                const float4 g = float4(qwen_sigmoid(zv.x), qwen_sigmoid(zv.y), qwen_sigmoid(zv.z), qwen_sigmoid(zv.w));
                 reinterpret_cast<device packed_half4*>(out_half + head_off)[lane] = half4((out_val * inv) * nw * g);
             }
         }
@@ -1513,7 +1476,7 @@ kernel void deltanet_decode_regtiled_verify_kernel(
         device const float* x = convolved + tok * conv_dim;
 
         const float decay = exp(-exp_a_log * softplus(a[tok_head] + dt_bias_h));
-        const float beta = sigmoid(b[tok_head]);
+        const float beta = qwen_sigmoid(b[tok_head]);
 
         float q_raw = 0.0f, k_raw = 0.0f;
         if (row_tile == 0) {
@@ -1580,7 +1543,7 @@ kernel void deltanet_decode_regtiled_verify_kernel(
             const float sum = (out_ss[0] + out_ss[1]) + (out_ss[2] + out_ss[3]);
             const float inv = rsqrt(sum / float(dv) + p.rms_eps);
             const ulong out_off = tok_head * dv + v_col;
-            out_half[out_off] = half((out_val * inv) * float(norm_w[v_col]) * sigmoid(z[out_off]));
+            out_half[out_off] = half((out_val * inv) * float(norm_w[v_col]) * qwen_sigmoid(z[out_off]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1672,7 +1635,7 @@ kernel void deltanet_decode_regtiled_commit_kernel(
             device const float* x = convolved + tok * conv_dim;
 
             const float decay = exp(-exp_a_log * softplus(a[tok_head] + dt_bias_h));
-            const float beta = sigmoid(b[tok_head]);
+            const float beta = qwen_sigmoid(b[tok_head]);
 
             if (sg == 0) {
                 const float4 k_raw = float4(reinterpret_cast<device const packed_float4*>(x + key_dim + kh * 128u)[lane]);
@@ -1739,7 +1702,7 @@ kernel void deltanet_decode_regtiled_commit_kernel(
         const ulong tok_head = tok * p.num_value_heads + group.x;
         device const float* x = convolved + tok * conv_dim;
         const float decay = exp(-exp_a_log * softplus(a[tok_head] + dt_bias_h));
-        const float beta = sigmoid(b[tok_head]);
+        const float beta = qwen_sigmoid(b[tok_head]);
 
         float k_raw = 0.0f;
         if (row_tile == 0) {
@@ -1805,7 +1768,7 @@ inline void dn_emit_regtiled_output(threadgroup const float2 partials[8][64],
     const float4 value = o0 + o1;
     const float inv = rsqrt(simd_sum(dot(value, value)) / 128.0f + eps);
     const float4 zv = float4(reinterpret_cast<device const packed_float4*>(z)[lane]);
-    const float4 gate(sigmoid(zv.x), sigmoid(zv.y), sigmoid(zv.z), sigmoid(zv.w));
+    const float4 gate(qwen_sigmoid(zv.x), qwen_sigmoid(zv.y), qwen_sigmoid(zv.z), qwen_sigmoid(zv.w));
     reinterpret_cast<device packed_half4*>(output)[lane] = half4((value * inv) * norm_weight * gate);
 }
 
@@ -1842,7 +1805,7 @@ inline void dn_regtiled_rows(constant DeltaNetParams& p, device const float* con
         }
         if (lane == 0) {
             const float decay = exp(-exp(float(a_log[group.x])) * softplus(a[head] + float(dt_bias[group.x])));
-            control[sg] = float2(decay, sigmoid(b[head]));
+            control[sg] = float2(decay, qwen_sigmoid(b[head]));
         }
     }
     const ulong state_offset = (ulong(group.y) * heads + group.x) * 128ul * 128ul;
@@ -2006,7 +1969,7 @@ kernel void deltanet_regtiled_commit_rows_kernel(
 //   2. deltanet_prefill_wy_factor_kernel    : parallel over (Hv, num_chunks, B); computes KK, QK_causal, exact FP32 A^{-1}, W, U
 //   3. deltanet_prefill_wy_recurrence_kernel: 128 TGs ({Hv, ceil_div(Dv,32), B}); keeps S_tile[128,32] 100% resident in FP32
 //                                             registers across ALL chunks (reads S ONCE, writes S ONCE!), computes O_raw
-//   4. deltanet_prefill_out_norm_gate_kernel: barrier-free SIMD32 RMSNorm + * norm_w * sigmoid(z) -> FP16 out
+//   4. deltanet_prefill_out_norm_gate_kernel: barrier-free SIMD32 RMSNorm + * norm_w * qwen_sigmoid(z) -> FP16 out
 //
 // Scratch sizing for C = ceil_div(T, 64), T_pad = C * 64, B = batch_size, Hk = num_key_heads, Hv = num_value_heads:
 //   q_hat     [B, Hk, T_pad, 128] FP16   (2.0 MB at T=512, B=1, Hk=16)
@@ -2145,7 +2108,7 @@ kernel void deltanet_prefill_conv_prep_kernel(
                 device const half* src = qkv + (ulong(batch) * T + t) * conv_dim + ch_base + c4;
                 const float4 x3 = float4(*reinterpret_cast<device const packed_half4*>(src));
                 const float4 s = fma(x0, w0, fma(x1, w1, fma(x2, w2, x3 * w3)));
-                float4 y = float4(s.x * sigmoid(s.x), s.y * sigmoid(s.y), s.z * sigmoid(s.z), s.w * sigmoid(s.w));
+                float4 y = float4(s.x * qwen_sigmoid(s.x), s.y * qwen_sigmoid(s.y), s.z * qwen_sigmoid(s.z), s.w * qwen_sigmoid(s.w));
                 if (kind < 2u && p.normalize_qk != 0u) {
                     const float inv = rsqrt(simd_sum(dot(y, y)) + p.l2_eps);
                     y *= inv;
@@ -2155,7 +2118,7 @@ kernel void deltanet_prefill_conv_prep_kernel(
                     const ulong ab_idx = (ulong(batch) * T + t) * Hv + h;
                     const ulong out_idx = (ulong(batch) * Hv + h) * T_pad + t;
                     g_log_out[out_idx] = -exp_a_log * softplus(float(a[ab_idx]) + dt_bias_h);
-                    beta_out[out_idx] = sigmoid(float(b[ab_idx]));
+                    beta_out[out_idx] = qwen_sigmoid(float(b[ab_idx]));
                 }
                 x0 = x1;
                 x1 = x2;
@@ -2210,7 +2173,7 @@ kernel void deltanet_prefill_conv_prep_kernel(
             const ulong ab_idx = (ulong(batch) * T + t) * Hv + h;
             const ulong out_idx = (ulong(batch) * Hv + h) * T_pad + t;
             g_log_out[out_idx] = -exp_a_log * softplus(float(a[ab_idx]) + dt_bias_h);
-            beta_out[out_idx] = sigmoid(float(b[ab_idx]));
+            beta_out[out_idx] = qwen_sigmoid(float(b[ab_idx]));
         }
     }
     for (uint t = T; t < T_pad; ++t) {
@@ -2864,7 +2827,7 @@ kernel void deltanet_prefill_wy_recurrence_kernel(
 }
 
 // Wave 1A Stage 4: Barrier-free SIMD32 Gated RMSNorm epilogue for WY DeltaNet prefill.
-// Computes out[b,t,vh,vi] = half((o_raw * rsqrt(mean(o_raw^2) + rms_eps)) * norm_w[vi] * sigmoid(z)).
+// Computes out[b,t,vh,vi] = half((o_raw * rsqrt(mean(o_raw^2) + rms_eps)) * norm_w[vi] * qwen_sigmoid(z)).
 //
 // Grid:        {ceil_div(batch_size * seq_len * num_value_heads, simd_count)}
 //              For Qwen4 with TG={256} (8 SIMDs/TG): {ceil_div(B * T * 32, 8)} = {B * T * 4}
@@ -2897,7 +2860,7 @@ kernel void deltanet_prefill_out_norm_gate_kernel(
         const float inv = rsqrt(simd_sum(dot(ov, ov)) / 128.0f + p.rms_eps);
         const float4 zv = float4(reinterpret_cast<device const packed_half4*>(z + base)[lane]);
         const float4 nw = float4(reinterpret_cast<device const packed_half4*>(norm_w)[lane]);
-        const float4 gv = float4(sigmoid(zv.x), sigmoid(zv.y), sigmoid(zv.z), sigmoid(zv.w));
+        const float4 gv = float4(qwen_sigmoid(zv.x), qwen_sigmoid(zv.y), qwen_sigmoid(zv.z), qwen_sigmoid(zv.w));
         reinterpret_cast<device packed_half4*>(out + base)[lane] = packed_half4(half4((ov * inv) * nw * gv));
         return;
     }
@@ -2909,6 +2872,6 @@ kernel void deltanet_prefill_out_norm_gate_kernel(
     }
     const float inv = rsqrt(simd_sum(ss) / float(dv) + p.rms_eps);
     for (uint i = lane; i < dv; i += 32u) {
-        out[base + i] = half((o_raw[base + i] * inv) * float(norm_w[i]) * sigmoid(float(z[base + i])));
+        out[base + i] = half((o_raw[base + i] * inv) * float(norm_w[i]) * qwen_sigmoid(float(z[base + i])));
     }
 }

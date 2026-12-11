@@ -115,8 +115,7 @@ using Df2FloatTg = tensor<threadgroup float, Df2Ext2, tensor_inline>;
 
 inline array<int, 2> df2_rm2(uint stride) { return {1, int(stride)}; }
 
-inline float df2_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-inline float df2_swiglu(float gate, float up) { return (gate * df2_sigmoid(gate)) * up; }
+inline float df2_swiglu(float gate, float up) { return (gate * qwen_sigmoid<true>(gate)) * up; }
 
 inline bool df2_is_nonfinite(float x) {
     return (as_type<uint>(x) & 0x7f800000u) == 0x7f800000u;
@@ -137,18 +136,6 @@ inline float df2_tg_sum(float x, threadgroup float* scratch,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return scratch[0];
-}
-
-// Fast IEEE FP16 bit-trick Q4_G64 unpack: 0x6400 | q == exact FP16(1024 + q) for q in 0..15.
-inline void df2_q4_decode_8_fast(uint u, half s, half bias, thread half4& w0, thread half4& w1) {
-    const ushort2 q02 = ushort2(u & 0xfu, (u >> 8) & 0xfu);
-    const ushort2 q13 = ushort2((u >> 4) & 0xfu, (u >> 12) & 0xfu);
-    const ushort2 q46 = ushort2((u >> 16) & 0xfu, (u >> 24) & 0xfu);
-    const ushort2 q57 = ushort2((u >> 20) & 0xfu, (u >> 28) & 0xfu);
-    const half4 n0 = as_type<half4>(ushort4(q02.x, q13.x, q02.y, q13.y) | ushort4(0x6400u)) - half4(1024.0h);
-    const half4 n1 = as_type<half4>(ushort4(q46.x, q57.x, q46.y, q57.y) | ushort4(0x6400u)) - half4(1024.0h);
-    w0 = fma(n0, half4(s), half4(bias));
-    w1 = fma(n1, half4(s), half4(bias));
 }
 
 // 4-row 1x-weight-read FP32-input x FP16-weight dot across M tokens (1 <= M <= 8).
@@ -717,8 +704,8 @@ kernel void dflash2_linear_q4_g64_kernel(constant DFlash2LinearParams& p [[buffe
                 const uint2 pk = reinterpret_cast<device const uint2*>(w_row + (k0 >> 1))[c16];
                 const half2 hm = reinterpret_cast<device const half2*>(w_row + meta_off)[g64];
                 half4 w0, w1, w2, w3;
-                df2_q4_decode_8_fast(pk.x, hm.x, hm.y, w0, w1);
-                df2_q4_decode_8_fast(pk.y, hm.x, hm.y, w2, w3);
+                q4_decode_word_f16<false>(pk.x, hm.x, hm.y, w0, w1);
+                q4_decode_word_f16<false>(pk.y, hm.x, hm.y, w2, w3);
                 b_dst[0] = w0; b_dst[1] = w1; b_dst[2] = w2; b_dst[3] = w3;
             } else {
                 b_dst[0] = half4(0.0h); b_dst[1] = half4(0.0h); b_dst[2] = half4(0.0h); b_dst[3] = half4(0.0h);
@@ -808,7 +795,7 @@ kernel void dflash2_prefill_linear_q4_g64_kernel(constant DFlash2LinearParams& p
             #pragma clang loop unroll(full)
             for (uint w = 0u; w < 4u; ++w) {
                 half4 w0, w1;
-                df2_q4_decode_8_fast(pk[w], hm.x, hm.y, w0, w1);
+                q4_decode_word_f16<false>(pk[w], hm.x, hm.y, w0, w1);
                 b_dst[2u * w] = w0;
                 b_dst[2u * w + 1u] = w1;
             }
@@ -1002,7 +989,7 @@ kernel void dflash2_mlp_gate_up_swiglu_q4_g64_kernel(constant DFlash2LinearParam
                 #pragma clang loop unroll(full)
                 for (uint w = 0u; w < 4u; ++w) {
                     half4 w0, w1;
-                    df2_q4_decode_8_fast(pk[w], hm.x, hm.y, w0, w1);
+                    q4_decode_word_f16<false>(pk[w], hm.x, hm.y, w0, w1);
                     b_dst[2u * w] = w0;
                     b_dst[2u * w + 1u] = w1;
                 }
@@ -1932,7 +1919,7 @@ kernel void screen_project_vocab(constant DFlash2LinearParams& p [[buffer(0)]],
             #pragma clang loop unroll(full)
             for (uint w = 0u; w < 4u; ++w) {
                 half4 w0, w1;
-                df2_q4_decode_8_fast(pk[w], hm.x, hm.y, w0, w1);
+                q4_decode_word_f16<false>(pk[w], hm.x, hm.y, w0, w1);
                 b_dst[2u * w] = w0;
                 b_dst[2u * w + 1u] = w1;
             }
