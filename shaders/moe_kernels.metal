@@ -2947,13 +2947,13 @@ inline void q3_dot_batch_2row(BatchX x, device const uchar* w0, device const uch
     }
 }
 
-template <uint Cnt>
+template <uint Cnt, bool Native>
 inline void moe_gu_q3_routed_dedup_batch(constant MoEParams& p, device const float* hidden,
                                          uint expert, uint mask, device const int* slot_map,
                                          device const uchar* experts_gate_up_q3_g64,
                                          device half* inter_out,
                                          uint col0, uint col1, uint stride, bool interleaved, uint lane) {
-    const uint h = p.hidden_size, mid = p.intermediate_size;
+    const uint h = Native ? 2048u : p.hidden_size, mid = Native ? 512u : p.intermediate_size;
     uint toks[moe_max_batch] = {};
     int slots_m[Cnt];
     // Compile route expansion with the same count as the dot products.
@@ -2964,8 +2964,8 @@ inline void moe_gu_q3_routed_dedup_batch(constant MoEParams& p, device const flo
         slots_m[i] = slot_map[token];
         mask &= mask - 1u;
     }
-    const ulong tok_stride = (ulong(p.top_k) + 1ul) * stride;
-    if (col0 >= mid) {
+    const ulong tok_stride = Native ? 9ul * 512ul : (ulong(p.top_k) + 1ul) * stride;
+    if (!Native && col0 >= mid) {
         if (lane == 0) {
             #pragma clang loop unroll(full)
             for (uint a = 0u; a < Cnt; ++a) {
@@ -2977,8 +2977,9 @@ inline void moe_gu_q3_routed_dedup_batch(constant MoEParams& p, device const flo
         return;
     }
 
-    const bool has_col1 = col1 < mid;
-    const bool x_aligned = ((reinterpret_cast<ulong>(hidden) | ulong(h * 4u)) & 15ul) == 0ul;
+    const bool has_col1 = Native || col1 < mid;
+    const bool x_aligned = Native || ((reinterpret_cast<ulong>(hidden) | ulong(h * 4u)) & 15ul) == 0ul;
+    if constexpr (Native) interleaved = true;
     const uint bytes = q3_g64_row_bytes(h);
     device const uchar* base_e = experts_gate_up_q3_g64 + ulong(expert) * (2ul * mid) * bytes;
     device const uchar* g0 = interleaved ? base_e + ulong(2u * col0) * bytes : base_e + ulong(col0) * bytes;
@@ -2992,6 +2993,28 @@ inline void moe_gu_q3_routed_dedup_batch(constant MoEParams& p, device const flo
                                   {toks[0], toks[1], toks[2], toks[3], toks[4], toks[5], toks[6], toks[7]}};
     BatchIndexedUnalignedFloatIn ux{hidden, h, {toks[0], toks[1], toks[2], toks[3], toks[4], toks[5], toks[6], toks[7]}};
     float gv[Cnt], uv[Cnt];
+    if constexpr (Native) {
+        // simd_sum broadcasts both dots. Let lane a handle activation and
+        // scatter for the a-th token that actually routes to this expert.
+        uint token = 0, slot = 0;
+        #pragma clang loop unroll(full)
+        for (uint a = 0; a < Cnt; ++a) {
+            if (lane == a) { token = toks[a]; slot = uint(slots_m[a]); }
+        }
+        device half* dst = inter_out + ulong(token) * tok_stride + ulong(slot) * stride;
+        const auto project = [&](device const uchar* gate, device const uchar* up, uint col) {
+            q3_dot_batch_2row<Cnt>(ax, gate, up, h, lane, gv, uv);
+            float v = 0.0f, w = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint a = 0; a < Cnt; ++a) {
+                if (lane == a) { v = gv[a]; w = uv[a]; }
+            }
+            if (lane < Cnt) dst[col] = half(moe_swiglu(v, w));
+        };
+        project(g0, u0, col0);
+        project(g1, u1, col1);
+        return;
+    }
     if (x_aligned) q3_dot_batch_2row<Cnt>(ax, g0, u0, h, lane, gv, uv);
     else q3_dot_batch_2row<Cnt>(ux, g0, u0, h, lane, gv, uv);
     if (lane == 0) {
@@ -3654,7 +3677,8 @@ kernel void moe_q3_down_reduce_v2_kernel(constant MoEParams& p [[buffer(0)]],
 //  11: device float* shared_weight_out            ([M], FP32)
 // Grid: {ceil_div(max(I, shared_I), 2 * simd_count), U + 1} (indirect) or {..., top_k * M + 1} (fixed)
 // Threadgroup: {256} (8 SIMDs/TG -> grid.x = 32 for I=512, matches default indirect_dispatch_args[0]) or {128}
-kernel void moe_q3_gate_up_dedup_kernel(constant MoEParams& p [[buffer(0)]],
+template <bool Native>
+kernel void moe_q3_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
                                         device const float* hidden [[buffer(1)]],
                                         device const uint* unique_count [[buffer(2)]],
                                         device const uint* unique_expert_ids [[buffer(3)]],
@@ -3710,24 +3734,35 @@ kernel void moe_q3_gate_up_dedup_kernel(constant MoEParams& p [[buffer(0)]],
     const uint cnt = popcount(mask);
     const bool interleaved = (p.reserved & moe_flag_interleaved_gate_up) != 0u;
     switch (cnt) {
-        case 1u: moe_gu_q3_routed_dedup_batch<1>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 1u: moe_gu_q3_routed_dedup_batch<1, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 2u: moe_gu_q3_routed_dedup_batch<2>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 2u: moe_gu_q3_routed_dedup_batch<2, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 3u: moe_gu_q3_routed_dedup_batch<3>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 3u: moe_gu_q3_routed_dedup_batch<3, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 4u: moe_gu_q3_routed_dedup_batch<4>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 4u: moe_gu_q3_routed_dedup_batch<4, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 5u: moe_gu_q3_routed_dedup_batch<5>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 5u: moe_gu_q3_routed_dedup_batch<5, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 6u: moe_gu_q3_routed_dedup_batch<6>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 6u: moe_gu_q3_routed_dedup_batch<6, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 7u: moe_gu_q3_routed_dedup_batch<7>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 7u: moe_gu_q3_routed_dedup_batch<7, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        default: moe_gu_q3_routed_dedup_batch<8>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        default: moe_gu_q3_routed_dedup_batch<8, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
     }
 }
+
+template [[host_name("moe_q3_gate_up_dedup_kernel")]]
+kernel void moe_q3_gate_up_dedup<false>(constant MoEParams&, device const float*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device half*, device float*, uint2, uint, uint, uint);
+template [[host_name("moe_q3_gate_up_native_kernel")]]
+kernel void moe_q3_gate_up_dedup<true>(constant MoEParams&, device const float*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device half*, device float*, uint2, uint, uint, uint);
 
 // Wave 1A: Unique-Expert Deduplicated Batched M=1..8 Q3_G64 MoE Down + HC Inject + stream_sq[M, 4].
 // Exact same Buffer ABI, Grid, and TG contract as moe_q4_down_dedup_kernel; routed experts are Q3_G64

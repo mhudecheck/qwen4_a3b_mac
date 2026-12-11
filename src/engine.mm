@@ -166,6 +166,7 @@ constexpr auto qsa_verify_union = "qsa_verify_union_kernel"sv;
 constexpr auto qsa_verify_sparse_fallback = "qsa_verify_sparse_fallback_kernel"sv;
 constexpr auto moe_q3_gu_v2 = "moe_q3_gate_up_swiglu_v2_kernel"sv;
 constexpr auto moe_q3_dr_v2 = "moe_q3_down_reduce_v2_kernel"sv;
+constexpr auto moe_q3_gu_native = "moe_q3_gate_up_native_kernel"sv;
 constexpr auto moe_q3_gu_dedup = "moe_q3_gate_up_dedup_kernel"sv;
 constexpr auto moe_q3_dr_paired = "moe_q3_down_paired_kernel"sv;
 constexpr auto moe_q3_dr_dedup = "moe_q3_down_dedup_kernel"sv;
@@ -233,7 +234,7 @@ constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2_screen
     qsa_sparse_prefill_q4kv, qsa_sparse_flash_q4kv, qsa_sparse_flash_batch_q4kv, qsa_query_pair_q4kv,
     qsa_query_pair_wide_q4kv,
     qsa_verify_union, qsa_verify_sparse_fallback,
-    moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_dedup, moe_q3_dr_dedup, moe_q3_dr_paired,
+    moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_native, moe_q3_gu_dedup, moe_q3_dr_dedup, moe_q3_dr_paired,
     q4_dequant_half, cast_f32_to_f16, moe_prefill_plan, moe_prefill_gather, moe_prefill_scatter,
     dn_prefill_conv_prep, dn_prefill_out_norm, qsa_sparse_prefill_q4kv_gqa,
     df2_rmsnorm, df2_lin_f16, df2_mlp_f16, df2_dynconv, df2_q_rope, df2_kv_rope,
@@ -3729,7 +3730,10 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
             plan.moe_unique_ids, plan.moe_unique_mask, plan.moe_unique_slot_map, plan.moe_indirect_args});
     auto mp_gu = mp;
     if (interleaved_gate_up) mp_gu.reserved |= moe_flag_interleaved_gate_up;
-    const auto& gu_pipe = w.q3 ? pipes.get<moe_q3_gu_dedup>() : pipes.get<moe_q4_gu_dedup>();
+    static_assert(H == 2048u && I == 512u && SI == 512u && TopK == 8u);
+    const bool narrow = w.q3 && interleaved_gate_up && M >= 2u && M <= 6u;
+    const auto& gu_pipe = narrow ? pipes.get<moe_q3_gu_native>()
+                                 : w.q3 ? pipes.get<moe_q3_gu_dedup>() : pipes.get<moe_q4_gu_dedup>();
     launch(rt, gu_pipe, mp_gu,
            {ceil_div(std::max(I, SI), 16u), TopK * M + 1}, tg256, groups,
            {plan.mixed, plan.moe_unique_count, plan.moe_unique_ids, plan.moe_unique_mask,
@@ -10381,16 +10385,24 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             *mapped<std::uint32_t>(rt, one_route) = 1;
             *mapped<std::uint32_t>(rt, all_routes) = (1u << M) - 1u;
             std::fill_n(mapped<std::int32_t>(rt, slots), M, 0);
-            const auto gate_up = [&](std::uint32_t rows, BufferSlice x, BufferSlice routes, BufferSlice y) {
+            const auto native_rows = mem.elements<Half>(M * (TopK + 1u) * I);
+            const auto gate_up = [&](std::uint32_t rows, BufferSlice x, BufferSlice routes, BufferSlice y,
+                                     bool native = false) {
                 auto params = mp_gu;
                 params.rows = rows;
-                launch(rt, pipes.get<moe_q3_gu_dedup>(), params, {ceil_div(I, 16u), 2u}, tg256, groups,
+                const auto& pipeline = native ? pipes.get<moe_q3_gu_native>() : pipes.get<moe_q3_gu_dedup>();
+                launch(rt, pipeline, params, {ceil_div(I, 16u), 2u}, tg256, groups,
                        {x, expert_count, expert_id, routes, slots, gu.buffer, sg.buffer, su.buffer, sw.buffer, y, sh_w});
             };
             {
+                for (auto buffer : {all, native_rows})
+                    std::fill_n(mapped<Half>(rt, buffer), M * (TopK + 1u) * I, Half(-123.0f));
                 Batch batch(rt, "Shared Q3 expert projection");
                 gate_up(M, input, all_routes, all);
+                gate_up(M, input, all_routes, native_rows, true);
                 (void)batch.finish();
+                check.require(std::memcmp(mapped<const Half>(rt, all), mapped<const Half>(rt, native_rows),
+                                          M * row_bytes) == 0, "native Q3 gate/up changed all routes");
             }
             for (std::uint32_t m = 0; m < M; ++m) {
                 const auto activation = sub_slice(input, std::uint64_t{m} * H * sizeof(float), H * sizeof(float));
@@ -10408,12 +10420,16 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             auto* sparse_data = mapped<Half>(rt, sparse);
             constexpr Half sentinel = -123.0f;
             std::fill_n(sparse_data, M * (TopK + 1u) * I, sentinel);
+            std::fill_n(mapped<Half>(rt, native_rows), M * (TopK + 1u) * I, sentinel);
             std::ranges::copy(sparse_slots, mapped<std::int32_t>(rt, slots));
             *mapped<std::uint32_t>(rt, all_routes) = (1u << 1u) | (1u << 3u);
             {
                 Batch batch(rt, "Nonconsecutive Q3 expert routes");
                 gate_up(M, input, all_routes, sparse);
+                gate_up(M, input, all_routes, native_rows, true);
                 (void)batch.finish();
+                check.require(std::memcmp(mapped<const Half>(rt, sparse), mapped<const Half>(rt, native_rows),
+                                          M * row_bytes) == 0, "native Q3 gate/up changed sparse routes");
             }
             const auto* all_data = mapped<const Half>(rt, all);
             for (std::uint32_t m = 0; m < M; ++m) {
