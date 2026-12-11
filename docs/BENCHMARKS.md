@@ -310,7 +310,18 @@ All 36 replies matched in text, token usage and finish reason. The additional pa
 
 After the request-boundary restart, the cold 23,559-token coding input yielded the identical passing 637-token reply at 144.97 decode tok/s. Engram projection processed 23,552 rows and draft-context projection processed 2,840 rows on the Neural Engine. The Pi endpoint streamed the expected `READY` response.
 
-A separate Metal prototype handles query pairs that would otherwise cross a partition boundary. It processes the first row alone and then pairs the remaining rows. This keeps both rows of each pair on matching splits. The prototype matched all partial and merged outputs on 68 crossing fixtures, and attention plus merge ran faster on 66 of them with a 15.22% median reduction. The paired coding trace recorded 379 crossing cycles eligible for this layout. That layout has only been measured in isolation.
+When the original query pairs would cross a partition boundary, the verifier now processes the first row alone and pairs the remaining rows. Each new pair starts at an odd causal key count, so the two rows use the same split length. An even-width batch dispatches one additional group to process its final row. The layout matched all partial and merged outputs on 68 crossing fixtures. Attention plus merge ran faster on 66 of them, with a 15.22% median reduction.
+
+| Paired 36-task live run | Pairs anchored at the first row | Pairs shifted at split boundaries |
+|---|---:|---:|
+| Pooled wall decode tok/s | 177.73 | 177.92 |
+| Pooled GPU decode tok/s | 187.27 | 187.50 |
+| Passing tok/s | 141.04 | 141.19 |
+| Held-out wall decode tok/s | 175.38 | 175.90 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+All 36 replies matched in text, token usage and finish reason. The new layout ran on 379 of 1,973 verifier cycles. Pooled wall throughput rose by 0.11%, with a task-bootstrap 95% interval of −0.16% to +0.36%. The cold 23,559-token input after the request-boundary restart produced the same passing 637-token reply at 146.88 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows.
 
 ### Adaptive prompt verification and Pi
 

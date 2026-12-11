@@ -58,7 +58,16 @@ enum : u32 {
     qsa_union_groups_per_row = 513,
     qsa_short_cache_tokens = 128,
     qsa_query_pair_cache_tokens = 256,
+    qsa_verify_partitions = 8,
 };
+
+// A split grows only after a causal key count divisible by the partition count.
+constexpr bool qsa_query_pair_starts_with_single(u32 pos, u32 rows) {
+    if ((pos & 1u) == 0 || rows < 2u) return false;
+    const auto last_pair_key_count = pos + (rows / 2u) * 2u - 1u;
+    const auto next_boundary = ((pos + qsa_verify_partitions) / qsa_verify_partitions) * qsa_verify_partitions;
+    return next_boundary <= last_pair_key_count;
+}
 
 struct alignas(16) QSAIndexerParams {
     u32 batch_size, query_len, kv_len, hidden_size;

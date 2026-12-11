@@ -18,6 +18,7 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 | Confidence cutoff after restart | The cold 23,559-token coding request returned the same passing 637-token answer at 146.32 decode tok/s. Both Neural Engine paths and streaming passed. |
 | Shared Q4 key and value loads through 256 tokens | All 63 isolated fixtures matched bit for bit. Median attention-plus-merge GPU time fell by 15.12%. The paired full-suite rates were 177.86 and 177.81 tok/s with identical replies and 31/36 executable checks passing. |
 | Medium-context attention after restart | The cold 23,559-token prompt produced the same passing 637-token reply at 144.97 decode tok/s. Both Neural Engine projections and Pi streaming passed. |
+| Attention pairs at split boundaries | All 68 isolated crossing fixtures matched bit for bit. The paired full-suite rates were 177.73 and 177.92 tok/s with identical replies and the same 31 executable passes. The cold 23,559-token check passed at 146.88 tok/s with both Neural Engine projections. |
 
 The [updated benchmark tables](BENCHMARKS.md#integrated-server-validation) report the per-task timing, reasoning retry and draft experiments.
 

@@ -4333,14 +4333,18 @@ inline void qsa_query_pair_q4kv(
     threadgroup QsaQueryPairScratch<KeysPerSimd>& scratch, constant DecodeStepState& step,
     device const half* query, device const uchar* key_cache, device const uchar* value_cache,
     device float* partial_o, device float2* partial_ml, uint3 group, uint sg, uint lane) {
-    constexpr uint heads = 16, head_width = 256, partitions = 8, head_bytes = 144;
+    constexpr uint heads = 16, head_width = 256, partitions = qsa_verify_partitions, head_bytes = 144;
     constexpr uint cache_limit = KeysPerSimd == 4 ? qsa_short_cache_tokens : qsa_query_pair_cache_tokens;
-    const uint row0 = group.z * 2u;
-    if (row0 >= step.query_tokens || step.head_dim != head_width || group.x >= 4u || group.y >= partitions ||
+    if (step.head_dim != head_width || group.x >= 4u || group.y >= partitions ||
         step.pos > cache_limit || step.query_tokens > cache_limit - step.pos ||
         step.pos + step.query_tokens > min(step.kv_capacity, step.token_budget))
         return;
-    const uint count = min(step.query_tokens - row0, 2u);
+    // At a boundary, leave row zero alone so each subsequent pair starts at an odd key count.
+    const bool shifted = qsa_query_pair_starts_with_single(step.pos, step.query_tokens);
+    const bool first_single = shifted && group.z == 0;
+    const uint row0 = group.z * 2u - uint(shifted && !first_single);
+    if (row0 >= step.query_tokens) return;
+    const uint count = first_single ? 1u : min(step.query_tokens - row0, 2u);
     const uint part = group.y;
     const uint kv_head = group.x / 2u, q_base = group.x * 4u;
     const uint first_kv_len = step.pos + row0 + 1u;

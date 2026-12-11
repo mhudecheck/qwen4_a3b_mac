@@ -3059,20 +3059,13 @@ struct DFlash2Plan {
     explicit DFlash2Plan(Metal4Runtime& rt) : arena(rt, false, ResidencyGroup::mtp) {}
 };
 
-enum class SpecQsaPath : std::uint32_t { split, partitioned_mpp, paired_queries, wide_paired_queries, count };
-
-bool qsa_query_pairs_share_splits(std::size_t pos, std::uint32_t rows) {
-    constexpr std::uint32_t partitions = 8;
-    // Between two adjacent query rows a split grows only if the first
-    // causal key count is a multiple of the number of partitions.
-    const auto last_pair_key_count = pos + (rows / 2u) * 2u - 1u;
-    const auto next_boundary = ((pos + partitions) / partitions) * partitions;
-    return (pos & 1u) == 0 || next_boundary > last_pair_key_count;
-}
+enum class SpecQsaPath : std::uint32_t {
+    split, partitioned_mpp, paired_queries, wide_paired_queries, shifted_queries, wide_shifted_queries, count
+};
 
 // Persistent batched M=2..8 speculative verify scratch & lazily cached reusable ICBs (Parts C & E).
 struct SpecVerifyPlan {
-    static constexpr std::uint32_t qsa_partitions = 8;
+    static constexpr std::uint32_t qsa_partitions = qsa_verify_partitions;
     static constexpr std::uint32_t lm_groups = 512;
     static constexpr std::uint32_t topk_groups = 256;
     static constexpr std::uint32_t idx_score_tgs = 64;
@@ -3598,11 +3591,12 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
         launch(rt, pipes.get_mpp<qsa_dense_prefill_q4kv_mpp>(), plan.dense_qsa_params,
                {num_key_value_heads, ceil_div(M, 4u), SpecVerifyPlan::qsa_partitions}, tg128, groups,
                {plan.qsa_query, plan.qsa_gate, state.keys, state.values, plan.qsa_partial_ml, plan.qsa_partial_o});
-    } else if (path == SpecQsaPath::paired_queries || path == SpecQsaPath::wide_paired_queries) {
-        const auto pipeline = path == SpecQsaPath::paired_queries
-            ? pipes.get<qsa_query_pair_q4kv>() : pipes.get<qsa_query_pair_wide_q4kv>();
+    } else if (path != SpecQsaPath::split) {
+        const bool wide = path == SpecQsaPath::wide_paired_queries || path == SpecQsaPath::wide_shifted_queries;
+        const bool extra_group = path == SpecQsaPath::shifted_queries || path == SpecQsaPath::wide_shifted_queries;
+        const auto pipeline = wide ? pipes.get<qsa_query_pair_wide_q4kv>() : pipes.get<qsa_query_pair_q4kv>();
         launch(rt, pipeline, plan.step_state,
-               {4, SpecVerifyPlan::qsa_partitions, ceil_div(M, 2u)}, tg128, groups,
+               {4, SpecVerifyPlan::qsa_partitions, ceil_div(M, 2u) + extra_group}, tg128, groups,
                {plan.qsa_query, state.keys, state.values, plan.qsa_partial_o, plan.qsa_partial_ml});
     } else {
         launch(rt, q4_kv ? pipes.get<qsa_sparse_flash_batch_q4kv>() : pipes.get<qsa_sparse_flash_batch>(),
@@ -4552,11 +4546,14 @@ struct Qwen4Engine::Impl {
         const auto key_count = pos + M;
         const bool partitioned_mpp = !plan.consistent_verify && options.q4_kv_cache && !need_qsa_topk &&
                                      M >= 5 && key_count >= 512 && model_cache.pipes.has_mpp;
-        const bool paired_queries = options.q4_kv_cache && !need_qsa_topk && M >= 3 &&
-                                    key_count <= qsa_query_pair_cache_tokens && qsa_query_pairs_share_splits(pos, M);
-        const auto path = paired_queries
-            ? (key_count <= qsa_short_cache_tokens ? SpecQsaPath::paired_queries : SpecQsaPath::wide_paired_queries)
-            : (partitioned_mpp ? SpecQsaPath::partitioned_mpp : SpecQsaPath::split);
+        auto path = partitioned_mpp ? SpecQsaPath::partitioned_mpp : SpecQsaPath::split;
+        if (options.q4_kv_cache && !need_qsa_topk && M >= 3 && key_count <= qsa_query_pair_cache_tokens) {
+            const bool extra_group = M % 2u == 0 && qsa_query_pair_starts_with_single(static_cast<std::uint32_t>(pos), M);
+            if (key_count <= qsa_short_cache_tokens)
+                path = extra_group ? SpecQsaPath::shifted_queries : SpecQsaPath::paired_queries;
+            else
+                path = extra_group ? SpecQsaPath::wide_shifted_queries : SpecQsaPath::wide_paired_queries;
+        }
         auto& batch_a = plan.batch_a[M - 2][bank];
         auto& slot = plan.slots[M - 2][bank + SpecVerifyPlan::state_banks * static_cast<std::size_t>(path)];
         const auto row_format = streamer ? streamer->header().row_format : DType::Q4_BLOCK32;
@@ -10688,12 +10685,13 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 check.require(same(ml0, ml1, rows * num_attention_heads * partitions * 2 * sizeof(float)),
                               "partial softmax changed" + location);
                 check.require(same(result0, result1, rows * Q * sizeof(Half)), "merged attention changed" + location);
-                if (pos + rows <= qsa_query_pair_cache_tokens && qsa_query_pairs_share_splits(pos, rows)) {
+                if (pos + rows <= qsa_query_pair_cache_tokens) {
+                    const bool extra_group = rows % 2u == 0 && qsa_query_pair_starts_with_single(pos, rows);
                     Batch paired(rt, "Q4 attention query row pairs");
                     const auto pipeline = pos + rows <= qsa_short_cache_tokens
                         ? pipes.get<qsa_query_pair_q4kv>() : pipes.get<qsa_query_pair_wide_q4kv>();
                     launch(rt, pipeline, step,
-                           {4, partitions, ceil_div(rows, 2u)}, tg128, groups,
+                           {4, partitions, ceil_div(rows, 2u) + extra_group}, tg128, groups,
                            {query.buffer, state.keys, state.values, o1, ml1});
                     const auto pair_count = constant(rt, partitions);
                     launch(rt, pipes.get<qsa_sparse_combine_batch>(), step, grid, qsa_merge_group(partitions), groups,
