@@ -601,6 +601,26 @@ The deployed worker at `17758c6` generated 8,415 tokens in 46.72 seconds without
 | Passing tok/s | 142.94 | 125.66 |
 | Executable checks | 31/36 | 9/12 |
 
+#### Reusing Q3 input sums across expert output channels
+
+The [candidate at `1ed86f5`](https://github.com/mhudecheck/qwen4_a3b_mac/commit/1ed86f513730e053b1033f0d15114fd0fea54e20) computes the affine input sum for each routed 64-element block once per verifier row. Each of the 2,048 output channels can then read the sum. The kernel uses 64 FP32 values per row in the router logits buffer after routing finishes. The code preserves the existing addition order. Incomplete routes retain the half-block reduction.
+
+The [84 routing fixtures](reference/q3-down-sums.csv) used recorded expert IDs for Kitani layers 0, 9 and 21, the model's original weights, and fixed synthetic activations and routing coefficients. Each trial compared all FP32 output streams with the single-row kernel byte for byte. All 84 matched. Each variant ran six warmups followed by 19 timed calls per fixture, with shuffled dispatch order after the first round. Times include the sum dispatch and buffer barrier where applicable. The reference is the shipped paired kernel for widths four, six and eight, and the single-row kernel for the remaining widths.
+
+| Verifier rows | Reference median µs | Paired with sums, median µs | Median per-fixture time reduction | Faster fixtures |
+|---:|---:|---:|---:|---:|
+| 2 | 29.69 | 27.79 | 6.56% | 12/12 |
+| 3 | 41.27 | 45.00 | −9.11% | 0/12 |
+| 4 | 50.14 | 45.71 | 9.09% | 10/12 |
+| 5 | 64.54 | 54.88 | 14.98% | 12/12 |
+| 6 | 69.94 | 62.66 | 10.59% | 10/12 |
+| 7 | 88.44 | 74.34 | 15.85% | 12/12 |
+| 8 | 92.29 | 81.40 | 11.69% | 12/12 |
+
+Three-row batches stay on the single-row kernel. At the selected widths, 68 of 72 fixtures ran faster and the median paired reduction was 10.83%. The table measures only the expert down projection. Its percentage column is the median of the paired time reductions across the 12 fixtures at each width.
+
+An instrumented worker containing both implementations passed all 99 seed-1 native checks. The expanded regression covers widths two through eight, missing experts, empty rows and writes beyond the final live row. During a partial live comparison, the first 11 complete Python pairs matched on text, usage, finish, verdict and 916 verifier cycles. Ten tasks passed on both kernels. Other Pi requests were active, so the partial run supplies no release throughput estimate. A complete comparison covering JavaScript and SQLite is still required to justify changing the default.
+
 #### Expanding only the active expert routes
 
 The Q3 gate/up projection counts the set bits in each expert's request mask and expands the routes inside the existing compile-time specialization. It visits active rows in ascending order and still looks up the destination slot separately for each row. The native regression checks an expert shared between rows 1 and 3, with two different output slots, and verifies that every other routed slot retains its sentinel value.
