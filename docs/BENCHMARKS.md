@@ -243,7 +243,13 @@ After the request-boundary restart, the 23,559-token interval-merging prompt ret
 
 ### Adaptive prompt verification and Pi
 
-At a new matching passage the target verifies at most 32 rows. When every proposal matches and the next passage continues at the same source and output positions, the verifier expands to the configured width. The M5 GPU matrix units compute the output projection on wide batches, with a full-vocabulary argmax for every row. The tokenizer edit returned the same 564 decoded token IDs in a two-run matrix-head comparison with the prior projection.
+A new match in consistent-verifier mode now checks its first eight target rows through the regular native verifier. When the entire segment agrees, the next matching segment can use the wide prompt-copy path. In the ratio-normalization task, the previous flow committed a short prompt copy using prefill arithmetic. The relative RMS difference in the next target input to the language head was 11.06% across the two draft profiles. The first selected token differed 141 positions later.
+
+The regression replay alternated the original and fitted drafts twice on the same prompt. With the new probe, all 222 committed rows matched bit for bit at the input to the target head, and all four runs selected the same tokens. Another check restored 11 fixed prefixes, used verifier widths from two to eight, and compared commits of one, two and four rows. The first two predictions and the tested DeltaNet, QSA and Engram committed state digests matched across widths.
+
+After the request-boundary restart the 36-task suite passed the same 31 checks, including nine of twelve held-out checks. It measured 178.09 pooled decode tok/s and 141.33 passing tok/s. A separate verbatim-copy fixture returned the entire 969-token Python function at 578.77 decode tok/s, averaging 88.09 emitted tokens per verifier step. This run measured copying from the prompt.
+
+The original probe first verified up to 32 rows at a new matching passage. When every proposal matched and the next passage continued at the same source and output positions, the verifier expanded to the configured width. The M5 GPU matrix units compute the output projection on wide batches, with a full-vocabulary argmax for every row. The tokenizer edit returned the same 564 decoded token IDs in a two-run matrix-head comparison with the prior projection.
 
 A four-task run used Kitani with both Core ML projections, a 128-row Engram threshold, a 128-row prompt lookup limit, K=7 and draft confidence 0.4. Each task received one warm-up and three timed runs. The tokenizer edit measured 303.5, 301.3 and 300.0 decode tok/s. The fresh Python refactor, interval merger and SQL query measured 133.2, 133.9 and 138.9 tok/s respectively by median. All twelve responses passed. The pooled rate was 172.7 tok/s, compared with 170.2 for the prior 64-row profile. This run preceded the later Metal submission-boundary change. A separate byte-range parser task failed its executable checks on both builds. The generated implementation misread the `bytes=` prefix.
 
@@ -799,6 +805,10 @@ The live trial selected the seven-proposal checkpoint trained on emitted tokens 
 The same 31 tasks passed in both runs. Thirty-five replies matched in text, token usage and finish reason. The remaining reply changed its implementation and passed both runs. The median per-task wall decode increase among the identical replies was 3.50%.
 
 Pi now serves the selected local checkpoint `models/qwen4_a3b_dflash2_q4_coding_affine.q4m5`. Its projected-vocabulary package retains the tested catalog and binds it to the updated checkpoint digest. After the request-boundary restart, the cold 23,559-token prompt returned the same passing 637-token answer at 147.60 tok/s. The Neural Engine processed 23,552 Engram rows and 2,870 draft-context rows. Streaming and arithmetic smoke checks passed.
+
+The score-trained seven-proposal draft was also tested in a 72-request run, alternating the two drafts in the same worker. Both drafts passed the same 31 of 36 checks, and 35 replies matched. The deployed draft ran at 177.54 pooled decode tok/s and 141.08 passing tok/s. The score-trained draft measured 175.23 and 139.06 respectively. Pi kept the checkpoint trained on emitted tokens.
+
+The local offsets are stored in `models/qwen4_a3b_dflash2_q4_coding_affine_offsets.npz`. The [bias packer](../tools/pack_draft_biases.py) folds an offset array for each selected projection into its FP16 bias fields and rebinds the projected-vocabulary checksum. Exporting from the deployed offsets reproduced both deployed files byte for byte.
 
 #### Direct block prediction from target activations
 

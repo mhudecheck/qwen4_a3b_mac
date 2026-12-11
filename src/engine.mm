@@ -4654,10 +4654,11 @@ struct Qwen4Engine::Impl {
                                const std::function<void(std::size_t)>& after_chunk = {});
     void save_state(PrefixCheckpoint& cp, std::span<const float> next_logits);
     void restore_state(const PrefixCheckpoint& cp);
-    std::optional<SpeculativeStepResult> verify_prompt_copy(TokenId current, std::uint32_t width);
+    std::optional<SpeculativeStepResult> verify_prompt_copy(TokenId current, const SpeculativeOptions& spec);
     SpeculativeStepResult decode_speculative_internal(
         TokenId current_token, const SpeculativeOptions& spec,
-        TokenId* first_draft_out = nullptr, std::vector<float>* logits_out = nullptr);
+        TokenId* first_draft_out = nullptr, std::vector<float>* logits_out = nullptr,
+        std::span<const TokenId> prompt_drafts = {});
     VerifyReport verify(const VerifyOptions& opts);
 };
 
@@ -6205,10 +6206,10 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
 
 // Match a generated 12-token suffix against the most recent 16K prompt tokens.
 // Every continuation comes from the prompt. The full target scores every output row.
-std::optional<SpeculativeStepResult> Qwen4Engine::Impl::verify_prompt_copy(TokenId current, std::uint32_t width) {
+std::optional<SpeculativeStepResult> Qwen4Engine::Impl::verify_prompt_copy(TokenId current, const SpeculativeOptions& spec) {
     constexpr std::size_t match_size = 12, min_block = 16, search_window = 16384;
     auto& s = *sequence;
-    width = std::min({width, options.prefill_chunk_tokens,
+    const auto width = std::min({spec.prompt_lookup_width, options.prefill_chunk_tokens,
                       options.max_context_tokens - static_cast<std::uint32_t>(s.tokens.size())});
     const auto end = std::min(s.prompt_length, s.tokens.size());
     if (width < min_block || end < match_size + min_block || s.tokens.size() < match_size - 1) return {};
@@ -6216,18 +6217,35 @@ std::optional<SpeculativeStepResult> Qwen4Engine::Impl::verify_prompt_copy(Token
     const auto history_suffix = s.tokens.end() - (match_size - 1);
     std::vector<TokenId> block;
     std::size_t source_pos = 0;
+    bool continuing = false;
     for (auto next = end - min_block + 1; next > start + match_size - 1;) {
         const auto pos = --next;
         if (s.tokens[pos] != current) continue;
         if (!std::equal(history_suffix, s.tokens.end(), s.tokens.begin() + (pos - (match_size - 1)))) continue;
         // Test a new source passage cheaply before spending a full verifier batch on it.
-        const bool continuing = s.next_copy_position == s.tokens.size() && s.next_copy_source == pos;
+        continuing = s.next_copy_position == s.tokens.size() && s.next_copy_source == pos;
         const auto length = std::min<std::size_t>(continuing ? width : std::min(width, 32u), end - pos);
         source_pos = pos;
         block.assign(s.tokens.begin() + pos, s.tokens.begin() + pos + length);
         break;
     }
     if (block.empty()) return {};
+    if (options.consistent_verify && !continuing) {
+        // Confirm a new passage with the same verifier and state commit as regular DFlash2.
+        // A short match can end before the wider prefill path recovers its setup cost.
+        auto probe = spec;
+        probe.prompt_lookup_width = 0;
+        const auto count = std::min<std::size_t>(block.size(), max_spec_m);
+        auto result = decode_speculative_internal(current, probe, nullptr, nullptr,
+                                                  std::span(block).first(count).subspan(1));
+        if (result.accepted_count == result.draft_count) {
+            s.next_copy_position = s.tokens.size();
+            s.next_copy_source = source_pos + count;
+        } else {
+            s.next_copy_position = 0;
+        }
+        return result;
+    }
     const auto start_time = Clock::now();
     save_state(lookup_checkpoint, {});
     SpeculativeStepResult result{};
@@ -6263,7 +6281,7 @@ std::optional<SpeculativeStepResult> Qwen4Engine::Impl::verify_prompt_copy(Token
 
 SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     TokenId current_token, const SpeculativeOptions& spec,
-    TokenId* first_draft_out, std::vector<float>* logits_out) {
+    TokenId* first_draft_out, std::vector<float>* logits_out, std::span<const TokenId> prompt_drafts) {
     if (!sequence || !sequence->valid) throw std::logic_error("no usable sequence; load weights or reset");
     auto& s = *sequence;
     if (current_token >= V || s.tokens.size() >= options.max_context_tokens)
@@ -6285,7 +6303,7 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     if (spec.prompt_lookup_width > 128) throw std::invalid_argument("prompt lookup width exceeds 128");
     if (spec.prompt_lookup_width >= 16 && spec.parallel_verify && spec.mode == SpeculativeMode::dflash2 &&
         !sampling.opts.active() && !logits_out) {
-        if (auto result = verify_prompt_copy(current_token, spec.prompt_lookup_width)) {
+        if (auto result = verify_prompt_copy(current_token, spec)) {
             result->wall_ms = ms_since(step_start);
             return std::move(*result);
         }
@@ -6308,7 +6326,9 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     drafts.reserve(K);
     std::array<DraftProposal, max_spec_m> proposals{};
 
-    if (K > 0 && spec.mode == SpeculativeMode::ngram) {
+    if (!prompt_drafts.empty()) {
+        drafts.assign(prompt_drafts.begin(), prompt_drafts.end());
+    } else if (K > 0 && spec.mode == SpeculativeMode::ngram) {
         const auto& hist = s.tokens;
         const std::size_t len = hist.size();
         const auto tok_at = [&](std::size_t idx) -> TokenId { return idx < len ? hist[idx] : current_token; };

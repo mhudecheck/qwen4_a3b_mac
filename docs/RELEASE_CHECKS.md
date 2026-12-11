@@ -8,12 +8,13 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 |---|---|
 | Native Metal verification | Seeds 0 and 1 passed 97/97, including bit-for-bit Q4 attention, paired Q3 expert output and DeltaNet sibling state and output. Seed 2 reproduced the previous release's penalized top-k ID mismatch at row 2, rank 45. The DeltaNet fork check passed on all three seeds. |
 | Python unit tests | 38 passed and two NumPy-dependent tests skipped in the default environment. |
-| Native fresh coding | The locally trained seven-proposal DFlash2 draft reached 177.22 pooled decode tok/s and 140.82 passing tok/s. It passed the same 31/36 checks, including 9/12 held-out tasks. Thirty-five replies matched the prior draft exactly. |
+| Native fresh coding | The locally trained seven-proposal DFlash2 draft with the short prompt-copy verifier reached 178.09 pooled decode tok/s and 141.33 passing tok/s. It passed the same 31/36 checks, including 9/12 held-out tasks. |
 | Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
 | Native reasoning guard and retry | Guard unit test and Pi streaming smoke passed. Live retry preserved the requested integer, JSON, SQL and tool call in the successful cases. The tool call needed a larger output cap in this test. |
 | Two-pass longer drafts | The native shadow worker matched all 36 production responses. Proposal acceptance and the timing replay favored the seven-proposal production path. |
 | Two-candidate draft fork | All 36 shadow responses matched. The selected branch policies offered no held-out throughput gain in replay. The shared DeltaNet recurrence took 52.5–54.7% of the GPU time for two independent paths. |
 | Trained draft after restart | The cold 23,559-token coding request produced the same passing 637-token answer at 147.60 decode tok/s. Both Neural Engine projections and Pi streaming passed. |
+| Consistent prompt-copy probe | All 222 compared target activations matched across the original and fitted drafts. A 969-token verbatim code copy returned the full source at 578.77 decode tok/s. |
 
 The [updated benchmark tables](BENCHMARKS.md#integrated-server-validation) report the per-task timing, reasoning retry and draft experiments.
 

@@ -168,6 +168,14 @@ hf download alexcovo/Qwen4-35B-A3B-OBLITERATED-MLX-4bit-text --local-dir models/
   models/qwen4_a3b_dflash2_q4.q4m5
 ```
 
+For a fitted group-bias adapter, pass the original Q4 draft, its projected-vocabulary screen and the fitted NumPy archives to `tools/pack_draft_biases.py`. Use keys such as `0q` for the layer-zero query projection and `4d` for the final layer's down projection. Each array contains one additive bias offset per output channel and 64-weight input group.
+
+```sh
+python3 tools/pack_draft_biases.py \
+  --draft original.q4m5 --screen original.q4ds --offsets fitted-biases.npz \
+  --output-draft fitted.q4m5 --output-screen fitted.q4ds
+```
+
 ### 5. Run Standalone CLI
 
 ```sh
