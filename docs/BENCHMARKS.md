@@ -565,6 +565,37 @@ The guard caught the reported repetitive passage after 248 tokens in a replay us
 
 The same worker passed an independent streaming smoke test. A separate comparison that supplied the retry instruction directly still missed the exact ASCII-digit regex on one formatting fixture.
 
+#### Predicting rejected rows during verification
+
+An instrumented native verifier recorded eight intermediate target activations from layers 8 through 36. It also recorded the original DFlash2 candidates and the full-vocabulary target prediction for each verified position. The run reproduced all 36 production replies and 31 executable passes. It captured 1,970 verifier cycles, with 1,052 from passing training tasks and 730 from held-out task families.
+
+The replay scored the original sixteen DFlash2 candidates with the unchanged target language head at each captured depth. A classifier estimated whether each candidate would survive full verification. The proposed policy dropped the verifier suffix after the first predicted mismatch, leaving at least two target rows. Any emitted token still needed full target verification. A draft-only control used proposal margins, ranks, probabilities, and the current position.
+
+| Held-out verifier replay | Estimated tok/s | Ideal cutoff with the first rejected position known |
+|---|---:|---:|
+| Keep the production widths | 173.49 | — |
+| Draft scores before verification | 175.30 | 192.96 |
+| Draft scores and target scores through layer 8 | 172.48 | 188.73 |
+| Through layer 12 | 172.57 | 186.68 |
+| Through layer 20 | 172.49 | 182.71 |
+| Through layer 28 | 172.28 | 178.91 |
+| Through layer 36 | 172.18 | 175.26 |
+
+The replay used recorded draft and verifier times. It estimated savings from the training-set median time by width, prorated by the fraction of target layers remaining, and charged 0.20 ms on eligible cycles to score and split the verifier. The ideal cutoff column assumes no overhead and preserves the full accepted prefix. These estimates use fixed positions and skip the cost of changing later draft anchors.
+
+The draft-only policy also ran live. Each of the 36 prompts ran once per arm on the same native worker, alternating which arm ran first. Both arms passed the same 31 checks. Thirty-five responses matched token for token. The changed response passed both times and grew from 382 to 388 decoded tokens.
+
+| Native coding comparison | Production widths | Draft scores choose shorter widths |
+|---|---:|---:|
+| All 36 tasks, pooled decode tok/s | 169.36 | 170.82 |
+| All 36 tasks, passing tok/s | 134.40 | 135.58 |
+| Held-out tasks, pooled decode tok/s | 170.29 | 172.24 |
+| Held-out checks passed | 9/12 | 9/12 |
+| Target rows | 10,960 | 10,204 |
+| Verifier cycles | 1,970 | 2,072 |
+
+On the 35 token-identical responses, the median paired change was +1.53%, with a 95% task-bootstrap interval from −0.21% to +2.53%. Pi kept the production policy.
+
 #### Draft fitting and acceptance
 
 A native shadow run tested whether replacing the first few DFlash2 mask embeddings with draft predictions would improve the remaining proposals. It reran all five draft layers using the same context ring, then scored the suffix through the projected vocabulary and exact Q4 head. The production verifier still decided every emitted token. The shadow worker matched all 36 production responses in text, token usage, and finish reason, with 31 passing checks. Of 1,970 captured draft cycles, 1,831 had 23 forward target labels, including 691 held-out windows. Acceptance below is the length of the matching prefix against those labels. The timings measure each native draft pass and include embedding writes and candidate selection.
@@ -581,6 +612,16 @@ A native shadow run tested whether replacing the first few DFlash2 mask embeddin
 | Rerun twenty-three with first seven embeddings blended halfway | 4.620 | 2,864 | 1,564 | 9 | 0 |
 
 Every rerun also paid for the initial seven-proposal pass. Among the 168 held-out windows where both unmodified drafts got the first seven tokens right, blending those embeddings halfway matched 463 suffix tokens compared with 466 for the unmodified twenty-three-proposal draft. A timing replay charged 48.993 ms for sixteen verifier rows and 72.057 ms for twenty-four, from the native wide-verifier measurements. It used the captured draft and verifier times for the stock path and gave the wide paths credit for every matching proposal before the confidence cutoff. Always verifying fifteen estimated 97.36 tok/s and the fastest rerun estimated 65.00 tok/s, compared with 168.67 tok/s for stock over the same anchors. Choosing with advance knowledge of every accepted length estimated 173.92 tok/s. The confidence policy selected on 960 passing training windows kept the stock draft. These rates replay the same anchor positions and differ from end-to-end throughput measurements.
+
+The native prefill path can also collect draft training examples in batches. On all 36 synthetic coding requests, it consumed the archived prompt followed by the exact production output IDs in chunks up to 128 tokens. The full-vocabulary head labeled every row, and the capture saved the five target activations used by DFlash2. To check whether those labels can supervise multi-token drafts, each row was compared with the next token from the original production reply.
+
+| Forced-token label capture | Rows labeled per second | Production continuation tokens matching the label | Windows with 7 consecutive matches | With 15 | With 23 |
+|---|---:|---:|---:|---:|---:|
+| All 36 tasks | 641.78 | 8,227 / 8,451 | 6,905 | 5,471 | 4,360 |
+| 22 passing training tasks | 632.47 | 4,357 / 4,476 | 3,637 | 2,869 | 2,277 |
+| 12 held-out tasks | 657.52 | 3,095 / 3,183 | 2,594 | 2,053 | 1,628 |
+
+Rates count all 11,128 prompt and continuation rows and use the native prefill wall time. The overlapping windows use continuation tokens only. These are labels from supplied trajectories. The mismatches measure the difference between the batched labeling path and the live production path, and the window counts do not measure draft acceptance on unseen prompts.
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
 
