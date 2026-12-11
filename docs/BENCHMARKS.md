@@ -310,6 +310,21 @@ The native regression reproduced the mismatch with the previous shader and passe
 
 The 23,559-token interval-merging prompt completed its cold prefill with 23,552 Engram rows and 2,815 draft-context rows processed on the Neural Engine. At a 768-token output cap, the response ended before the closing fence of its second example block. The implementation in its first code block passed its executable checks. Replaying the exact prompt with a larger cap reused the prompt cache, returned identical text through the cap, and stopped normally at 770 tokens.
 
+### Compact routed-expert weights
+
+A sample of 48 gate/up and 48 down expert matrices from eight Kitani layers measured median three-bit code entropies of 2.65 and 2.67 bits. A lossless layout stored the low bits and a bitmap for four-value groups containing an outer code. With the original FP16 scale and bias and a per-row offset, its estimated median sizes were 96.8% of the original gate/up size and 98.6% of the down size.
+
+A separate four-code palette used two-bit indices with its own palette per 64 weights. The down format occupied 176 bytes per row, compared with 224 bytes for Q3. The calibration captured routed activations and weights at 324 native coding positions. It fitted palettes using 115 positions from passing training tasks and ranked layers by the RMS perturbation to the routed down output. For the 12 selected layers, the weighted fit reached a median held-out RMS error of 0.00935 across layers, compared with 0.00940 for a weight-only fit. The held-out split contributed 138 positions.
+
+| Native 36-task coding comparison | Serving Q3 experts | Four-code down palette in 12 layers |
+|---|---:|---:|
+| All tasks, passing | 25/36 | 24/36 |
+| Held-out tasks, passing | 7/12 | 7/12 |
+| All tasks, wall decode tok/s | 163.8 | 158.2 |
+| Passing response tokens per second of total suite decode time | 96.1 | 85.7 |
+
+Seven previously passing tasks failed and six previous failures recovered. The candidate stored its four-code weights in the existing Q3 layout for this test, so these generation times measure the effect of changed output and proposal acceptance with the same weight traffic. The isolated 176-byte Metal decoder produced bit-identical outputs to Q3 containing the same four-code weights. Across two runs, the lookup-table decoder took a median 183 µs at four verifier rows and 250 µs at eight, compared with 128 and 219 µs for Q3 in its paired run. The register-only decoder also took longer. Pi resumed service with the original Q3 checkpoint.
+
 ### Pi conversation replay
 
 Three short requests displaced conversations of 45,500, 46,180 and 47,424 tokens. Rebuilding their native state took 68.0, 70.0 and 71.2 seconds. The native server can now retain a conversation of at least 16,384 tokens while serving an independent prompt of up to 2,048 tokens. The temporary sequence shares the loaded weights, needs at most 8,192 prompt and generation slots combined, and must fit the device’s remaining recommended working set. The request statistics field `context_parked` records when this happens. A fixture restored the long sequence, prefix checkpoints, sampler and pending ANE state.
