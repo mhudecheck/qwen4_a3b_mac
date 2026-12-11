@@ -1494,3 +1494,17 @@ The selector computes 16 dot products of length 256 per proposal. The NEON path 
 | Alternating rounds | 12 | 12 |
 
 The synthetic comparison used a 32,768-row table, a 16,384-row cache, a fixed query, seed 42 and 16,384 groups of 16 tokens. Nine out of ten token draws used the first 1,024 rows. Each pair had the same aggregate score. The median paired ratio was 3.11×. A separate native test compares FP32 scores bit for bit against the scalar loop with collisions and duplicate IDs. These times cover only the selector dot products and lookups. Actual page faults, target verification and acceptance can dominate wall throughput.
+
+### Optional clipping during packing
+
+Both packers can test 16 symmetric ranges from 100% down to 80% in steps of 1⅓ percentage points. Each candidate uses the actual stored FP16 scale and bias before rounding codes and computing the sum of squared errors. The original range wins ties. Q3 conversion counts the frequencies of just 16 possible source nibbles. The Q4 packer processes batches of 64 projection rows to bound temporary memory. This adds offline work and leaves the runtime layout unchanged.
+
+| Input and measurement | Min–max | Best of 16 | Coverage |
+|---|---:|---:|---|
+| Synthetic Q4 → Q3, sum of squared errors | 74.7464 | 51.4044 | 2,048 groups, including negative and vanishing scales |
+| Local MLX Q4 → Q3, mean squared error per weight | 2.72890 × 10⁻⁵ | 1.95116 × 10⁻⁵ | 61,440 groups, 3,932,160 weights |
+| BF16 → Q4, per-group regression | Baseline | No group worse | 65 rows × 2 groups, including a constant and a subnormal range |
+
+For the MLX measurement, take the first 4,096 groups from each of the gate, up and down expert tensors in layers 0, 10, 20, 30 and 39 of `Qwen4-35B-A3B-4bit-text`. Reconstruct the source values from their nibbles and BF16 affine parameters. Decode each emitted 28-byte Q3 block from its six packed words and two half-precision parameters. Error fell for 61,438 groups, tied for two and rose for none. The relative reduction was 28.50%. This compares to the decoded Q4 inputs. It does not measure error against original BF16 expert weights or predict SQLite correctness.
+
+Run `make test-q3-clipping` and `python3 -m unittest discover -s tests -p test_kitani_pack.py` with NumPy for the synthetic checks. The standard Kitani hybrid uses already-packed 3-bit experts. Neither experimental switch changes the deployed checkpoint.

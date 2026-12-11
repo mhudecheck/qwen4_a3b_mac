@@ -258,6 +258,10 @@ Then run:
 pi --provider local-qwen4 --model qwen4-35b-a3b --thinking high
 ```
 
+### Optional quantization experiment
+
+Pass `--mse` to `build/pack_mlx_qwen4 --requant-q3-experts` to try 16 clipping ratios per group of 64 source weights. For the 34 BF16 Kitani projections, run `python3 tools/pack_kitani_qwen4.py --mse --output models/kitani_projection_mse.q4m5`. Both options preserve the existing on-disk formats. Keep experimental packs separate from the fast profile. Its verified hybrid base takes already-quantized MLX 3-bit experts directly. [Reconstruction tests and scope](docs/BENCHMARKS.md#optional-clipping-during-packing)
+
 ### Kitani Qwen4-35B-A3B-Uncensored
 
 The Metal engine supports text generation with [Kitani's checkpoint](https://huggingface.co/kitaniai/Qwen4-35B-A3B-Uncensored/tree/850b985a8b6cdad6f2637dcffaa2f8d1dd6e8ce9). The packer starts with the hybrid Q3-expert pack from step 4, verifies its SHA-256, downloads the 34 changed BF16 projections (306 MiB), checks each SHA-256, and writes them in the engine's Q4_G64 format. The resulting checkpoint uses the existing v2 Engram and tokenizer. Packing requires Python with NumPy.

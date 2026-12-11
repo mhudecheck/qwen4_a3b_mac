@@ -7,8 +7,10 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 | Check | Result |
 |---|---|
 | Native Metal verification | Seeds 0, 1, 2 and 3 each passed 100/100. Tests cover over-dispatched grids, row-specific penalties, selector cache collisions and exact top-k IDs. [Seed 2 investigation](#seed-2-penalized-top-k) |
-| Python unit tests | Python 3.12 with NumPy passed 50/50, including all 37 serving tests. |
+| Python unit tests | Python 3.12 with NumPy passed 53/53, including all 39 serving tests. The default interpreter passed 50 and skipped three NumPy tests. |
 | Host and HTTP regressions | Public headers, reasoning guard, draft shortlist, bounds and packer checks passed. HTTP tests cover XML indentation, bounded chunked uploads, clean disconnects, cross-batch stops, retry scope and fast profile selection. |
+| Checkpoint continuation | The real Kitani hybrid, fitted Q4 draft, v2 Engram and Neural Engine context package passed `build/test-ane-draft-resume`, including a speculative step after extending a restored prefix. |
+| Optional clipping | All 2,048 synthetic Q3 groups matched the exhaustive grid minimum. [Decoded Q3 and Q4 wire results](BENCHMARKS.md#optional-clipping-during-packing) |
 | Coding suite audit | All 36 reference solutions passed, and all 84 negative controls failed as expected. The [tracked checker](../tools/coding_suite/README.md) reproduced the 31/36 release score. Reply digests, lengths, finish reasons and verdicts matched across all three release tables. |
 | Native fresh coding | The paired cutoff comparison reached 177.88 pooled decode tok/s and 141.16 passing tok/s at 0.45, versus 176.65 and 140.19 at 0.40. All 36 replies matched exactly, and the same 31 passed, including nine held-out tasks. |
 | Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
