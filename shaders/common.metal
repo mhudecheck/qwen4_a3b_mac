@@ -474,8 +474,7 @@ struct BatchPackedHeadIn {
 };
 
 inline float4 q4_batch_input4(BatchPackedHeadIn x, uint m, uint j) {
-    const uint plane = (j / 256u) * 8u + (j & 7u);
-    return x.data[(plane * x.rows + m) * 32u + ((j / 8u) & 31u)];
+    return x.data[packed_projection_index(m, x.rows, j)];
 }
 
 inline float q4_fma_dot4_h(float4 a, half4 b, float acc) {
@@ -2880,8 +2879,7 @@ kernel void lm_head_pack_input_kernel(constant LmHeadParams& p [[buffer(0)]],
     device const float4* source [[buffer(1)]], device float4* packed [[buffer(2)]],
     uint2 t [[thread_position_in_grid]]) {
     const uint j = t.x, r = t.y;
-    const uint plane = (j / 256u) * 8u + (j & 7u);
-    packed[(plane * p.rows + r) * 32u + ((j / 8u) & 31u)] = source[r * 512u + j];
+    packed[packed_projection_index(r, p.rows, j)] = source[r * 512u + j];
 }
 
 // Part C: Batched NaN-Safe Stage-2 Argmax reduction (1 TG per token row m = 0..M-1).

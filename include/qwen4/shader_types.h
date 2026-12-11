@@ -10,6 +10,13 @@ namespace qwen4 { namespace shader {
 using u32 = std::uint32_t;
 #endif
 
+// FP32 projections store each row in float4 vectors. Transpose each 32-lane
+// tile so consecutive lanes read the same four channels of their Q4 words.
+constexpr u32 packed_projection_index(u32 row, u32 rows, u32 vector_index) {
+    const u32 plane = (vector_index / 256u) * 8u + (vector_index & 7u);
+    return (plane * rows + row) * 32u + ((vector_index / 8u) & 31u);
+}
+
 // Constant-buffer ABI. All scalars are 32 bits, dimensions count elements
 // unless marked *_bytes, and reserved fields must be zero unless documented
 // as flag bitmasks below. Value-init on host.

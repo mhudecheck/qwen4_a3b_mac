@@ -1802,7 +1802,109 @@ inline void qsa_q4_g64_dot4_batch_aligned(device const float* x_base, uint h_str
         }
     }
 }
+
+// A pair of output channels shares the same transposed activation loads.
+// Keep the low/high dot products and SIMD reductions in the same order as
+// the four-channel row-major projection for every verifier width.
+struct PackedQsaPair {
+    device const float4* input;
+    device const uchar* w0;
+    device const uchar* w1;
+    uint lane, first, q_gate_dim, kv_dim, idx_qk_dim;
+    device float* q_gate;
+    device float* key;
+    device float* value;
+    device float* index;
+};
+
+template <uint M>
+inline void qsa_project_packed_pair(PackedQsaPair pair) {
+    constexpr uint hidden = 2048u;
+    auto meta0 = reinterpret_cast<device const half2*>(pair.w0 + hidden / 2u);
+    auto meta1 = reinterpret_cast<device const half2*>(pair.w1 + hidden / 2u);
+    const uint leader = pair.lane & ~1u;
+    float a0[M] = {}, a1[M] = {};
+    for (uint i = pair.lane; i < hidden / 32u; i += simd_width) {
+        const uint4 p0 = reinterpret_cast<device const uint4*>(pair.w0)[i];
+        const uint4 p1 = reinterpret_cast<device const uint4*>(pair.w1)[i];
+        const uint bits0 = pair.lane == leader ? as_type<uint>(meta0[i / 2u]) : 0u;
+        const uint bits1 = pair.lane == leader ? as_type<uint>(meta1[i / 2u]) : 0u;
+        const float2 sb0 = float2(as_type<half2>(simd_shuffle(bits0, leader)));
+        const float2 sb1 = float2(as_type<half2>(simd_shuffle(bits1, leader)));
+        const float bias0 = fma(8.0f, sb0.x, sb0.y);
+        const float bias1 = fma(8.0f, sb1.x, sb1.y);
+        #pragma clang loop unroll(full)
+        for (uint word = 0; word < 4u; ++word) {
+            const uint j = i * 8u + word * 2u;
+            float4 x[M];
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M; ++m) x[m] = pair.input[packed_projection_index(m, M, j)];
+            const float4 lo0 = qsa_decode_lo4(p0[word], sb0.x, bias0);
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M; ++m) a0[m] += dot(x[m], lo0);
+            const float4 lo1 = qsa_decode_lo4(p1[word], sb1.x, bias1);
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M; ++m) a1[m] += dot(x[m], lo1);
+
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M; ++m) x[m] = pair.input[packed_projection_index(m, M, j + 1u)];
+            const float4 hi0 = qsa_decode_hi4(p0[word], sb0.x, bias0);
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M; ++m) a0[m] += dot(x[m], hi0);
+            const float4 hi1 = qsa_decode_hi4(p1[word], sb1.x, bias1);
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M; ++m) a1[m] += dot(x[m], hi1);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < M; ++m) {
+        const float y0 = simd_sum(a0[m]);
+        const float y1 = simd_sum(a1[m]);
+        if (pair.lane < 2u)
+            qsa_proj_store_row(pair.first + pair.lane, m, pair.lane == 0u ? y0 : y1, pair.q_gate_dim,
+                               pair.kv_dim, pair.idx_qk_dim, pair.q_gate, pair.key, pair.value, pair.index);
+    }
+}
 } // namespace
+
+// Single-sequence verifier. Each 128-thread group projects eight channels.
+kernel void qsa_qkv_idx_proj_q4_g64_packed_kernel(
+    constant QSAParams& p [[buffer(0)]],
+    device const float4* packed [[buffer(1)]],
+    device const uchar* w_q [[buffer(2)]],
+    device const uchar* w_k [[buffer(3)]],
+    device const uchar* w_v [[buffer(4)]],
+    device const uchar* w_idx_qk [[buffer(5)]],
+    device float* q_gate_out [[buffer(6)]],
+    device float* k_out [[buffer(7)]],
+    device float* v_out [[buffer(8)]],
+    device float* idx_qk_out [[buffer(9)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]) {
+    if (p.batch_size != 1u || p.hidden_size != 2048u || p.head_dim != 256u) return;
+    const uint q_gate = 2u * p.query_heads * p.head_dim;
+    const uint kv = p.kv_heads * p.head_dim;
+    const uint index = 5u * (p.head_dim / 2u);
+    const uint first = (group * simd_count + sg) * 2u;
+    if (first >= q_gate + 2u * kv + index) return;
+    const uint stride = qsa_q4_g64_row_bytes(p.hidden_size);
+    const PackedQsaPair pair{
+        packed,
+        qsa_proj_weight_row(first, q_gate, kv, stride, w_q, w_k, w_v, w_idx_qk),
+        qsa_proj_weight_row(first + 1u, q_gate, kv, stride, w_q, w_k, w_v, w_idx_qk),
+        lane, first, q_gate, kv, index, q_gate_out, k_out, v_out, idx_qk_out};
+    switch (p.query_len) {
+        case 2: qsa_project_packed_pair<2>(pair); break;
+        case 3: qsa_project_packed_pair<3>(pair); break;
+        case 4: qsa_project_packed_pair<4>(pair); break;
+        case 5: qsa_project_packed_pair<5>(pair); break;
+        case 6: qsa_project_packed_pair<6>(pair); break;
+        case 7: qsa_project_packed_pair<7>(pair); break;
+        case 8: qsa_project_packed_pair<8>(pair); break;
+    }
+}
 
 // Batched Q4_G64 QKV + Indexer QK projection reading Q(8192)+K(512)+V(512)+Idx_QK(640)
 // weights EXACTLY ONCE across all M = 1..8 tokens in registers using a 4-row x M-token

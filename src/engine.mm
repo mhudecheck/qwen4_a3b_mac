@@ -144,6 +144,7 @@ constexpr auto dn_verify_rows = "deltanet_regtiled_verify_rows_kernel"sv;
 constexpr auto dn_verify_tail_fork = "deltanet_regtiled_verify_tail_fork_kernel"sv;
 constexpr auto dn_commit_rows = "deltanet_regtiled_commit_rows_kernel"sv;
 constexpr auto qsa_qkv_idx_proj_batch = "qsa_qkv_idx_proj_q4_g64_batch_kernel"sv;
+constexpr auto qsa_qkv_idx_proj_packed = "qsa_qkv_idx_proj_q4_g64_packed_kernel"sv;
 constexpr auto qsa_norm_rope_batch = "qsa_norm_rope_cache_batch_kernel"sv;
 constexpr auto qsa_ring_rollback = "qsa_ring_rollback_kernel"sv;
 constexpr auto qsa_idx_score_batch = "qsa_indexer_score_batch_kernel"sv;
@@ -225,7 +226,7 @@ constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2_screen
     lm_q4_g64_shortlist_argmax, mtp_pre_fc_norm, mtp_fc_proj_sq,
     moe_router_proj_batch, moe_dedup_plan, moe_q4_gu_dedup, moe_q4_dr_dedup,
     dn_in_proj_conv_batch, dn_pack_verify_fragments, dn_in_proj_conv_packed, dn_conv_rollback, dn_regtiled_verify, dn_regtiled_commit, dn_verify_rows, dn_commit_rows,
-    qsa_qkv_idx_proj_batch, qsa_norm_rope_batch, qsa_ring_rollback,
+    qsa_qkv_idx_proj_batch, qsa_qkv_idx_proj_packed, qsa_norm_rope_batch, qsa_ring_rollback,
     qsa_idx_score_batch, qsa_idx_topk_batch, qsa_sparse_flash_batch, qsa_sparse_combine_batch,
     ple_fp32_batch, ple_history_rollback,
     qsa_norm_cache_q4kv, qsa_norm_rope_fused_q4kv, qsa_norm_rope_batch_q4kv,
@@ -3623,8 +3624,18 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
     const QSAParams qp{1, M, 1, max_context, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim, 0,
                        rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))};
     constexpr std::uint32_t total_qsa_rows = 2 * Q + 2 * KV + indexer_qk_dim;
-    launch(rt, pipes.get<qsa_qkv_idx_proj_batch>(), qp, {ceil_div(total_qsa_rows, 16u), 1}, tg128, groups,
-           {plan.mixed, w.q.slice, w.k.slice, w.v.slice, w.index.slice,
+    static_assert(H == 2048u && head_dim == 256u && max_spec_m == 8u);
+    const bool packed = pipes.has_mpp && M >= 2u && M <= max_spec_m;
+    auto input = plan.mixed;
+    if (packed) {
+        // Reuse HC scratch after the mix and before attention writes its partials.
+        input = sub_slice(plan.qsa_partial_o, 0, std::uint64_t{M} * H * sizeof(float));
+        launch(rt, pipes.get<lm_head_pack_input>(), LmHeadParams{M, H, 0, 0},
+               {H / 4u, M}, tg256, threads, {plan.mixed, input});
+    }
+    launch(rt, packed ? pipes.get<qsa_qkv_idx_proj_packed>() : pipes.get<qsa_qkv_idx_proj_batch>(),
+           qp, {ceil_div(total_qsa_rows, packed ? 8u : 16u), 1}, tg128, groups,
+           {input, w.q.slice, w.k.slice, w.v.slice, w.index.slice,
             plan.qsa_qg, plan.qsa_k, plan.qsa_v, plan.qsa_iqk});
     launch(rt, q4_kv ? pipes.get<qsa_norm_rope_batch_q4kv>() : pipes.get<qsa_norm_rope_batch>(),
            plan.step_state, {19, 1}, tg256, groups,
@@ -11372,10 +11383,32 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             const auto oh8 = mem.elements<Half>(M * Q);
             const QSAParams qp8{1, M, pos + M, cap, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim, 0,
                                 rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))};
+            // Compare raw FP32 projections before normalization and KV quantization.
+            const auto packed = mem.elements(M * H);
+            const auto qg_ref = mem.elements(M * 2 * Q), k_ref = mem.elements(M * KV);
+            const auto v_ref = mem.elements(M * KV), iqk_ref = mem.elements(M * indexer_qk_dim);
+            for (std::uint32_t rows = 2; rows <= M; ++rows) {
+                auto shape = qp8;
+                shape.query_len = rows;
+                shape.kv_len = pos + rows;
+                Batch batch(rt, "QSA packed projection parity");
+                launch(rt, pipes.get<qsa_qkv_idx_proj_batch>(), shape, {ceil_div(total_qsa_rows, 16u)}, tg128, groups,
+                       {x8, wq.buffer, wk.buffer, wv.buffer, wiq.buffer, qg_ref, k_ref, v_ref, iqk_ref});
+                launch(rt, pipes.get<lm_head_pack_input>(), LmHeadParams{rows, H, 0, 0},
+                       {H / 4u, rows}, tg256, threads, {x8, packed});
+                launch(rt, pipes.get<qsa_qkv_idx_proj_packed>(), shape, {ceil_div(total_qsa_rows, 8u)}, tg128, groups,
+                       {packed, wq.buffer, wk.buffer, wv.buffer, wiq.buffer, qg8, k8, v8, iqk8});
+                (void)batch.finish();
+                const auto matches = [&](BufferSlice expected, BufferSlice actual, std::size_t width) {
+                    return std::memcmp(mapped<const float>(rt, expected), mapped<const float>(rt, actual),
+                                       rows * width * sizeof(float)) == 0;
+                };
+                check.require(matches(qg_ref, qg8, 2 * Q) && matches(k_ref, k8, KV) &&
+                              matches(v_ref, v8, KV) && matches(iqk_ref, iqk8, indexer_qk_dim),
+                              "packed QSA projection changed a raw output");
+            }
             {
                 Batch batch(rt, "Part E M=8 QSA Q4KV verify + rollback");
-                launch(rt, pipes.get<qsa_qkv_idx_proj_batch>(), qp8, {ceil_div(total_qsa_rows, 16u), 1u}, tg128, groups,
-                       {x8, wq.buffer, wk.buffer, wv.buffer, wiq.buffer, qg8, k8, v8, iqk8});
                 launch(rt, pipes.get<qsa_norm_rope_batch_q4kv>(), st8_buf, {19, 1u}, tg256, groups,
                        {qg8, k8, v8, iqk8, qn.buffer, kn.buffer, iqn.buffer, ikn.buffer,
                         q8, g8, st_m8.keys, st_m8.values, iq8, st_m8.raw_keys, st_m8.group_keys, st_m8.raw_keys_backup});

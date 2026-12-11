@@ -352,9 +352,22 @@ The request-boundary restart passed the cold 23,559-token check. The identical 6
 
 #### Packing QSA projection activations
 
-An isolated QSA prototype transposed the FP32 activations into contiguous SIMD lanes before projecting the query, key, value and indexer channels. With two output channels per SIMD, all 21 width-and-layer fixtures ran faster, with a 22.00% median GPU time reduction including the transpose. All four output buffers matched bit for bit at widths two through eight on three Kitani layers. At eight rows the median was 109.13 µs, compared with 147.50 µs for the serving projection.
+The M5 verifier transposes FP32 activations into contiguous SIMD lanes before projecting the query, key, value and indexer channels. It uses the same vector layout as the vocabulary projection and reuses the attention scratch after the hyperconnection mix. A SIMD group projects two channels. Separate scalar accumulators keep the low and high dot products in the original order. A four-channel prototype took 376.71 µs at eight rows and a two-channel variant with vector accumulators took 214.67 µs on layer 3.
 
-The four-output packed variant reduced median time by 11.33% across the same fixtures, but at eight rows it took 376.71 µs. These measurements cover the projection stage in isolation.
+With Kitani layers 3, 19 and 39 and two through eight verifier rows, the serving kernel matched all four raw FP32 output buffers bit for bit. All 21 fixtures ran faster, with a median paired GPU time reduction of 22.99% including the transpose. At eight rows the median fell from 142.75 to 107.00 µs. The native regression compares all four outputs before normalization and runs the packed eight-row result through Q4 KV attention and ring rollback.
+
+| Paired 36-task live run | Row-major QSA projection | Packed QSA projection |
+|---|---:|---:|
+| Pooled wall decode tok/s | 177.86 | 179.78 |
+| Pooled GPU decode tok/s | 191.87 | 193.66 |
+| Passing tok/s | 141.15 | 142.67 |
+| Held-out wall decode tok/s | 175.12 | 176.74 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+All 36 replies matched in text, token usage and finish reason. Both arms followed the same 1,973 recorded verifier cycles, including proposal widths and accepted prefixes. Across 8,415 decoded tokens, wall decode time fell from 47.31 to 46.81 seconds. The paired throughput change was +1.08%, with a task-bootstrap 95% interval of +0.02% to +2.00%. The previous DeltaNet run reached 182.41 tok/s in a separate session.
+
+After the request-boundary restart the 23,559-token cold request returned the identical passing 637-token reply at 150.95 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows. Pi streaming passed.
 
 ### Adaptive prompt verification and Pi
 
