@@ -438,6 +438,19 @@ All 36 replies matched in text, token usage and finish reason. The median paired
 
 After the request-boundary restart, Pi returned the same passing 637-token answer to the cold 23,559-token interval-merging prompt. It decoded at 144.45 tok/s and processed 23,552 Engram rows and 2,886 draft-context rows on the Neural Engine. A subsequent streaming request returned `READY`.
 
+#### Packing verifier routes into one word per expert
+
+A Metal prototype stored each expert's eight row flags and eight three-bit slot indices in one word. The gate/up and paired down kernels recovered the indices from that word. One planner variant built the word with threadgroup atomic OR, and the other packed the existing per-row entries before compaction.
+
+The benchmark used native route lists and Kitani weights from layers 0, 9 and 21. It reconstructed logits with the recorded expert order and timed the planner and gate/up together. At even widths from four to eight, the timed interval also included the serving paired down projection. The packed route contents, selected expert IDs, normalized weights, FP16 intermediate values and paired FP32 stream updates matched bit for bit across all 84 fixtures.
+
+| Planner and projection replay | Fixtures with lower GPU time | Median paired GPU time reduction |
+|---|---:|---:|
+| Accumulate route words with atomic OR | 72/84 | 0.77% |
+| Pack the existing planner slots | 57/84 | 0.29% |
+
+The atomic variant also passed all 97 native checks. Pi retains the existing route format. The split-boundary release decoded 8,415 tokens in 47.30 seconds across the coding suite. At those output lengths, 300 tok/s would require 28.05 seconds, a 40.69% reduction in decode time.
+
 #### Reducing the number of routed experts during verification
 
 A native trial kept at least four of the eight routed experts per verifier row and added experts in descending score order until it retained 87.5% of the normalized routing mass. It normalized the retained weights again and used the existing Q3 expert arithmetic. The prefill and draft used the serving profile.
