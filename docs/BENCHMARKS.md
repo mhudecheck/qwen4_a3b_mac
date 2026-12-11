@@ -767,6 +767,39 @@ The native shadow worker reproduced all 36 production responses and all 31 execu
 
 None of the drafts matched all 23 tokens. The suffix-only masks left the first seven proposals identical at every compared window. Among the 168 held-out windows where those seven were correct, they matched 451 suffix tokens compared with 466 for the original masks. The wide decode estimates charge 48.993 ms for sixteen target rows or 72.057 ms for twenty-four and credit each matching token before the confidence cutoff. Pi kept the production draft.
 
+#### Fitting Q4 group biases across the five draft layers
+
+The on-device fit adjusted the Q4 affine biases for query, attention output, gate, up and down projections in each DFlash2 layer. The learned offsets folded into the existing packed weights. The target checkpoint, draft tensor shapes and Neural Engine context projections stayed fixed. Width-specific models were selected by matching prefixes on separate validation task families.
+
+A second fit used target score distributions. The native teacher captured the final hidden vector before the language head on 15,048 rows from 62 passing training or validation tasks. Its predictions matched 10,509 of 10,723 archived continuation tokens. The soft-label loss applied where those predictions agreed with the emitted token. The held-out tasks supplied no training examples.
+
+| Native proposal replay on 691 held-out windows | Prefix matches | Matches at the 0.4 cutoff | Windows matching at least 15 |
+|---|---:|---:|---:|
+| Original 7-proposal draft | 2,401 | 2,245 | — |
+| 7 proposals, trained on emitted tokens | 2,426 | 2,228 | — |
+| 7 proposals, trained with target scores | 2,426 | 2,280 | — |
+| Original 15-proposal draft | 2,858 | 2,616 | 9 |
+| 15 proposals, trained on emitted tokens | 2,937 | 2,606 | 11 |
+| 15 proposals, trained with target scores | 2,928 | 2,697 | 13 |
+| Original 23-proposal draft | 2,867 | 2,623 | 9 |
+| 23 proposals, trained on emitted tokens | 2,945 | 2,639 | 15 |
+
+The full shadow run reproduced all 36 production responses and all 31 executable passes. The separate score-trained shadow used the twelve held-out tasks and reproduced all twelve production responses, including their nine passes. Measured wide-verifier costs still favored the seven-proposal profile.
+
+The live trial selected the seven-proposal checkpoint trained on emitted tokens using its validation score. It generated all 36 coding replies through the native target verifier. The score-trained checkpoints above were measured in shadow replay.
+
+| Live coding comparison | Original seven-proposal draft | Selected seven-proposal draft |
+|---|---:|---:|
+| Pooled wall decode tok/s | 171.46 | 177.22 |
+| Passing tok/s | 136.06 | 140.82 |
+| Held-out wall decode tok/s | 172.79 | 175.63 |
+| Executable checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+The same 31 tasks passed in both runs. Thirty-five replies matched in text, token usage and finish reason. The remaining reply changed its implementation and passed both runs. The median per-task wall decode increase among the identical replies was 3.50%.
+
+Pi now serves the selected local checkpoint `models/qwen4_a3b_dflash2_q4_coding_affine.q4m5`. Its projected-vocabulary package retains the tested catalog and binds it to the updated checkpoint digest. After the request-boundary restart, the cold 23,559-token prompt returned the same passing 637-token answer at 147.60 tok/s. The Neural Engine processed 23,552 Engram rows and 2,870 draft-context rows. Streaming and arithmetic smoke checks passed.
+
 #### Direct block prediction from target activations
 
 A smaller draft used the most recent target activations from layers 28 and 36 plus the current token embedding. A width-384 network predicted all 23 positions in one pass through learned position embeddings and a 3,349-token head. Training used 7,940 windows from passing coding tasks, with 1,419 windows from separate families for checkpoint selection. The held-out replay used the same 691 anchors and target token IDs as the native DFlash2 comparison. Exact native decode activations were available at the preceding position on 370 of those anchors. The other inputs came from the batched label capture.
