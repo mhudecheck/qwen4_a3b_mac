@@ -132,6 +132,27 @@ These are isolated GPU kernel timings. The maximum absolute output difference ac
 
 For long prompts, the QSA indexer now selects the highest-scoring key groups in parallel once all rows in the prefill tile require sparse attention. Eight query rows at 16,384 context tokens took 2.31 ms with the previous selector and 0.019 ms with the parallel selector. At 65,536 tokens, the same step took 4.63 ms and 0.127 ms. Every paired prefill measurement improved while the native worker shared the GPU. The timed region covered selection alone. GPU fixtures through 262,144 tokens matched a CPU reference for ties, signed zeros, NaNs and partial final groups. Single-row decode timing varied between runs.
 
+A sparse verifier prototype builds a union of selected four-token key groups for every tile of four query rows. Each group carries a row mask. The matrix attention applies that mask and the per-row causal limit, including at the transition from dense to sparse selection. The GPU union matched a CPU set-and-order reference across the test cases. Across the synthetic fixtures, the maximum difference from the existing attention output was 0.000062. Sharing all eight query heads for one row in the scalar kernel produced bit-identical results and ran slower in the eight-row fixtures.
+
+| Long synthetic context, eight verifier rows | Existing attention and merge | Shared selection, MPP attention and merge |
+|---|---:|---:|
+| 65,529 cached tokens, rows share all 512 selected groups | 225.6 µs | 109.6 µs |
+| 65,529 cached tokens, rows share 70% of their groups | 224.2 µs | 172.8 µs |
+| 65,529 cached tokens, each row selects independently | 225.2 µs | 305.7 µs |
+
+On three native coding requests with 3,431, 13,242 and 23,559 prompt tokens, the median union for a full four-row tile contained 663, 866 and 899 groups respectively. Each row individually selects 512 complete groups and includes the current incomplete group when present.
+
+Replaying 15 recorded selection lists with synthetic query and cache values reduced median GPU time from 261.5 to 183.9 µs. All 15 fixtures improved. The maximum output difference remained 0.000062.
+
+| Native coding request | Prompt tokens | Existing decode tok/s | Shared-selection decode tok/s |
+|---|---:|---:|---:|
+| SQLite dense ranking | 3,431 | 155.0 | 153.4 |
+| Python deduplication | 13,242 | 120.7 | 126.2 |
+| Python interval merging | 23,559 | 146.8 | 153.8 |
+| Pooled | | 138.7 | 143.8 |
+
+Each task ran once per configuration and passed its executable check in both runs. All three responses changed in text and length. The prototype used shared selection on sparse verifier batches of seven or eight rows. Pi resumed its standard sparse attention path after the trial.
+
 ### Adaptive prompt verification and Pi
 
 At a new matching passage the target verifies at most 32 rows. When every proposal matches and the next passage continues at the same source and output positions, the verifier expands to the configured width. The M5 GPU matrix units compute the output projection on wide batches, with a full-vocabulary argmax for every row. The tokenizer edit returned the same 564 decoded token IDs in a two-run matrix-head comparison with the prior projection.
