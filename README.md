@@ -20,11 +20,16 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | Packed QSA and tiled Neural Engine transfers at `b6dd040` | 171.71 | 136.27 | 170.37 | 31/36 |
 | DFlash2 selector comparison, mapped rows | 176.68 | 140.21 | 173.11 | 31/36 |
 | DFlash2 selector comparison, cached rows | 179.05 | 142.09 | 176.71 | 31/36 |
-| **Deployed worker at `ef61979`** | **173.94** | **138.03** | **174.55** | **31/36** |
+| Selector release at `ef61979` | 173.94 | 138.03 | 174.55 | 31/36 |
+| Mixer comparison, serial rows | 172.21 | 136.67 | 171.15 | 31/36 |
+| Mixer comparison, parallel rows | 175.15 | 138.99 | 174.55 | 31/36 |
+| Two expert rounds, general kernel | 172.83 | 137.15 | 167.67 | 31/36 |
+| Two expert rounds, specialized at 2–6 rows | 174.54 | 138.51 | 170.31 | 31/36 |
+| **Deployed worker at `17758c6`** | **180.12** | **142.94** | **179.17** | **31/36** |
 
-Packing QSA inputs raised wall throughput by 1.08% in its paired comparison. Caching selector rows raised it by 1.34% in a separate paired comparison. Both preserved all 36 replies. The deployed worker and earlier peak were measured in separate sessions. Passing throughput counts tokens in passing replies over all decode time. All runs passed the same 9 of 12 held-out checks. [Selector results](docs/BENCHMARKS.md#caching-dflash2-selector-rows) · [QSA results](docs/BENCHMARKS.md#packing-qsa-projection-activations) · [DeltaNet results](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands)
+Each optimization was tested against its own control. Packing QSA inputs improved wall throughput by 1.08%, caching selector rows by 1.34%, parallel hyperconnection mixing by 1.70% and the routed expert specialization by 0.99%. The gains came from separate comparisons with identical replies within each pair. Passing throughput includes time spent on failed replies. All profiles passed 9 of 12 held-out checks. [Expert results](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Mixer results](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Per-task results](docs/reference/experts-17758c6.csv)
 
-The deployed worker passed the cold 23,559-token coding check at 145.81 decode tok/s with both Neural Engine projections active. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The native suite passed 97 checks each on seeds 0 and 1. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
+The deployed worker passed the cold 23,559-token coding check at 147.21 decode tok/s with both Neural Engine projections active. Metal now reads committed draft rows directly from the original projection after a rejection. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The native suite passed 99/99 checks on seeds 0, 1 and 3. Seed 2 passed 98/99 with a known top-k ordering difference. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
 
 ### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 

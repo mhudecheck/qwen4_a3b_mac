@@ -6,7 +6,7 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 | Check | Result |
 |---|---|
-| Native Metal verification | Seeds 0, 1 and 3 passed 97/97, including bit-for-bit Q4 attention, paired Q3 expert output and DeltaNet sibling state and output. Seed 2 passed 96/97 and reproduced the previous release's penalized top-k ID mismatch. [Seed 2 diagnostic](#seed-2-penalized-top-k) |
+| Native Metal verification | Seeds 0, 1 and 3 passed 99/99, including bit-for-bit Q4 attention, paired Q3 expert output and DeltaNet sibling state and output. Seed 2 passed 98/99 and reproduced the previous release's penalized top-k ID mismatch. [Seed 2 diagnostic](#seed-2-penalized-top-k) |
 | Python unit tests | 40/40 passed with Python 3.12 and NumPy 2.5.3. The default interpreter passed 38 and skipped both NumPy-dependent Kitani tests. |
 | Native fresh coding | The paired cutoff comparison reached 177.88 pooled decode tok/s and 141.16 passing tok/s at 0.45, versus 176.65 and 140.19 at 0.40. All 36 replies matched exactly, and the same 31 passed, including nine held-out tasks. |
 | Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
@@ -31,8 +31,11 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 | Combined release `b6dd040` | Seeds 0 and 1 passed 97/97. The native Pi worker matched all 36 coding replies with 31 passing checks at 171.71 wall decode tok/s. Cold coding passed at 141.22 tok/s with both Neural Engine paths. Streaming passed. |
 | DFlash2 selector cache | Collision, replacement and direct-score comparisons passed. The paired coding rates were 176.68 and 179.05 tok/s, with matching text, usage, finish reasons and pass results on all 36 tasks. |
 | Deployed release `ef61979` | Seeds 0 and 1 passed 97/97. The worker decoded at 173.94 tok/s with 31/36 checks passing, including 9/12 held out. All replies matched the earlier DeltaNet peak. The cold 23,559-token check passed at 145.81 tok/s with both Neural Engine paths. Pi streaming passed. |
+| Parallel hyperconnection mixer `788d3a2` | The regression compared two through sixteen rows with independent one-row calls and checked inactive rows. All 84 isolated verifier fixtures matched. Paired decode rose from 172.21 to 175.15 tok/s across 36 identical coding replies. The cold check passed at 146.38 tok/s. |
+| Strided Neural Engine output `63d6486` | The complete five-layer K/V ring matched after partial acceptance and wraparound. The real-checkpoint restore and sequence reset test passed. All 36 replies matched at 169.35 tok/s, with 31 passes and 9/12 held out. The cold check passed at 145.99 tok/s. Pi streaming passed. |
+| Q3 gate/up specialization at `17758c6` | All 84 isolated fixtures matched. The live comparison reached 174.54 wall tok/s versus 172.83 with the general kernel. Both rounds matched on all 36 responses. The deployed worker reached 180.12 wall tok/s and 142.94 passing tok/s. The cold check passed at 147.21 tok/s with both Neural Engine paths. Pi streaming passed. |
 
-The benchmark tables cover [DFlash2 selection](BENCHMARKS.md#caching-dflash2-selector-rows), [Neural Engine transfers](BENCHMARKS.md#tiled-neural-engine-transfers), [QSA verification](BENCHMARKS.md#packing-qsa-projection-activations) and [reasoning retries](BENCHMARKS.md#integrated-server-validation). The [per-task table](reference/selector-ef61979.csv) includes the paired measurements and the deployed run.
+The [expert comparison](BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) includes two paired rounds and [release measurements](reference/experts-17758c6.csv). Other tables cover [hyperconnection mixing](BENCHMARKS.md#parallel-hyperconnection-mixing), [DFlash2 selection](BENCHMARKS.md#caching-dflash2-selector-rows), [Neural Engine output](BENCHMARKS.md#reading-committed-neural-engine-rows-in-place), [QSA verification](BENCHMARKS.md#packing-qsa-projection-activations) and [reasoning retries](BENCHMARKS.md#integrated-server-validation). Per-task results are available for the [selector](reference/selector-ef61979.csv) and [mixer](reference/mixer-63d6486.csv) comparisons.
 
 ### Seed 2 penalized top-k
 

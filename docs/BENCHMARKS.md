@@ -129,6 +129,19 @@ The uninstrumented worker at `b6dd040` returned the same 36 replies as the earli
 
 In this run the difference between total wall and GPU decode time was 5.15 seconds, up from 2.58 seconds in the earlier 182.41 tok/s run. A paired diagnostic tested a user-initiated scheduling override for the request thread. Pooled wall throughput moved from 177.36 to 177.88 tok/s while held-out throughput moved from 174.69 to 174.66. In the control, target GPU work took 38.98 seconds across 1,973 cycles and CPU candidate selection took 0.87 seconds. The deployed worker uses the existing scheduling policy.
 
+#### Reading committed Neural Engine rows in place
+
+The five-layer draft produces ten key and value arrays. When the Neural Engine projects a verifier batch before acceptance is known, each array can end with rejected rows. The native worker at `63d6486` records the original row count as the stride between arrays. Metal reads just the accepted prefix of each array, including the anchor. A prefix restore or new set of pending taps invalidates the cached projection.
+
+In the mixer comparison, 793 of 1,971 DFlash2 cycles rejected a suffix. Applying the previous compaction rule to those cycles would move 19,233,792 bytes across 7,137 CPU copies. This estimate excludes the two prompt-copy cycles. It measures the work removed from the host, without attributing a throughput change to it.
+
+| Check on the M5 Pro | Result |
+|---|---|
+| K/V ring wrap with projected → committed rows of 2 → 1, 8 → 3, 8 → 7, 8 → 8 and 32 → 32 | Bit-identical K and V rings for all five layers compared with compact inputs |
+| Checkpoint-backed rollback, prefix restore and sequence reset | Passed, including recomputation after a restore |
+| Cold 23,559-token prompt | Same passing 637-token answer at 145.99 decode tok/s, 23,552 Engram rows and 2,840 draft-context rows on the Neural Engine |
+| Pi streaming | Passed |
+
 #### A contiguous five-layer draft on the Neural Engine
 
 A Core ML prototype combined all five DFlash2 layers and the selector projection in one prediction. It used eight draft rows, the original Q4 checkpoint weights expanded to FP16, and up to 128 cached context positions. The test replayed 108 native captures from 36 synthetic coding tasks, using the actual embeddings and FP32 Metal KV cache cast to FP16 at the input. All 36 responses from the capture worker matched the serving baseline. Core ML's CPU-plus-Neural Engine compute plan preferred the Neural Engine for all 46 convolutions, ten attention matrix multiplications, five masked softmax operations and the other arithmetic in the FP16 graph. [Inspecting a Core ML compute plan](https://developer.apple.com/documentation/coreml/analyzing-a-core-ml-model-s-performance-in-xcode)
@@ -491,6 +504,43 @@ The matrix trial extended the existing SIMD-group projection and convolution fro
 
 The GPU-sized grid used the router's existing count of distinct experts to launch only the selected experts and the shared expert. A Metal 4 indirect grid dispatch replaced the fixed-grid indirect command buffer range for each gate/up call. All texts, decoded lengths and finish reasons matched the serving control. The full-suite timing gain was 0.26%, with 31 of 36 matched requests running faster. Pi resumed the fixed-grid profile after the diagnostic. [Metal 4 indirect grid dispatch](https://developer.apple.com/documentation/metal/mtl4computecommandencoder/dispatchthreadgroups%28indirectbuffer%3Athreadsperthreadgroup%3A%29)
 
+#### Parallel hyperconnection mixing
+
+The up projection mixes four residual streams. In each group of eight SIMD lanes, the dot-product reduction already makes each gate value available to every lane. The kernel at `788d3a2` assigns one verifier row to each lane for normalization, sigmoid gating and the final four-stream reduction. The order of the floating-point sums and the checkpoint weights stay the same.
+
+The isolated test used captured activations and Kitani layers 0, 7, 18, 28, 34 and 39, with and without injection. It timed the complete normalization, down projection and up projection. Each fixture used three warmups and ten measurements per implementation with alternating order. Low-rank values, injection gates, mixed vectors and the next square buffer matched bit for bit.
+
+| Rows | Serial median µs | Parallel median µs | Faster fixtures |
+|---|---:|---:|---:|
+| 1 | 18.90 | 19.23 | 0/12 |
+| 2 | 22.15 | 21.82 | 11/12 |
+| 3 | 25.22 | 23.53 | 12/12 |
+| 4 | 28.61 | 26.43 | 12/12 |
+| 5 | 34.35 | 31.70 | 12/12 |
+| 6 | 32.98 | 29.96 | 12/12 |
+| 7 | 37.74 | 34.22 | 12/12 |
+| 8 | 45.67 | 41.95 | 12/12 |
+
+For verifier widths two through eight, 83 of 84 fixtures improved with a median paired time reduction of 7.71%. The one-row batched control was slightly faster. Ordinary one-token decode uses a separate kernel. A native regression compares batches of two through sixteen against independent rows and checks the output boundaries.
+
+| Paired 36-task live run | Serial mixer rows | Parallel mixer rows |
+|---|---:|---:|
+| Pooled wall decode tok/s | 172.21 | 175.15 |
+| Pooled GPU decode tok/s | 189.27 | 191.36 |
+| Passing tok/s | 136.67 | 138.99 |
+| Held-out wall decode tok/s | 171.15 | 174.55 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+The native worker alternated execution order across tasks. Both arms generated 8,415 tokens and matched in text, usage, finish reason and pass status. Positions, widths and accepted counts matched across all 1,973 verifier cycles. Decode time fell from 48.86 to 48.05 seconds. The wall rate rose **1.70%** with a paired task-bootstrap 95% interval of +0.54% to +2.92% over 10,000 resamples.
+
+The uninstrumented runs below took place in separate sessions. All 36 replies matched the earlier 182.41 tok/s DeltaNet run. The [per-task measurements](reference/mixer-63d6486.csv) include the serial and parallel arms of the mixer comparison and the deployed worker at `63d6486`.
+
+| Native worker | Decode seconds | Wall tok/s | GPU tok/s | Passing tok/s | Held-out wall tok/s | Cold 23,559-token check tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Parallel mixer at `788d3a2` | 53.16 | 158.30 | 173.99 | 125.62 | 161.79 | 146.38 |
+| Parallel mixer with strided Neural Engine output at `63d6486` | 49.69 | 169.35 | 190.50 | 134.39 | 170.21 | 145.99 |
+
 #### Q3 expert gate/up projection layouts
 
 An isolated Metal benchmark used real Kitani weights from layers 0, 9 and 21 and eight activations captured from the synthetic coding suite. It tested 45 combinations of layer, verifier width and routing pool. The route fixture chose eight distinct experts per token from pools of 12, 24 or 64. The timings are medians of warmed measurements. Each cell pairs a candidate with the control measured in the same run.
@@ -506,6 +556,48 @@ The FP32 matrix changes the summation order while retaining the same half-precis
 Both lossless layouts matched all 995,328 values and used the original byte count per expert. The layout with separate payload word planes improved 43 of 45 fixtures, with a 2.27% median paired kernel speedup. Testing 128 or 512 threads per group, or processing two output tiles per group, yielded no consistent improvement. A separate FP32 two-accumulator prototype was 1.1% slower by median and changed 767 routed outputs.
 
 A read-only test traversed every packed Q3 word for the routed experts and reduced a checksum on the GPU. At eight rows with the 24-expert pool it took a median 47.3 µs, compared with 145.0 µs for gated projection. With the 64-expert pool those times were 120.6 and 172.2 µs respectively. The repeated single-layer reads can benefit from cache residency. Pi retained the original weight layout.
+
+#### Parallel Q3 expert activation and scatter
+
+In the interleaved Kitani layout the gate and up projections use 2,048 input channels, 512 output channels and eight routed experts per token. Once both dot products are reduced, every SIMD lane has the results. For batches of two through six rows, the new kernel assigns one lane to each token that uses the expert. Each active lane applies SwiGLU and writes the correct token and expert slot. The Q3 codes, affine values, dot-product order and routing policy are unchanged.
+
+The isolated test replayed 84 captured routing plans on Kitani layers 0, 9 and 21. Each fixture compared the complete FP16 intermediate buffer and shared coefficients byte for byte. The benchmark randomized execution order, warmed both kernels six times and used the median of 25 timed calls per kernel. All 84 results matched. The specialization reduced median paired GPU time by 3.30% on widths two through six. It slowed the wider group by 0.11%, so widths seven and eight retain the general kernel.
+
+| Verifier rows | Faster fixtures | Median paired GPU time reduction |
+|---|---:|---:|
+| 2 | 12/12 | 3.05% |
+| 3 | 11/12 | 2.89% |
+| 4 | 12/12 | 3.46% |
+| 5 | 12/12 | 4.13% |
+| 6 | 12/12 | 3.93% |
+| 7 | 6/12 | −0.91% |
+| 8 | 6/12 | −0.09% |
+
+Two paired rounds ran the 36 fresh coding tasks at temperature zero with reasoning disabled and a 768-token cap. Each pair ran in the same native worker. The second round reversed the order within every pair. Both configurations used the parallel mixer and strided Neural Engine output. The specialization applied to 1,221 of 1,973 cycles per candidate round.
+
+| Native coding comparison | General kernel | Specialized at 2–6 rows |
+|---|---:|---:|
+| First round, wall decode tok/s | 171.59 | 173.84 |
+| Second round, wall decode tok/s | 174.08 | 175.24 |
+| Pooled wall decode tok/s | 172.83 | 174.54 |
+| Pooled GPU decode tok/s | 186.85 | 188.82 |
+| Passing tok/s | 137.15 | 138.51 |
+| Held-out wall decode tok/s | 167.67 | 170.31 |
+| Executable checks in each round | 31/36 | 31/36 |
+| Held-out checks in each round | 9/12 | 9/12 |
+
+All 72 pairs matched in reply text, token usage, finish reason and check outcome. Positions, widths and accepted proposal counts matched across 3,946 paired cycles. Each arm generated 16,830 tokens. Native decode took 97.38 seconds with the general kernel and 96.43 seconds with specialization. GPU time fell from 90.07 to 89.13 seconds. The pooled wall rate rose **0.99%** and the GPU rate rose **1.05%**. Resampling the 36 tasks 10,000 times with both rounds kept together gave 95% intervals of +0.26% to +1.73% for wall rate and +0.54% to +1.59% for GPU rate.
+
+The [per-task results](reference/experts-17758c6.csv) include wall decode milliseconds and GPU token rates for both paired rounds and a separate uninstrumented release run. Each row has a shared SHA-256 hash of the UTF-8 reply.
+
+The deployed worker at `17758c6` generated 8,415 tokens in 46.72 seconds without diagnostic instrumentation. It matched all 36 replies and used the Neural Engine for 12,837 draft-context rows. The cold 23,559-token request decoded the same passing 637-token answer at 147.21 tok/s. The Neural Engine handled 23,552 Engram rows and 2,840 draft-context rows. Pi streaming passed.
+
+| Release run | All 36 tasks | Held-out 12 tasks |
+|---|---:|---:|
+| Wall decode tok/s | 180.12 | 179.17 |
+| GPU decode tok/s | 195.92 | 193.49 |
+| Passing tok/s | 142.94 | 125.66 |
+| Executable checks | 31/36 | 9/12 |
 
 #### Expanding only the active expert routes
 
@@ -700,6 +792,22 @@ The deployed worker at `ef61979` then ran all 36 tasks without diagnostic instru
 | Executable checks | 31/36 | 9/12 |
 
 After the request-boundary restart, the cold 23,559-token check returned the identical passing 637-token reply at 145.81 decode tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows. Pi streaming passed.
+
+#### Cost of fully accepted verifier cycles
+
+The instrumented selector-cache run at `ef61979` recorded 1,973 cycles. Of those, 1,178 accepted every proposal and spent zero time on rollback. This subset isolates the cost of producing and checking a successful batch before the parallel mixer change. Each row reports arithmetic means over the fully accepted cycles of that width. The rate counts the accepted proposals plus the target's bonus token. The last column gives the wall time available at 300 tok/s.
+
+| Width | Fully accepted cycles | Target GPU ms | Draft wall ms | Total wall ms | Cycle rate (tok/s) | Budget ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 2 | 226 | 13.66 | 2.79 | 16.85 | 118.7 | 6.67 |
+| 3 | 135 | 15.48 | 2.77 | 18.91 | 158.6 | 10.00 |
+| 4 | 112 | 17.48 | 2.81 | 21.19 | 188.7 | 13.33 |
+| 5 | 115 | 19.41 | 2.85 | 23.28 | 214.8 | 16.67 |
+| 6 | 78 | 20.80 | 2.97 | 25.04 | 239.6 | 20.00 |
+| 7 | 87 | 23.11 | 2.86 | 27.17 | 257.6 | 23.33 |
+| 8 | 425 | 25.57 | 2.84 | 29.62 | 270.1 | 26.67 |
+
+At eight rows the target left 1.10 ms for all other work. Drafting alone used 2.84 ms. Even this favorable subset would need about 2.95 ms less wall time per cycle at the same width. Through width six, target GPU time alone exceeded the budget. Selection by acceptance favors easy continuations, so the rates in this table cannot substitute for whole-task throughput.
 
 #### Single-pass verification of longer drafts
 
