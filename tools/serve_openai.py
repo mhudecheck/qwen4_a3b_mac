@@ -31,9 +31,9 @@ import run_a3b  # noqa: E402
 MODEL_ID = "qwen4-35b-a3b"
 ASSISTANT_START = "<|im_start|>assistant\n"
 CLOSED_THINK = "<think>\n\n</think>\n\n"
-RECOVERY_INSTRUCTION = ("Finish your response to my original request now. If you need clarification, "
-                        "ask me the question directly in one sentence. Otherwise give the result or "
-                        "call the appropriate tool. Skip discussion of what to say.")
+RECOVERY_INSTRUCTION = ("Give the final answer to my original request now, exactly in the format it requests. "
+                        "Keep any discussion of how you reached the answer private. "
+                        "If clarification is essential, ask one concise question. Use the appropriate tool when required.")
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 XML_FN_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
 XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.DOTALL)

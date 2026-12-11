@@ -551,7 +551,36 @@ The production run matched all 36 responses from the native projected-screen pro
 | Held-out passing tok/s | 75.92 | 120.29 |
 | Decode time across all 36 requests | 53.33 s | 49.47 s |
 
+#### Reply format after a reasoning retry
+
+The guard caught the reported repetitive passage after 248 tokens in a replay using the local tokenizer. The retry now asks for the original output format explicitly. These live examples each triggered recovery on the native Pi worker. Output usage includes the initial reasoning pass and the retry.
+
+| Live check | Output cap | Output tokens | Result |
+|---|---:|---:|---|
+| Integer only | 64 | 54 | Returned exactly `391` and stopped. The previous instruction added prose and hit the cap. |
+| JSON array only | 64 | 63 | Returned `[23, 29, 31]` without a code fence. |
+| SQLite statement only | 128 | 116 | Returned one statement that produced the expected count. |
+| Structured tool call | 128 | 128 | The output cap interrupted the closing tag. |
+| Same structured tool call | 192 | 177 | Returned one parsed call with the expected arguments. |
+
+The same worker passed an independent streaming smoke test. A separate comparison that supplied the retry instruction directly still missed the exact ASCII-digit regex on one formatting fixture.
+
 #### Draft fitting and acceptance
+
+A native shadow run tested whether replacing the first few DFlash2 mask embeddings with draft predictions would improve the remaining proposals. It reran all five draft layers using the same context ring, then scored the suffix through the projected vocabulary and exact Q4 head. The production verifier still decided every emitted token. The shadow worker matched all 36 production responses in text, token usage, and finish reason, with 31 passing checks. Of 1,970 captured draft cycles, 1,831 had 23 forward target labels, including 691 held-out windows. Acceptance below is the length of the matching prefix against those labels. The timings measure each native draft pass and include embedding writes and candidate selection.
+
+| Draft on 691 held-out windows | Median draft pass ms | Matching tokens before cutoff | Matching tokens at 0.4 cutoff | Windows matching 15 or more before cutoff | Windows matching all 23 |
+|---|---:|---:|---:|---:|---:|
+| Stock seven proposals | 2.439 | 2,401 | 2,245 | — | — |
+| Fifteen proposals with masks | 3.756 | 2,858 | 2,616 | 9 | — |
+| Twenty-three proposals with masks | 4.611 | 2,867 | 2,623 | 9 | 0 |
+| Rerun twenty-three with first two embeddings replaced | 4.619 | 2,534 | 1,952 | 6 | 0 |
+| Rerun twenty-three with first four embeddings replaced | 4.616 | 2,423 | 1,586 | 2 | 0 |
+| Rerun twenty-three with first seven embeddings replaced | 4.615 | 2,622 | 1,464 | 2 | 0 |
+| Rerun twenty-three with first four embeddings blended halfway | 4.618 | 2,822 | 1,902 | 8 | 0 |
+| Rerun twenty-three with first seven embeddings blended halfway | 4.620 | 2,864 | 1,564 | 9 | 0 |
+
+Every rerun also paid for the initial seven-proposal pass. Among the 168 held-out windows where both unmodified drafts got the first seven tokens right, blending those embeddings halfway matched 463 suffix tokens compared with 466 for the unmodified twenty-three-proposal draft. A timing replay charged 48.993 ms for sixteen verifier rows and 72.057 ms for twenty-four, from the native wide-verifier measurements. It used the captured draft and verifier times for the stock path and gave the wide paths credit for every matching proposal before the confidence cutoff. Always verifying fifteen estimated 97.36 tok/s and the fastest rerun estimated 65.00 tok/s, compared with 168.67 tok/s for stock over the same anchors. Choosing with advance knowledge of every accepted length estimated 173.92 tok/s. The confidence policy selected on 960 passing training windows kept the stock draft. These rates replay the same anchor positions and differ from end-to-end throughput measurements.
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
 

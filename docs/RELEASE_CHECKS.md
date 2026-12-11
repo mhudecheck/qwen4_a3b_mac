@@ -4,6 +4,19 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 ## Current M5 Pro results
 
+| Check | Result |
+|---|---|
+| Native Metal verification | 94/94 passed on the consistent verifier and projected vocabulary engine. |
+| Python unit tests | 38 passed and two NumPy-dependent tests skipped in the default environment. |
+| Native fresh coding | 31/36 passed, including 9/12 held-out tasks. Pooled decode reached 170.11 tok/s and passing throughput reached 135.00 tok/s. |
+| Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
+| Native reasoning guard and retry | Guard unit test and Pi streaming smoke passed. Live retry preserved the requested integer, JSON, SQL and tool call in the successful cases. The tool call needed a larger output cap in this test. |
+| Two-pass longer drafts | The native shadow worker matched all 36 production responses. Proposal acceptance and the timing replay favored the seven-proposal production path. |
+
+The [updated benchmark tables](BENCHMARKS.md#integrated-server-validation) report the per-task timing, reasoning retry and draft experiments.
+
+## Earlier M5 Pro qualification
+
 Measured on an M5 Pro with 24 GiB unified memory, macOS 26.6.2 and SDK 26.5. A clean source snapshot built independently of the live server.
 
 | Check | Result |
