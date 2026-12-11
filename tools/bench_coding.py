@@ -173,6 +173,10 @@ def benchmark(args):
                     "--ane-draft-min-rows", str(args.ane_draft_min_rows)])
     if args.prompt_lookup_width:
         cmd.extend(["--prompt-lookup-width", str(args.prompt_lookup_width)])
+    if args.draft_screen:
+        cmd.extend(["--draft-screen", str(args.draft_screen.resolve())])
+    if args.consistent_verify:
+        cmd.append("--consistent-verify")
     if args.matrix_delta_verify:
         cmd.append("--matrix-delta-verify")
     if args.min_draft_confidence:
@@ -229,6 +233,9 @@ if __name__ == "__main__":
     parser.add_argument("--ane-draft-min-rows", type=int, default=1, help="minimum context rows for DFlash2 Neural Engine projection")
     parser.add_argument("--prompt-lookup-width", type=int, default=0,
                         help="maximum greedy prompt-copy verification width (0 disables it, 16..128 enables it)")
+    parser.add_argument("--consistent-verify", action="store_true",
+                        help="use consistent verifier arithmetic across draft widths")
+    parser.add_argument("--draft-screen", type=Path, help="projected vocabulary catalog for greedy DFlash2 drafts")
     parser.add_argument("--matrix-delta-verify", action="store_true",
                         help="use SIMD matrix projection for seven or eight DeltaNet verifier rows")
     parser.add_argument("--min-draft-confidence", type=float, default=0.0)

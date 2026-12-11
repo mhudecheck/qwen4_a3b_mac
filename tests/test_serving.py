@@ -82,6 +82,7 @@ def launch_args():
         kv_cache="q4", prefill_chunk=512, spec="none", dflash2=None, mtp=None, ane_ple=None,
         ane_draft_context=None, draft_shortlist_prior=Path("prior.ids"), prompt_lookup_width=0,
         min_draft_confidence=0, matrix_delta_verify=True, parallel_verify=True,
+        consistent_verify=True, draft_screen=Path("draft.q4ds"),
         shortlist=None, temp=0, top_k=20, top_p=1, presence_penalty=0, repeat_penalty=1,
         repeat_last_n=256, seed=17, think_loop_guard=False, max_think_tokens=0, host="localhost", port=8080)
 
@@ -147,6 +148,8 @@ class PrefillRecoveryTests(unittest.TestCase):
         self.assertEqual(command[command.index("--prefill-chunk") + 1], "64")
         self.assertEqual(command[command.index("--weights") + 1], "weights")
         self.assertEqual(command[command.index("--draft-shortlist-prior") + 1], str(Path("prior.ids").resolve()))
+        self.assertEqual(command[command.index("--draft-screen") + 1], str(Path("draft.q4ds").resolve()))
+        self.assertIn("--consistent-verify", command)
         self.assertIn("--matrix-delta-verify", command)
         self.assertIn("--parallel-verify", command)
         self.assertEqual(backend.args.prefill_chunk, 512)
@@ -331,7 +334,7 @@ class ServingTests(unittest.TestCase):
         proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(
             "READY\n" + "TOKENS 261,259\nSTATS ok\n" * 3), wait=lambda timeout: None)
         args = SimpleNamespace(engine="engine", weights="weights", engram="engram", steps=2, spec="none",
-                               max_context=1024, ignore_eos=False, matrix_delta_verify=False, parallel_verify=False, min_draft_confidence=0.0, prompt_lookup_width=0, ane_ple=None, ane_draft_context=None, draft_shortlist_prior=None,
+                               max_context=1024, ignore_eos=False, matrix_delta_verify=False, parallel_verify=False, consistent_verify=False, draft_screen=None, min_draft_confidence=0.0, prompt_lookup_width=0, ane_ple=None, ane_draft_context=None, draft_shortlist_prior=None,
                                **dict.fromkeys(("dflash2", "mtp", "draft_k", "kv_cache", "prefill_chunk",
                                                 "shortlist", "temp", "top_k", "top_p", "presence_penalty",
                                                 "repeat_penalty", "repeat_last_n", "seed")))

@@ -522,6 +522,35 @@ A further native trial used the compact router and one matrix DeltaNet projectio
 
 Both consistent-verifier arms recovered eight previously failing tasks and regressed exact steps and exact tags. The serving figures are from the archived run. This trial covered the short coding suite. Pi resumed the serving profile pending long-context validation of the consistent verifier.
 
+#### Integrated server validation
+
+The native server exposes the two changes as `--consistent-verify` and `--draft-screen`. The catalog is checked against the original target language head and DFlash2 checkpoint. The packer reproduced the four prototype tensors byte for byte. The native test also requires matrix projection values to match over the common prefix at every width from two through eight.
+
+The production configuration passed all six cold coding requests from 3,431 to 23,559 prompt tokens. Each request ran once per profile. The baseline results come from the previous native release. Decode time excludes prefill and counts every decoded token, including longer passing answers.
+
+| Cold coding task | Prompt tokens | Baseline decode tok/s | Consistent verifier and projected screen decode tok/s |
+|---|---:|---:|---:|
+| SQLite dense ranking | 3,431 | 152.78 | 173.45 |
+| Run-length encoding | 6,075 | 162.23 | 151.53 |
+| Topological ordering | 10,159 | 159.00 | 171.21 |
+| Tokenizer edit | 13,242 | 120.54 | 126.09 |
+| Employee-manager salary query | 17,288 | 133.37 | 173.68 |
+| Interval merging | 23,559 | 151.17 | 142.38 |
+| Pooled | | 145.92 | 144.75 |
+
+The production configuration decoded 1,726 tokens over 11.92 seconds, compared with 1,492 tokens over 10.23 seconds on the baseline. The longest request prefilled at 1,013.64 tok/s and processed 23,552 Engram rows and 2,886 draft-context rows on the dedicated Neural Engine.
+
+The production run matched all 36 responses from the native projected-screen prototype in text, decoded length and finish reason. Pi switched to the production configuration at a request boundary after the long-context checks. The native verification suite reported 94 passes, and the Python suite ran 40 tests with two skips.
+
+| Fresh coding metric | Previous Pi profile | Production Pi profile |
+|---|---:|---:|
+| Checks passed | 25/36 | 31/36 |
+| Held-out checks passed | 7/12 | 9/12 |
+| Pooled decode tok/s | 163.97 | 170.11 |
+| Passing tok/s | 96.18 | 135.00 |
+| Held-out passing tok/s | 75.92 | 120.29 |
+| Decode time across all 36 requests | 53.33 s | 49.47 s |
+
 #### Draft fitting and acceptance
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.

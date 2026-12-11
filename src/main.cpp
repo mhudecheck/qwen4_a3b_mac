@@ -36,14 +36,14 @@ void usage(std::ostream& out) {
            "                             [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                             [--kv-cache q4|fp16] [--ignore-eos] [--profile]\n"
            "                             [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
-           "                             [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--draft-shortlist-prior FILE] [--parallel-verify] [--matrix-delta-verify] [--min-draft-confidence P] [--prompt-lookup-width N] [--ane-ple MODEL] [--ane-min-rows N] [--ane-draft-context MODEL] [--ane-draft-min-rows N]\n"
+           "                             [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--draft-shortlist-prior FILE] [--draft-screen FILE] [--parallel-verify] [--consistent-verify] [--matrix-delta-verify] [--min-draft-confidence P] [--prompt-lookup-width N] [--ane-ple MODEL] [--ane-min-rows N] [--ane-draft-context MODEL] [--ane-draft-min-rows N]\n"
            "                             [--temp F] [--top-k N] [--top-p F] [--presence-penalty F]\n"
            "                             [--repeat-penalty F] [--repeat-last-n N] [--seed N]\n"
            "       qwen4_m5 serve --weights FILE.q4m5 --engram FILE.engram\n"
            "                      [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                      [--kv-cache q4|fp16] [--ignore-eos] [--stream]\n"
            "                      [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
-           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--draft-shortlist-prior FILE] [--parallel-verify] [--matrix-delta-verify] [--min-draft-confidence P] [--prompt-lookup-width N] [--ane-ple MODEL] [--ane-min-rows N] [--ane-draft-context MODEL] [--ane-draft-min-rows N]\n"
+           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--draft-shortlist-prior FILE] [--draft-screen FILE] [--parallel-verify] [--consistent-verify] [--matrix-delta-verify] [--min-draft-confidence P] [--prompt-lookup-width N] [--ane-ple MODEL] [--ane-min-rows N] [--ane-draft-context MODEL] [--ane-draft-min-rows N]\n"
            "                      [--temp F] [--top-k N] [--top-p F] [--presence-penalty F]\n"
            "                      [--repeat-penalty F] [--repeat-last-n N] [--seed N]\n"
            "                      [--think-loop-guard] [--max-think-tokens N]\n";
@@ -154,6 +154,7 @@ GenerationOptions parse_generation_options(std::span<char*> args, bool serving) 
         if (key == "--ignore-eos") flag = &cmd.ignore_eos;
         else if (key == "--parallel-verify") flag = &cmd.spec.parallel_verify;
         else if (key == "--matrix-delta-verify") flag = &cmd.engine.matrix_delta_verify;
+        else if (key == "--consistent-verify") flag = &cmd.engine.consistent_verify;
         else if (!serving && key == "--profile") flag = &cmd.profile;
         else if (serving && key == "--stream") flag = &cmd.stream_tokens;
         else if (serving && key == "--think-loop-guard") flag = &cmd.think_loop_guard;
@@ -170,6 +171,8 @@ GenerationOptions parse_generation_options(std::span<char*> args, bool serving) 
             cmd.engine.ane_min_rows = uint_arg(args[1], "ane-min-rows");
             if (!cmd.engine.ane_min_rows) throw std::invalid_argument("--ane-min-rows must be positive");
         }
+        else if (key == "--draft-screen" && cmd.engine.draft_screen.empty())
+            cmd.engine.draft_screen = args[1];
         else if (key == "--draft-shortlist-prior" && cmd.engine.draft_shortlist_prior.empty())
             cmd.engine.draft_shortlist_prior = args[1];
         else if (key == "--ane-draft-context" && cmd.engine.ane_draft_context_model.empty())

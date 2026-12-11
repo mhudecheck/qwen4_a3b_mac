@@ -1199,7 +1199,7 @@ namespace {
 constant constexpr uint moe_max_batch = 8;
 constant constexpr uint moe_max_unique = moe_max_topk * moe_max_batch; // 64
 
-template <uint M>
+template <uint M, bool Compact = false>
 inline void moe_router_proj_batch_chunk(constant MoEParams& p,
                                         device const float* hidden,
                                         device const half* router_w,
@@ -1220,7 +1220,7 @@ inline void moe_router_proj_batch_chunk(constant MoEParams& p,
         auto x4 = reinterpret_cast<device const float4*>(x_base);
         auto w0 = reinterpret_cast<device const half4*>(r0);
         auto w1 = reinterpret_cast<device const half4*>(r1);
-        if constexpr (M <= 4u) {
+        if constexpr (M <= 4u && !Compact) {
             float4 a0[M], a1[M];
             #pragma clang loop unroll(full)
             for (uint m = 0; m < M; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; }
@@ -1749,14 +1749,15 @@ inline void moe_down_dedup_impl(constant MoEParams& p,
 //   3: device float* router_logits  ([M, E], FP32)
 // Grid: {ceil_div(E, 2 * simd_count)} ({32} for E=256, TG={128}; or {64} for TG={64})
 // Threadgroup: {128} (4 SIMDs/TG, recommended) or {64} (2 SIMDs/TG)
-kernel void moe_router_proj_batch_kernel(constant MoEParams& p [[buffer(0)]],
-                                         device const float* hidden [[buffer(1)]],
-                                         device const half* router_w [[buffer(2)]],
-                                         device float* router_logits [[buffer(3)]],
-                                         uint group [[threadgroup_position_in_grid]],
-                                         uint lane [[thread_index_in_simdgroup]],
-                                         uint sg [[simdgroup_index_in_threadgroup]],
-                                         uint simd_count [[simdgroups_per_threadgroup]]) {
+template <bool Compact>
+inline void moe_router_proj_batch(constant MoEParams& p,
+                                         device const float* hidden,
+                                         device const half* router_w,
+                                         device float* router_logits,
+                                         uint group,
+                                         uint lane,
+                                         uint sg,
+                                         uint simd_count) {
     if (p.rows == 0 || p.hidden_size == 0 || p.num_experts == 0) return;
     const uint e0 = 2u * (group * simd_count + sg);
     if (e0 >= p.num_experts) return;
@@ -1765,16 +1766,38 @@ kernel void moe_router_proj_batch_kernel(constant MoEParams& p [[buffer(0)]],
     for (uint m0 = 0; m0 < p.rows; m0 += moe_max_batch) {
         const uint mc = min(moe_max_batch, p.rows - m0);
         switch (mc) {
-            case 1u: moe_router_proj_batch_chunk<1>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
-            case 2u: moe_router_proj_batch_chunk<2>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
-            case 3u: moe_router_proj_batch_chunk<3>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
-            case 4u: moe_router_proj_batch_chunk<4>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
-            case 5u: moe_router_proj_batch_chunk<5>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
-            case 6u: moe_router_proj_batch_chunk<6>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
-            case 7u: moe_router_proj_batch_chunk<7>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
-            default: moe_router_proj_batch_chunk<8>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
+            case 1u: moe_router_proj_batch_chunk<1, Compact>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
+            case 2u: moe_router_proj_batch_chunk<2, Compact>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
+            case 3u: moe_router_proj_batch_chunk<3, Compact>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
+            case 4u: moe_router_proj_batch_chunk<4, Compact>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
+            case 5u: moe_router_proj_batch_chunk<5, Compact>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
+            case 6u: moe_router_proj_batch_chunk<6, Compact>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
+            case 7u: moe_router_proj_batch_chunk<7, Compact>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
+            default: moe_router_proj_batch_chunk<8, Compact>(p, hidden, router_w, router_logits, m0, e0, e1, lane); break;
         }
     }
+}
+
+kernel void moe_router_proj_batch_kernel(constant MoEParams& p [[buffer(0)]],
+                                         device const float* hidden [[buffer(1)]],
+                                         device const half* router_w [[buffer(2)]],
+                                         device float* router_logits [[buffer(3)]],
+                                         uint group [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint simd_count [[simdgroups_per_threadgroup]]) {
+    moe_router_proj_batch<false>(p, hidden, router_w, router_logits, group, lane, sg, simd_count);
+}
+
+kernel void moe_router_proj_compact_kernel(constant MoEParams& p [[buffer(0)]],
+                                         device const float* hidden [[buffer(1)]],
+                                         device const half* router_w [[buffer(2)]],
+                                         device float* router_logits [[buffer(3)]],
+                                         uint group [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint simd_count [[simdgroups_per_threadgroup]]) {
+    moe_router_proj_batch<true>(p, hidden, router_w, router_logits, group, lane, sg, simd_count);
 }
 
 // Each SIMD group routes one token. Keeping its eight winning scores in lanes 0..7

@@ -13,6 +13,7 @@
 #include "qwen4/cpu_ref.hpp"
 #include "qwen4/shader_types.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <Metal/Metal.h>
 
 #include <algorithm>
@@ -197,7 +198,14 @@ constexpr auto df2_topk16_s1 = "dflash2_lm_head_topk16_q4_g64_kernel"sv;
 constexpr auto df2_topk16_s2 = "dflash2_topk16_merge_kernel"sv;
 constexpr auto lm_topk_penalized_batch = "lm_head_topk_penalized_q4_g64_batch_kernel"sv;
 constexpr auto lm_topk_merge_batch = "lm_head_topk_merge_batch_kernel"sv;
-constexpr std::array kernels{rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kernel, lm_q4,
+constexpr auto moe_router_proj_compact = "moe_router_proj_compact_kernel"sv;
+constexpr auto df2_screen_project = "screen_project_vocab"sv;
+constexpr auto df2_screen_rms = "screen_rms"sv;
+constexpr auto df2_screen_pick = "screen_pick_buckets"sv;
+constexpr auto df2_screen_exact = "screen_exact_shortlists"sv;
+constexpr auto df2_screen_trans = "screen_transpose_partials"sv;
+constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2_screen_pick,
+    df2_screen_exact, df2_screen_trans, rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kernel, lm_q4,
     linear_q4, linear_q4_inject, lm_q4_g64, hc_q4_down, hc_q4_up, argmax1, argmax2, moe_q4_gu, moe_q4_dr,
     dn_conv, dn_fast, qsa_norm_cache, idx_norm_cache,
     stream_sq_init, linear_q4_half_inject_sq, linear_q4_inject_sq, hc_q4_down_fused, hc_q4_up_repacked,
@@ -223,7 +231,7 @@ constexpr std::array kernels{rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kern
     lm_topk_penalized_batch, lm_topk_merge_batch,
     lm_q3, linear_q3, router_kernel, moe_decode, moe_q3, moe_prefill, dn_decode, dn_prefill, dn_out,
     qkv_kernel, idx_proj, idx_compress, idx_bounds, idx_score, index_kernel, sparse_kernel, qsa_out, ple_kernel};
-constexpr std::array mpp_prefill_kernels{
+constexpr std::array mpp_prefill_kernels{df2_screen_project,
     mm_half, mm_half_64, linear_q4_mpp,
     moe_prefill_q3_gu, moe_prefill_q4_gu, moe_prefill_q3_dn, moe_prefill_q4_dn,
     dn_prefill_wy_factor, dn_prefill_wy_rec, qsa_dense_prefill_q4kv_mpp, qsa_verify_union_mpp, qsa_idx_score_fast,
@@ -2566,7 +2574,74 @@ DFlash2FileLayout validate_dflash2_file(const Q4M5File& df, std::uint64_t page) 
     return {gpu_prefix, lin_dt == DType::Q4_G64};
 }
 
+struct DraftScreenWeights {
+    static constexpr std::uint32_t rank = 256;
+    static constexpr std::uint32_t partitions = 128;
+    static constexpr std::uint32_t picks = 4;
+    static constexpr std::uint32_t merge_groups = 16;
+    static constexpr std::uint64_t catalog_bytes = std::uint64_t{V} * format::q4_g64_row_bytes(rank);
+    static constexpr std::uint64_t payload_bytes =
+        H * rank * sizeof(Half) + catalog_bytes + V * (sizeof(float) + sizeof(TokenId));
+    static constexpr std::uint64_t scratch_bytes = std::uint64_t{dflash2_block_size - 1u} *
+        ((rank + V + 1u) * sizeof(float) + partitions * picks * sizeof(TokenId) +
+         merge_groups * dflash2_selector_top_k * (sizeof(float) + sizeof(TokenId)));
+
+    BufferSlice basis{}, catalog{}, bias{}, tokens{};
+};
+
+DraftScreenWeights load_draft_screen(Arena& memory, const std::filesystem::path& path,
+                                     std::span<const std::byte> head, const Q4M5File& draft) {
+    using Digest = std::array<unsigned char, CC_SHA256_DIGEST_LENGTH>;
+    constexpr std::array<char, 8> expected_magic{'Q','4','D','S','C','R','1','\0'};
+    const auto sha256 = [](std::span<const std::byte> bytes) {
+        if (bytes.size() > std::numeric_limits<CC_LONG>::max())
+            throw std::invalid_argument("checkpoint is too large for the draft screen format");
+        Digest digest{};
+        CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
+        return digest;
+    };
+    const auto read = [](std::istream& file, std::span<std::byte> bytes) {
+        if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()))
+            throw std::runtime_error("truncated projected draft vocabulary");
+    };
+    std::ifstream file(path, std::ios::binary);
+    if (!file || std::filesystem::file_size(path) != expected_magic.size() + 3u * sizeof(Digest) +
+                                                        DraftScreenWeights::payload_bytes)
+        throw std::runtime_error("invalid projected draft vocabulary size: " + path.string());
+    std::array<char, 8> magic{};
+    std::array<Digest, 3> digests{};
+    read(file, std::as_writable_bytes(std::span(magic)));
+    read(file, std::as_writable_bytes(std::span(digests)));
+    if (magic != expected_magic || digests[0] != sha256(head) ||
+        digests[1] != sha256(std::span(draft.address(0), draft.file_bytes())))
+        throw std::runtime_error("projected draft vocabulary does not match the loaded checkpoints");
+
+    std::vector<std::byte> payload(DraftScreenWeights::payload_bytes);
+    read(file, payload);
+    if (digests[2] != sha256(payload))
+        throw std::runtime_error("projected draft vocabulary checksum mismatch");
+    const auto tokens = std::span(payload).last(V * sizeof(TokenId));
+    std::vector<TokenId> token_ids(V);
+    std::memcpy(token_ids.data(), tokens.data(), tokens.size());
+    std::vector<bool> seen(V);
+    for (const auto token : token_ids) {
+        if (token >= V || seen[token])
+            throw std::runtime_error("invalid token permutation in projected draft vocabulary");
+        seen[token] = true;
+    }
+
+    auto remaining = std::span<const std::byte>(payload);
+    const auto upload = [&](std::uint64_t size) {
+        const auto result = memory.put(remaining.first(size));
+        remaining = remaining.subspan(size);
+        return result;
+    };
+    return {upload(H * DraftScreenWeights::rank * sizeof(Half)),
+            upload(DraftScreenWeights::catalog_bytes), upload(V * sizeof(float)), upload(tokens.size())};
+}
+
 struct DFlash2Cache {
+    DraftScreenWeights screen;
     std::vector<std::uint32_t> shortlist_prior;
     std::unique_ptr<AneDraftContext> ane_context;
     struct Layer {
@@ -2972,6 +3047,10 @@ struct DFlash2Plan {
     std::uint32_t shortlist_len = 0;
     bool shortlist_valid = false;
 
+    struct {
+        BufferSlice projected{}, scores{}, rms{}, candidates{}, ordered_vals{}, ordered_ids{};
+    } screen;
+
     explicit DFlash2Plan(Metal4Runtime& rt) : arena(rt, false, ResidencyGroup::mtp) {}
 };
 
@@ -2995,6 +3074,7 @@ struct SpecVerifyPlan {
 
     Arena arena;
     bool matrix_delta_verify = false;
+    bool consistent_verify = false;
     BufferSlice step_state{}, dense_qsa_params{};
     BufferSlice qsa_union_keys{}, qsa_union_counts{};
     BufferSlice streams{}, mixed{}, inject{}, low{}, dummy{};
@@ -3440,7 +3520,7 @@ void encode_spec_deltanet(Metal4Runtime& rt, const PipelineCache& pipes, const S
                           std::uint32_t state_bank, std::uint32_t sq_out_idx) {
     auto dp = delta_params(M);
     constexpr std::uint32_t total_proj_rows = DQKV + DV + 2 * DH;
-    const bool matrix = plan.matrix_delta_verify && (M == 7 || M == 8);
+    const bool matrix = plan.consistent_verify || (plan.matrix_delta_verify && (M == 7 || M == 8));
     dp.reserved_tail = std::uint32_t(matrix);
     launch(rt, pipes.get<dn_in_proj_conv_batch>(), dp,
            {ceil_div(total_proj_rows, matrix ? 32u : 8u), 1}, tg128, groups,
@@ -3479,7 +3559,7 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
         launch(rt, pipes.get<qsa_idx_topk_batch>(), plan.step_state, {1, M}, tg256, groups,
                {plan.qsa_idx_scores, plan.qsa_selected});
     }
-    if (include_topk && q4_kv && pipes.has_mpp && M >= 7u) {
+    if (!plan.consistent_verify && include_topk && q4_kv && pipes.has_mpp && M >= 7u) {
         const auto tiles = ceil_div(M, qsa_union_rows);
         launch(rt, pipes.get<qsa_verify_union>(), plan.step_state, {tiles}, tg256, groups,
                {plan.qsa_selected, plan.qsa_union_keys, plan.qsa_union_counts});
@@ -3512,7 +3592,9 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
                      const MoeWeights& w, std::uint32_t M, bool norm_topk, bool interleaved_gate_up,
                      std::uint32_t sq_out_idx, bool barrier_after_down) {
     const MoEParams mp{M, H, E, TopK, I, SI, std::uint32_t(norm_topk), 0u};
-    launch(rt, pipes.get<moe_router_proj_batch>(), mp, {ceil_div(E, 8u)}, tg128, groups,
+    const auto& router = plan.consistent_verify ? pipes.get<moe_router_proj_compact>()
+                                                 : pipes.get<moe_router_proj_batch>();
+    launch(rt, router, mp, {ceil_div(E, 8u)}, tg128, groups,
            {plan.mixed, w.router.slice, plan.moe_logits});
     launch(rt, pipes.get<moe_dedup_plan>(), mp, {1}, tg256, groups,
            {plan.moe_logits, plan.moe_topk_idx, plan.moe_topk_w, plan.moe_unique_count,
@@ -3719,7 +3801,7 @@ void encode_dflash2_projected_kv(Metal4Runtime& rt, const PipelineCache& pipes, 
 void encode_dflash2_draft_step(Metal4Runtime& rt, const ModelCache& model_cache, const DFlash2Cache& df2,
                                const Sequence& seq, const DFlash2Plan& plan, BufferSlice ctx_taps,
                                std::uint32_t C, std::uint32_t Llen, std::uint32_t ctx_start_pos,
-                               std::uint32_t shortlist_len) {
+                               std::uint32_t shortlist_len, bool use_screen = false) {
     const auto& pipes = model_cache.pipes;
     const std::uint32_t noise_start_pos = ctx_start_pos + C;
     const std::uint32_t k_drafts = Llen - 1u;
@@ -3821,6 +3903,32 @@ void encode_dflash2_draft_step(Metal4Runtime& rt, const ModelCache& model_cache,
     launch(rt, pipes.get<df2_sel_proj>(), DFlash2LinearParams{k_drafts, dflash2_selector_rank, H, 1u},
            {ceil_div(dflash2_selector_rank, 16u), 1u}, tg128, groups,
            {plan.out_norm, df2.hidden_proj.slice, plan.proj_h}, false);
+    if (use_screen && df2.screen.basis.buffer.id) {
+        struct ScreenParams { std::uint32_t rows, vocab, partitions, picks; };
+        using W = DraftScreenWeights;
+        constexpr auto candidate_count = W::partitions * W::picks;
+        const auto h = sub_slice(plan.out_norm, H * sizeof(float), k_drafts * H * sizeof(float));
+        const ScreenParams params{k_drafts, V, W::partitions, W::picks};
+        launch(rt, pipes.get<df2_sel_proj>(), DFlash2LinearParams{k_drafts, W::rank, H, 0u},
+               {W::rank / 16u, ceil_div(k_drafts, 8u)}, tg128, groups,
+               {h, df2.screen.basis, plan.screen.projected}, false);
+        launch(rt, pipes.get<df2_screen_rms>(), params, {k_drafts}, tg256, groups, {h, plan.screen.rms});
+        launch(rt, pipes.get_mpp<df2_screen_project>(), DFlash2LinearParams{k_drafts, V, W::rank, 0u},
+               {ceil_div(V, 64u), ceil_div(k_drafts, 16u)}, tg128, groups,
+               {plan.screen.projected, df2.screen.catalog, plan.screen.scores});
+        launch(rt, pipes.get<df2_screen_pick>(), params, {W::partitions, k_drafts}, Grid{32}, groups,
+               {plan.screen.scores, df2.screen.bias, plan.screen.rms, df2.screen.tokens, plan.screen.candidates});
+        const DFlash2TopKParams exact{1u, H, V, 0u, candidate_count, W::merge_groups, 0u, 0u};
+        launch(rt, pipes.get<df2_screen_exact>(), exact, {W::merge_groups, k_drafts}, tg128, groups,
+               {h, model_cache.lm_head.slice, plan.screen.candidates, plan.topk_partial_vals, plan.topk_partial_ids});
+        launch(rt, pipes.get<df2_screen_trans>(), ScreenParams{k_drafts, V, W::merge_groups, W::picks},
+               {ceil_div(k_drafts * W::merge_groups * dflash2_selector_top_k, 128u)}, tg128, groups,
+               {plan.topk_partial_vals, plan.topk_partial_ids, plan.screen.ordered_vals, plan.screen.ordered_ids});
+        const DFlash2TopKParams merge{k_drafts, H, V, 0u, candidate_count, W::merge_groups, 0u, 0u};
+        launch(rt, pipes.get<df2_topk16_s2>(), merge, {k_drafts}, tg256, groups,
+               {plan.screen.ordered_vals, plan.screen.ordered_ids, plan.topk_out_vals, plan.topk_out_ids}, false);
+        return;
+    }
     const bool use_sl = (shortlist_len > 0u && shortlist_len < V);
     const std::uint32_t num_tgs = use_sl ? DFlash2Plan::topk_groups_shortlist : DFlash2Plan::topk_groups_full;
     const DFlash2TopKParams tp{k_drafts, H, V, 1u, use_sl ? shortlist_len : 0u, num_tgs, 0u, 0u};
@@ -4180,6 +4288,15 @@ struct Qwen4Engine::Impl {
         plan->topk_out_vals = mem.elements(max_k_drafts * dflash2_selector_top_k);
         plan->topk_out_ids = mem.elements<std::uint32_t>(max_k_drafts * dflash2_selector_top_k);
         plan->dummy = mem.take(16, "DFlash2 dummy", true);
+        if (dflash2_cache.screen.basis.buffer.id) {
+            using W = DraftScreenWeights;
+            plan->screen.projected = mem.elements(max_k_drafts * W::rank);
+            plan->screen.scores = mem.elements(max_k_drafts * V);
+            plan->screen.rms = mem.elements(max_k_drafts);
+            plan->screen.candidates = mem.elements<TokenId>(max_k_drafts * W::partitions * W::picks);
+            plan->screen.ordered_vals = mem.elements(max_k_drafts * W::merge_groups * dflash2_selector_top_k);
+            plan->screen.ordered_ids = mem.elements<TokenId>(max_k_drafts * W::merge_groups * dflash2_selector_top_k);
+        }
         dflash2_plan = std::move(plan);
     }
 
@@ -4328,6 +4445,7 @@ struct Qwen4Engine::Impl {
         if (!spec_plan && model_cache.all_q4) {
             auto plan = std::make_unique<SpecVerifyPlan>(rt);
             plan->matrix_delta_verify = options.matrix_delta_verify;
+            plan->consistent_verify = options.consistent_verify;
             auto& mem = plan->arena;
             plan->step_state = mem.take(sizeof(DecodeStepState), "Spec DecodeStepState", true);
             plan->dense_qsa_params = mem.take(sizeof(QSAParams), "verifier QSA parameters", true);
@@ -4394,7 +4512,7 @@ struct Qwen4Engine::Impl {
     SpecVerifyPlan::BatchSlot& ensure_spec_batch_slot(std::uint32_t M, std::uint32_t bank,
                                                       bool need_qsa_topk, bool sampled = false, bool early_context = false) {
         auto& plan = *spec_plan;
-        const bool partitioned_mpp = options.q4_kv_cache && !need_qsa_topk && M >= 5 &&
+        const bool partitioned_mpp = !plan.consistent_verify && options.q4_kv_cache && !need_qsa_topk && M >= 5 &&
                                      model_cache.pipes.has_mpp && sequence->tokens.size() + M >= 512;
         auto& slot = plan.slots[M - 2][bank + (partitioned_mpp ? 2u : 0u)];
         const auto row_format = streamer ? streamer->header().row_format : DType::Q4_BLOCK32;
@@ -4614,6 +4732,8 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
                ? std::filesystem::path(p.options.dflash2_checkpoint_path)
                : std::filesystem::path{});
     const bool has_dflash2 = !df2_path.empty();
+    if (!p.options.draft_screen.empty() && (!has_dflash2 || !p.rt.device_info().supports_mpp_matmul))
+        throw std::invalid_argument("the projected draft vocabulary requires DFlash2 and Metal matrix pipelines");
     std::vector<std::uint32_t> draft_prior;
     if (!p.options.draft_shortlist_prior.empty()) {
         if (!has_dflash2) throw std::invalid_argument("draft shortlist prior requires a DFlash2 checkpoint");
@@ -4639,12 +4759,15 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
         types.at(std::string(hf_keys::lm_head)) == DType::Q4_G64 ? (2 * num_hidden_layers + 1) * hc_repacked_up_bytes : 0;
     const std::uint64_t mtp_extra = has_mtp ? 3 * hc_repacked_up_bytes : 0;
     const auto engram_stride = peek_engram_row_stride(files.engram);
+    const auto screen_bytes = p.options.draft_screen.empty() ? 0u
+        : DraftScreenWeights::payload_bytes + DraftScreenWeights::scratch_bytes;
+    const auto draft_bytes = dflash2_layout.gpu_prefix_bytes + screen_bytes;
     check_weight_budget(p.rt, base_bytes, p.options, engram_stride,
                         base_extra, has_mtp, (has_mtp || has_dflash2) ? (mtp_bytes + lm_head_bytes) : 0, mtp_extra,
-                        has_dflash2, dflash2_layout.gpu_prefix_bytes);
+                        has_dflash2, draft_bytes);
     const bool use_unified = can_use_unified_residency(
         p.rt, base_bytes, p.options, engram_stride, base_extra, has_mtp, mtp_bytes, mtp_extra,
-        has_dflash2, dflash2_layout.gpu_prefix_bytes);
+        has_dflash2, draft_bytes);
     p.unload();
     p.rt.set_unified_residency(use_unified);
     try {
@@ -4755,6 +4878,11 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
                                                         "dflash2_gpu_prefix", ResidencyGroup::mtp);
             p.wrapped_weights.push_back(df_buf);
             p.dflash2_cache.resolve(df, df_buf, dflash2_layout.gpu_prefix_bytes, dflash2_layout.is_q4);
+            if (!p.options.draft_screen.empty()) {
+                p.dflash2_cache.screen = load_draft_screen(p.mtp_weights, p.options.draft_screen,
+                                                           p.rt.map_shared(p.model_cache.lm_head.slice), df);
+                std::clog << "DFlash2 projected vocabulary active for greedy drafts\n";
+            }
             p.dflash2_cache.shortlist_prior = std::move(draft_prior);
             if (!p.options.ane_draft_context_model.empty()) {
                 AneDraftContext::Weights source;
@@ -6338,7 +6466,7 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
                 encode_dflash2_projected_kv(rt, model_cache.pipes, dflash2_cache, s, dp.ane_context_kv,
                                             C, ctx_start_pos, true);
             encode_dflash2_draft_step(rt, model_cache, dflash2_cache, s, dp, s.dflash2_pending_taps,
-                                      projected ? 0u : C, Llen, projected ? pos : ctx_start_pos, dp.shortlist_len);
+                                      projected ? 0u : C, Llen, projected ? pos : ctx_start_pos, dp.shortlist_len, !do_sample);
             const auto dt = draft_batch.finish();
             if (dt.gpu_ms) draft_gpu_ms += *dt.gpu_ms;
         }
@@ -10451,7 +10579,7 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
-    vr.test("Part E DeltaNet matrix verifier M=7,8 projection and rollback", [&](Comparison& check) {
+    vr.test("Part E DeltaNet matrix verifier widths 2 to 8 and rollback", [&](Comparison& check) {
         Arena mem(rt);
         Random matrix_rng{20261211};
         constexpr std::size_t history_size = std::size_t{DQKV} * C;
@@ -10476,7 +10604,8 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         };
         const auto scalar = allocate_outputs();
         const auto matrix = allocate_outputs();
-        for (const auto width : {7u, 8u}) {
+        std::array<std::vector<std::byte>, 5> matrix_reference;
+        for (const auto width : {8u, 2u, 3u, 4u, 5u, 6u, 7u}) {
             auto project = [&](const Outputs& out, bool use_matrix) {
                 std::memcpy(mapped<Half>(rt, out.history), mapped<Half>(rt, history), history_size * sizeof(Half));
                 // Unwritten outputs must fail even when an earlier run filled these buffers.
@@ -10493,6 +10622,13 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             };
             project(scalar, false);
             project(matrix, true);
+            const std::array matrix_outputs{matrix.convolved, matrix.z, matrix.a, matrix.b, matrix.raw};
+            for (std::size_t i = 0; i < matrix_outputs.size(); ++i) {
+                const auto bytes = rt.map_shared(matrix_outputs[i]).first(matrix_outputs[i].size_bytes / 8u * width);
+                if (width == 8u) matrix_reference[i].assign(bytes.begin(), bytes.end());
+                check.require(std::equal(bytes.begin(), bytes.end(), matrix_reference[i].begin()),
+                              "matrix projection changed the common prefix across verifier widths");
+            }
 
             auto unchanged_backup = [&](const Outputs& out) {
                 return std::memcmp(mapped<Half>(rt, history), mapped<Half>(rt, out.backup),

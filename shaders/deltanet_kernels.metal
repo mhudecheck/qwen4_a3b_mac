@@ -1008,7 +1008,7 @@ inline void dn_in_proj_conv1d_batch_chunk(constant DeltaNetParams& p,
 }
 } // namespace
 
-// Each SIMD computes eight output channels for seven or eight verifier positions.
+// Each SIMD computes eight output channels for up to eight verifier positions.
 // Metal's SIMD matrix layout distributes two neighboring columns per lane.
 template <uint M>
 inline void dn_project_verify_matrix(constant DeltaNetParams& p,
@@ -1022,9 +1022,8 @@ inline void dn_project_verify_matrix(constant DeltaNetParams& p,
     const uint col = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
     device const uchar* weight = first_weight + row * stride;
     device const float* x = mixed + ulong(batch) * M * k;
-    // The unused eighth column at M=7 may duplicate the last activation row.
-    // Pick the addresses once, keeping the inner matrix loop uniform across lanes.
-    device const float* x_even = x + col * k;
+    // Unused columns duplicate the last input. The store only advances the live rows.
+    device const float* x_even = x + min(col, M - 1u) * k;
     device const float* x_odd = x + min(col + 1u, M - 1u) * k;
     auto acc = make_filled_simdgroup_matrix<float, 8, 8>(0);
     for (uint b = 0; b < k / 64; ++b) {
@@ -1116,18 +1115,41 @@ kernel void deltanet_in_proj_conv1d_q4_g64_batch_kernel(
         p.conv_kernel_size == 0 || p.conv_state_len < p.conv_kernel_size - 1u)
         return;
 
-    if (p.reserved_tail == 1u && (p.seq_len == 7u || p.seq_len == 8u) && h == 2048u &&
+    if (p.reserved_tail == 1u && p.seq_len >= 2u && p.seq_len <= 8u && h == 2048u &&
         ((qkv_dim | z_dim | ab_dim) & 7u) == 0u) {
         const uint first = (group.x * simd_count + sg) * 8u;
         if (first >= total_rows) return;
         device const uchar* weight = dn_proj_weight_row(first, qkv_dim, z_dim, ab_dim, 1152u,
                                             w_qkv_q4_g64, w_z_q4_g64, w_a_q4_g64, w_b_q4_g64);
-        if (p.seq_len == 8u) {
-            dn_project_verify_matrix<8>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+        switch (p.seq_len) {
+        case 2u:
+            dn_project_verify_matrix<2>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
                          conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
-        } else {
+            break;
+        case 3u:
+            dn_project_verify_matrix<3>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+            break;
+        case 4u:
+            dn_project_verify_matrix<4>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+            break;
+        case 5u:
+            dn_project_verify_matrix<5>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+            break;
+        case 6u:
+            dn_project_verify_matrix<6>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+            break;
+        case 7u:
             dn_project_verify_matrix<7>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
                          conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+            break;
+        case 8u:
+            dn_project_verify_matrix<8>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+            break;
         }
         return;
     }

@@ -457,6 +457,10 @@ class EngineBackend:
             cmd.extend(["--prompt-lookup-width", str(self.args.prompt_lookup_width)])
         if self.args.min_draft_confidence:
             cmd.extend(["--min-draft-confidence", str(self.args.min_draft_confidence)])
+        if self.args.draft_screen:
+            cmd.extend(["--draft-screen", str(self.args.draft_screen.resolve())])
+        if self.args.consistent_verify:
+            cmd.append("--consistent-verify")
         if self.args.matrix_delta_verify:
             cmd.append("--matrix-delta-verify")
         if self.args.parallel_verify:
@@ -1129,6 +1133,9 @@ def main():
                         help="maximum greedy prompt-copy verification width (0 disables it, 16..128 enables it)")
     parser.add_argument("--min-draft-confidence", type=float, default=0.0,
                         help="DFlash2 prefix confidence cutoff for parallel verification (0 disables it)")
+    parser.add_argument("--consistent-verify", action="store_true",
+                        help="use consistent router, attention and DeltaNet arithmetic across verifier widths")
+    parser.add_argument("--draft-screen", type=Path, help="projected vocabulary catalog for greedy DFlash2 drafts")
     parser.add_argument("--matrix-delta-verify", action="store_true",
                         help="use SIMD matrix projection for seven or eight DeltaNet verifier rows")
     parser.add_argument("--parallel-verify", action="store_true", help="faster batched target; may differ from greedy decode")

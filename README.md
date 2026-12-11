@@ -253,7 +253,7 @@ For Pi, add a model to the `local-qwen4` provider above using the same capabilit
 pi --provider local-qwen4 --model qwen4-35b-a3b-kitani-uncensored
 ```
 
-The Pi coding profile verifies up to 128 copied tokens at a time and uses the dedicated Neural Engine for target Engram and DFlash2 context projections. It uses GPU SIMD matrices for seven- and eight-row DeltaNet projections. Generate the two checkpoint-specific Core ML packages and the coding token list once. [Package export commands](docs/BENCHMARKS.md#dedicated-neural-engine-during-generation)
+The baseline Pi coding profile verifies up to 128 copied tokens at a time and uses the dedicated Neural Engine for target Engram and DFlash2 context projections. It uses GPU SIMD matrices for seven- and eight-row DeltaNet projections. Generate the two checkpoint-specific Core ML packages and the coding token list once. [Package export commands](docs/BENCHMARKS.md#dedicated-neural-engine-during-generation)
 
 ```sh
 python3 tools/make_draft_shortlist.py \
@@ -266,6 +266,18 @@ python3 -u tools/serve_openai.py --parallel-verify --matrix-delta-verify \
   --ane-ple models/qwen4_a3b_kitani_ple.mlpackage --ane-min-rows 128 \
   --ane-draft-context models/qwen4_a3b_dflash2_context.mlpackage \
   --temp 0 --presence-penalty 0 --repeat-penalty 1
+```
+
+The server also accepts `--consistent-verify` to use common router and DeltaNet arithmetic across two through eight verifier rows, with scalar QSA verification. Add `--draft-screen models/qwen4_a3b_kitani_draft_screen.q4ds` to use the projected vocabulary for greedy DFlash2 requests. The catalog is local to the target vocabulary and draft checkpoint it was fitted with. Sampling continues to use the configured draft shortlist. [Verifier and vocabulary benchmarks](docs/BENCHMARKS.md#dynamic-draft-vocabulary-with-a-projected-head)
+
+Use the packer with an existing NumPy array of DFlash2 head inputs collected from representative training requests. It uses MLX and NumPy and fits the final dimension of 2,048 channels.
+
+```sh
+python3 tools/pack_draft_screen.py \
+  --weights models/qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5 \
+  --draft models/qwen4_a3b_dflash2_q4.q4m5 \
+  --activations draft-head-activations.npy \
+  --output models/qwen4_a3b_kitani_draft_screen.q4ds
 ```
 
 ### ISTA-DASLab GSQ-RCO GGUF

@@ -1876,3 +1876,184 @@ kernel void dflash2_topk16_merge_kernel(constant DFlash2TopKParams& p [[buffer(0
         }
     }
 }
+
+kernel void screen_project_vocab(constant DFlash2LinearParams& p [[buffer(0)]],
+                                                 device const float* input [[buffer(1)]],
+                                                 device const uchar* weights_q4_g64 [[buffer(2)]],
+                                                 device float* output [[buffer(3)]],
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+    const uint m0 = group.y * 16u;
+    const uint col0 = group.x * 64u;
+    const uint k = p.k, n = p.n;
+    if (m0 >= p.m || col0 >= n || k == 0u || (k % 64u) != 0u) return;
+    const uint mc = min(16u, p.m - m0);
+    const uint ng = k >> 6;
+    const uint stride = q4_row_bytes<64>(k);
+    const uint meta_off = k >> 1;
+    device const float* x_base = input + (ulong(p.first_row) + m0) * k;
+
+    alignas(16) threadgroup half A_tg[16 * 64];    // 2 KiB
+    alignas(16) threadgroup half B_tg[64 * 64];    // 8 KiB
+    alignas(16) threadgroup float C_tg[16 * 64];   // 4 KiB
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = Df2HalfTg(A_tg, Df2Ext2(64, 16), df2_rm2(64));
+    auto tB = Df2HalfTg(B_tg, Df2Ext2(64, 64), df2_rm2(64));
+    auto tC = Df2FloatTg(C_tg, Df2Ext2(64, 16), df2_rm2(64));
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    const uint r = tid >> 1;
+    const uint hb = tid & 1u;
+    const uint gn = col0 + r;
+    const bool valid_n = gn < n;
+    device const uchar* w_row = valid_n ? (weights_q4_g64 + ulong(gn) * stride) : weights_q4_g64;
+    auto b_dst = reinterpret_cast<threadgroup half4*>(B_tg) + r * 16u + hb * 8u;
+
+    for (uint g = 0u; g < ng; ++g) {
+        // Two float4 inputs per thread.
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            const uint xm = idx >> 4;
+            const uint xk4 = idx & 15u;
+            const float4 xv = (xm < mc)
+                ? reinterpret_cast<device const float4*>(x_base + ulong(xm) * k + g * 64u)[xk4]
+                : float4(0.0f);
+            reinterpret_cast<threadgroup half4*>(A_tg)[idx] = half4(clamp(xv, float4(-65504.0f), float4(65504.0f)));
+        }
+        if (valid_n) {
+            const uint4 pk = reinterpret_cast<device const uint4*>(w_row)[g * 2u + hb];
+            const half2 hm = reinterpret_cast<device const half2*>(w_row + meta_off)[g];
+            #pragma clang loop unroll(full)
+            for (uint w = 0u; w < 4u; ++w) {
+                half4 w0, w1;
+                df2_q4_decode_8_fast(pk[w], hm.x, hm.y, w0, w1);
+                b_dst[2u * w] = w0;
+                b_dst[2u * w + 1u] = w1;
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) b_dst[j] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(tA, tB, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    acc.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < mc * 64u; idx += 128u) {
+        const uint m = idx >> 6;
+        const uint c = idx & 63u;
+        if (col0 + c < n) output[ulong(m0 + m) * n + col0 + c] = C_tg[idx];
+    }
+}
+
+struct DraftScreenParams { uint rows, vocab, partitions, kept; };
+
+kernel void screen_rms(constant DraftScreenParams& p [[buffer(0)]],
+                       device const float4* input [[buffer(1)]],
+                       device float* output [[buffer(2)]],
+                       uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (row >= p.rows) return;
+    threadgroup float partial[8];
+    float sum = 0.0f;
+    for (uint i = tid; i < 512u; i += 256u) {
+        const float4 x = input[row * 512u + i];
+        sum += dot(x, x);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) partial[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float total = simd_sum(lane < 8u ? partial[lane] : 0.0f);
+        if (lane == 0u) output[row] = sqrt(total / 2048.0f);
+    }
+}
+
+kernel void screen_pick_buckets(constant DraftScreenParams& p [[buffer(0)]],
+                                device const float* logits [[buffer(1)]],
+                                device const float* bias [[buffer(2)]],
+                                device const float* norm [[buffer(3)]],
+                                device const uint* vocab [[buffer(4)]],
+                                device uint* candidates [[buffer(5)]],
+                                uint2 g [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    const uint first = uint(ulong(g.x) * p.vocab / p.partitions);
+    const uint last = uint(ulong(g.x + 1u) * p.vocab / p.partitions);
+    float scores[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    uint ids[4] = {~0u, ~0u, ~0u, ~0u};
+    const float norm_scale = norm[g.y];
+    // Each lane retains four candidates from its stripe. Merge the lane lists in score order.
+    for (uint i = first + lane; i < last; i += 32u) {
+        float score = fma(bias[i], norm_scale, logits[ulong(g.y) * p.vocab + i]);
+        uint id = vocab[i];
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 4u; ++k) {
+            if (df2_topk_better(score, id, scores[k], ids[k])) {
+                const float old_score = scores[k];
+                const uint old_id = ids[k];
+                scores[k] = score;
+                ids[k] = id;
+                score = old_score;
+                id = old_id;
+            }
+        }
+    }
+    for (uint k = 0; k < p.kept; ++k) {
+        const float peak = simd_max(scores[0]);
+        const uint id = simd_min(scores[0] == peak ? ids[0] : ~0u);
+        if (lane == 0u) candidates[(g.y * p.partitions + g.x) * p.kept + k] = id;
+        if (id == ids[0]) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 3u; ++j) {
+                scores[j] = scores[j + 1u];
+                ids[j] = ids[j + 1u];
+            }
+            scores[3] = -INFINITY;
+            ids[3] = ~0u;
+        }
+    }
+}
+
+kernel void screen_exact_shortlists(constant DFlash2TopKParams& p [[buffer(0)]],
+                                    device const float* hidden [[buffer(1)]],
+                                    device const uchar* head [[buffer(2)]],
+                                    device const uint* candidates [[buffer(3)]],
+                                    device float* partial_vals [[buffer(4)]],
+                                    device uint* partial_ids [[buffer(5)]],
+                                    uint2 g [[threadgroup_position_in_grid]],
+                                    uint2 grid [[threadgroups_per_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint simd_count [[simdgroups_per_threadgroup]]) {
+    threadgroup float sg_top_v[8][8][17];
+    threadgroup uint sg_top_id[8][8][17];
+    const uint offset = g.y * grid.x * 16u;
+    df2_lm_head_topk16_impl<1>(p, hidden + g.y * p.hidden_size, head, candidates + g.y * p.shortlist_size,
+                               partial_vals + offset, partial_ids + offset, sg_top_v, sg_top_id,
+                               g.x, grid.x, lane, sg, simd_count);
+}
+
+kernel void screen_transpose_partials(constant DraftScreenParams& p [[buffer(0)]],
+                                      device const float* values [[buffer(1)]],
+                                      device const uint* indices [[buffer(2)]],
+                                      device float* out_v [[buffer(3)]],
+                                      device uint* out_i [[buffer(4)]],
+                                      uint tid [[thread_position_in_grid]]) {
+    const uint width = p.partitions * 16u;
+    if (tid >= p.rows * width) return;
+    const uint row = tid / width;
+    const uint group = tid % width / 16u;
+    const uint rank = tid & 15u;
+    const uint target = (group * p.rows + row) * 16u + rank;
+    out_v[target] = values[tid];
+    out_i[target] = indices[tid];
+}
