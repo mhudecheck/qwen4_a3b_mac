@@ -25,11 +25,12 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | Mixer comparison, parallel rows | 175.15 | 138.99 | 174.55 | 31/36 |
 | Two expert rounds, general kernel | 172.83 | 137.15 | 167.67 | 31/36 |
 | Two expert rounds, specialized at 2–6 rows | 174.54 | 138.51 | 170.31 | 31/36 |
-| **Deployed worker at `17758c6`** | **180.12** | **142.94** | **179.17** | **31/36** |
+| Expert release at `17758c6` | 180.12 | 142.94 | 179.17 | 31/36 |
+| [**Audit release at `9b6ad69`**](docs/BENCHMARKS.md#audit-release-on-the-m5-pro) | **176.12** | **139.76** | **174.44** | **31/36** |
 
 Each optimization was tested against its own control. Packing QSA inputs improved wall throughput by 1.08%, caching selector rows by 1.34%, parallel hyperconnection mixing by 1.70% and the routed expert specialization by 0.99%. The gains came from separate comparisons with identical replies within each pair. Passing throughput includes time spent on failed replies. All profiles passed 9 of 12 held-out checks. [Expert results](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Mixer results](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Per-task results](docs/reference/experts-17758c6.csv)
 
-The deployed worker passed the cold 23,559-token coding check at 147.21 decode tok/s with both Neural Engine projections active. Metal now reads committed draft rows directly from the original projection after a rejection. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The updated native suite passes 100/100 checks on each of seeds 0 through 3. The new rank reference uses double precision for the dot products and still requires exact token IDs. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
+The expert release at `17758c6` passed the cold 23,559-token coding check at 147.21 decode tok/s with both Neural Engine projections active. Metal now reads committed draft rows directly from the original projection after a rejection. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The updated native suite passes 100/100 checks on each of seeds 0 through 3. The new rank reference uses double precision for the dot products and still requires exact token IDs. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
 
 ### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 

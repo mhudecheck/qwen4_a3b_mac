@@ -1508,3 +1508,37 @@ Both packers can test 16 symmetric ranges from 100% down to 80% in steps of 1⅓
 For the MLX measurement, take the first 4,096 groups from each of the gate, up and down expert tensors in layers 0, 10, 20, 30 and 39 of `Qwen4-35B-A3B-4bit-text`. Reconstruct the source values from their nibbles and BF16 affine parameters. Decode each emitted 28-byte Q3 block from its six packed words and two half-precision parameters. Error fell for 61,438 groups, tied for two and rose for none. The relative reduction was 28.50%. This compares to the decoded Q4 inputs. It does not measure error against original BF16 expert weights or predict SQLite correctness.
 
 Run `make test-q3-clipping` and `python3 -m unittest discover -s tests -p test_kitani_pack.py` with NumPy for the synthetic checks. The standard Kitani hybrid uses already-packed 3-bit experts. Neither experimental switch changes the deployed checkpoint.
+
+### Preparing cached Metal pipelines
+
+For the compilation change in `0e53a3a`, two standalone executables requested the same 135 entry points from all six shader files on the M5 Pro. Each process initialized a runtime before the clock began. The measurements time `compile_shaders` alone with warm system compiler caches. The order of the two executables reversed each round. The two variants shared the preceding shader sources.
+
+| Setup | Rounds | Median ms | Minimum ms | Maximum ms |
+|---|---:|---:|---:|---:|
+| Serial | 12 | 25.78 | 23.90 | 69.04 |
+| Up to four simultaneous tasks | 12 | 11.81 | 10.70 | 21.13 |
+
+Median paired reduction was 55.12%. This comparison does not estimate a first launch with an empty compiler cache. The runtime tries the ICB-enabled pipeline first, retaining the previous fallback when unsupported. `build/test-metal-compile` introduces two simultaneous shader errors, checks which file is reported, tests duplicate and missing names, and verifies that only a successful retry advances the handle sequence. It also exercises shared Q4 and sigmoid helpers through a Metal dispatch.
+
+### Audit release on the M5 Pro
+
+The native worker ran the Kitani hybrid pack, fitted Q4 draft, matching screen, Q4 KV and both Neural Engine projections with the settings of `--profile fast`. The final run used the standard adapter on port 8080 after a cold start. Each of the 36 requests had a new prompt. Decoding includes draft generation, rejection and rollback. It excludes prefill, time queued, compilation and the time to execute the answer checks. Passing throughput counts only passed output tokens in the numerator and charges all decode time.
+
+| Run or subset | Checks | Tokens | Wall s | GPU s | Wall tok/s | Passing tok/s | GPU tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Reference `17758c6` | 31/36 | 8,415 | 46.72 | 42.95 | 180.12 | 142.94 | 195.92 |
+| Parked `e152353` | 31/36 | 8,415 | 50.95 | 45.67 | 165.15 | 131.06 | 184.27 |
+| Fresh `9b6ad69` | 31/36 | 8,415 | 47.78 | 43.86 | 176.12 | 139.76 | 191.85 |
+| Fresh held-out subset | 9/12 | 3,171 | 18.18 | 16.73 | 174.44 | 122.35 | 189.51 |
+| Fresh Python | 11/12 | 3,624 | 22.01 | 20.30 | 164.64 | 132.43 | 178.55 |
+| Fresh JavaScript | 12/12 | 3,029 | 15.64 | 14.27 | 193.72 | 193.72 | 212.32 |
+| Fresh SQLite | 8/12 | 1,762 | 10.13 | 9.30 | 173.90 | 72.44 | 189.46 |
+
+The [fresh run](reference/audit-9b6ad69.csv) and [parked run](reference/parked-e152353.csv) matched every [reference](reference/experts-17758c6.csv) digest, length, finish reason and verdict. Fresh wall throughput fell 2.22% from the reference. Of the additional 1.06 seconds, 0.91 seconds were measured on the GPU. This is a comparison across sessions. It cannot establish the causal effect of any single optimization. At the measured token count, 300 tok/s requires 28.05 seconds of decode. Measured GPU time alone exceeded that by 15.81 seconds.
+
+The parked run used the earlier engine at `e152353` with client traffic between tasks. Each short prompt had its own temporary sequence. A local driver waited for a gap in traffic before dispatching each task, then used the tracked request, checker and timing validation. Two ambiguous captures were discarded and repeated. All 36 retained requests had one matching timing line and `context_parked=1`. This tests conversation isolation under load. The parked timings include a different cache and scheduling environment, so they should not be used as a performance control.
+
+```sh
+python3 -B tools/coding_suite/bench.py --csv docs/reference/audit-9b6ad69.csv --compare docs/reference/experts-17758c6.csv
+python3 -B tools/coding_suite/bench.py --csv docs/reference/parked-e152353.csv --compare docs/reference/experts-17758c6.csv
+```

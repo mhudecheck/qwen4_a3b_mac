@@ -6,9 +6,13 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 | Check | Result |
 |---|---|
+| Audit release `9b6ad69` | The [fresh coding table](reference/audit-9b6ad69.csv) passed 31/36 and 9/12 held out at 176.12 wall tok/s and 139.76 passing tok/s. All 36 digests, lengths, finish reasons and verdicts matched `17758c6`. [Separate parked measurement](BENCHMARKS.md#audit-release-on-the-m5-pro) |
 | Native Metal verification | Seeds 0, 1, 2 and 3 each passed 100/100. Tests cover over-dispatched grids, row-specific penalties, selector cache collisions and exact top-k IDs. [Seed 2 investigation](#seed-2-penalized-top-k) |
 | Python unit tests | Python 3.12 with NumPy passed 53/53, including all 39 serving tests. The default interpreter passed 50 and skipped three NumPy tests. |
 | Host and HTTP regressions | Public headers, reasoning guard, draft shortlist, bounds and packer checks passed. HTTP tests cover XML indentation, bounded chunked uploads, clean disconnects, cross-batch stops, retry scope and fast profile selection. |
+| Runtime and shader helpers | `build/test-metal-compile` passed compiler error ordering, failure recovery and stable pipeline IDs. All centered and uncentered Q4 nibbles matched, including signed extremes. Both sigmoid paths passed saturation and special-value checks. |
+| Prefill caps | `build/test-context-parking` passed. The initial regression test compared different chunk schedules and failed exact logit equality. Cold widths 4 and 8 differed by up to 0.000402018. At each fixed width the restored result matched the corresponding cold run exactly. Callback positions confirmed that a capped prompt leaves the normal limit intact. |
+| Pi smoke after restart | The health check returned the expected Kitani profile. Pi printed `PI_READY`. A stop string cut the reply to `RED` and two seed-421 requests with temperature 0.6, presence penalty 0.1 and repeat penalty 1.05 returned the same sequence from 1 to 12. |
 | Checkpoint continuation | The real Kitani hybrid, fitted Q4 draft, v2 Engram and Neural Engine context package passed `build/test-ane-draft-resume`, including a speculative step after extending a restored prefix. |
 | Optional clipping | All 2,048 synthetic Q3 groups matched the exhaustive grid minimum. [Decoded Q3 and Q4 wire results](BENCHMARKS.md#optional-clipping-during-packing) |
 | Coding suite audit | All 36 reference solutions passed, and all 84 negative controls failed as expected. The [tracked checker](../tools/coding_suite/README.md) reproduced the 31/36 release score. Reply digests, lengths, finish reasons and verdicts matched across all three release tables. |
@@ -61,6 +65,7 @@ Measured on an M5 Pro with 24 GiB unified memory, macOS 26.6.2 and SDK 26.5. A c
 | Engine, three packers and standalone public headers | Pass from a clean source snapshot |
 | Comparison bounds, reasoning loop guard, draft shortlist and packer output | Pass |
 | Python unit tests | 40/40 passed with NumPy. The default environment passed 38 and skipped the two NumPy-dependent Kitani tests. |
+| Audit release `9b6ad69` | The [fresh coding table](reference/audit-9b6ad69.csv) passed 31/36 and 9/12 held out at 176.12 wall tok/s and 139.76 passing tok/s. All 36 digests, lengths, finish reasons and verdicts matched `17758c6`. [Separate parked measurement](BENCHMARKS.md#audit-release-on-the-m5-pro) |
 | Native Metal verification | 92/92 passed with the default seed |
 | Neural Engine draft context and verifier overlap | The checkpoint binding and projection passed. Projected prefixes matched bit for bit across verifier widths, and all 36 coding responses matched the previous profile. |
 | Q3 expert arithmetic across route multiplicities | Same-expert output matched bit for bit. The previous shader failed the new regression. |
