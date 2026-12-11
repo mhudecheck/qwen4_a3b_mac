@@ -108,12 +108,12 @@ void AnePle::project(std::span<const std::byte> staged, std::uint32_t rows, form
             const auto cs = output.strides[1].unsignedIntegerValue, ts = output.strides[3].unsignedIntegerValue;
             [output getBytesWithHandler:^(const void* data, NSInteger) {
                 const auto* src = static_cast<const _Float16*>(data);
-                for (std::size_t r = 0; r < count; ++r) {
-                    for (std::size_t c = 0; c < key_width; ++c)
-                        keys[(offset + r) * key_width + c] = src[c * cs + r * ts];
-                    for (std::size_t c = 0; c < value_width; ++c)
-                        values[(offset + r) * value_width + c] = src[(key_width + c) * cs + r * ts];
-                }
+                ane_model::transpose_tile(count, key_width, cs, ts, [&](auto row_index, auto tile_index) {
+                    keys[offset * key_width + row_index] = src[tile_index];
+                });
+                ane_model::transpose_tile(count, value_width, cs, ts, [&](auto row_index, auto tile_index) {
+                    values[offset * value_width + row_index] = src[key_width * cs + tile_index];
+                });
             }];
         }
     }

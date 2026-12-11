@@ -62,9 +62,9 @@ void AneDraftContext::project(std::span<const float> taps, std::uint32_t rows, s
             auto* dest = static_cast<_Float16*>(data);
             const auto cs = strides[1].unsignedIntegerValue, ts = strides[3].unsignedIntegerValue;
             // All model operations are independent across tile positions, including normalization.
-            for (NSUInteger r = 0; r < rows; ++r)
-                for (NSUInteger c = 0; c < channels; ++c)
-                    dest[c * cs + r * ts] = static_cast<_Float16>(taps[r * channels + c]);
+            ane_model::transpose_tile(rows, channels, cs, ts, [&](auto row_index, auto tile_index) {
+                dest[tile_index] = static_cast<_Float16>(taps[row_index]);
+            });
         }];
         NSError* error = nil;
         auto prediction = [impl_->model predictionFromFeatures:impl_->features error:&error];
@@ -74,10 +74,13 @@ void AneDraftContext::project(std::span<const float> taps, std::uint32_t rows, s
         const auto cs = output.strides[1].unsignedIntegerValue, ts = output.strides[3].unsignedIntegerValue;
         [output getBytesWithHandler:^(const void* data, NSInteger) {
             const auto* src = static_cast<const _Float16*>(data);
-            for (NSUInteger part = 0; part < parts; ++part)
-                for (NSUInteger r = 0; r < rows; ++r)
-                    for (NSUInteger c = 0; c < kv_dim; ++c)
-                        kv[(part * rows + r) * kv_dim + c] = src[(part * kv_dim + c) * cs + r * ts];
+            for (NSUInteger part = 0; part < parts; ++part) {
+                const auto* input = src + part * kv_dim * cs;
+                auto* dest = kv.data() + part * rows * kv_dim;
+                ane_model::transpose_tile(rows, kv_dim, cs, ts, [&](auto row_index, auto tile_index) {
+                    dest[row_index] = input[tile_index];
+                });
+            }
         }];
     }
     rows_processed_ += rows;

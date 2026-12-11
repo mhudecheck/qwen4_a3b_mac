@@ -101,6 +101,23 @@ The serving flags are `--ane-ple models/qwen4_a3b_kitani_ple.mlpackage` and `--a
 
 A Core ML graph also ran one complete eight-row DFlash2 feed-forward block from the serving Q4 draft. The compute plan placed its gate, up and down projections, SiLU and multiplication on the Neural Engine. Over 30 warmed calls, median prediction took 668 µs and the full call including input packing and output unpacking took 690 µs. Metal took 407 µs of GPU time and 613 µs from submission through completion. With layer-zero inputs reconstructed from three coding requests, relative RMS differences from Metal ranged from 0.58% to 0.73%. The serving engine keeps the feed-forward block on Metal.
 
+#### Tiled Neural Engine transfers
+
+Metal stores rows contiguously. The Core ML packages store adjacent positions of one channel together. The host now converts groups of eight adjacent positions, then groups of four, two and one for a partial tile. The same operation moves draft taps to Core ML and returns both packages' projections to the engine. Arrays with a non-unit position stride use scalar indexing.
+
+The paired benchmark used the Kitani Engram and coding-fitted DFlash2 packages. It alternated call order, warmed each implementation five times and timed 39 complete calls per shape. Each measurement includes input preparation, Core ML prediction and conversion of the output back to FP32. All output bytes matched the previous implementation across the 32 draft-context widths and the 35 Engram widths. The new code was faster on 31/32 draft widths and 34/35 Engram widths.
+
+| Neural Engine path | Rows | Original median µs | Tiled median µs |
+|---|---:|---:|---:|
+| Draft context | 1 | 461.25 | 463.29 |
+| Draft context | 4 | 480.83 | 464.67 |
+| Draft context | 8 | 512.67 | 466.38 |
+| Draft context | 32 | 699.21 | 523.79 |
+| Engram | 32 | 594.50 | 536.83 |
+| Engram | 35 | 1,031.29 | 976.54 |
+
+Full 32-row calls took 25.09% less time for draft context and 9.70% less for Engram. On the Pi profile the Engram path handles long prefill chunks. Draft-context projection overlaps the final target layers during decode, so the full call savings can exceed the change in request latency.
+
 #### A contiguous five-layer draft on the Neural Engine
 
 A Core ML prototype combined all five DFlash2 layers and the selector projection in one prediction. It used eight draft rows, the original Q4 checkpoint weights expanded to FP16, and up to 128 cached context positions. The test replayed 108 native captures from 36 synthetic coding tasks, using the actual embeddings and FP32 Metal KV cache cast to FP16 at the input. All 36 responses from the capture worker matched the serving baseline. Core ML's CPU-plus-Neural Engine compute plan preferred the Neural Engine for all 46 convolutions, ten attention matrix multiplications, five masked softmax operations and the other arithmetic in the FP16 graph. [Inspecting a Core ML compute plan](https://developer.apple.com/documentation/coreml/analyzing-a-core-ml-model-s-performance-in-xcode)
@@ -368,6 +385,34 @@ With Kitani layers 3, 19 and 39 and two through eight verifier rows, the serving
 All 36 replies matched in text, token usage and finish reason. Both arms followed the same 1,973 recorded verifier cycles, including proposal widths and accepted prefixes. Across 8,415 decoded tokens, wall decode time fell from 47.31 to 46.81 seconds. The paired throughput change was +1.08%, with a task-bootstrap 95% interval of +0.02% to +2.00%. The previous DeltaNet run reached 182.41 tok/s in a separate session.
 
 After the request-boundary restart the 23,559-token cold request returned the identical passing 637-token reply at 150.95 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows. Pi streaming passed.
+
+#### Specializing the attention output projection
+
+All 30 DeltaNet and ten QSA layers project 4,096 FP16 inputs into 2,048 residual channels. A trial specialized the aligned Q4 projection for that shape and injected the result into all four FP32 streams. The next hyperconnection mix recomputes their squares in a fixed order, which let the two- and three-row cases omit the prior atomic updates.
+
+An isolated Metal comparison used weights from DeltaNet layers 0, 14 and 38 and QSA layers 3, 19 and 39. Each fixture had six warm-up rounds and 19 timed rounds with rotating execution order. The 256-thread specialization produced identical FP32 residual streams and took less GPU time on all 42 fixtures. Median paired time fell by 13.84%. A separate trial transposed the FP16 input before this projection and increased median time by 2.33% relative to the specialized row-major kernel.
+
+| Verifier rows | Previous projection, µs | Fixed shape, µs |
+|---:|---:|---:|
+| 2 | 24.13 | 19.19 |
+| 3 | 27.69 | 21.29 |
+| 4 | 23.94 | 20.54 |
+| 5 | 27.67 | 23.77 |
+| 6 | 31.27 | 27.38 |
+| 7 | 35.63 | 31.92 |
+| 8 | 39.65 | 35.83 |
+
+Two 36-task live comparisons reversed which arm ran first on each task. Across 3,946 verifier cycles per arm, all outputs, accepted prefixes and finish reasons matched. Both arms passed the same 31 checks per round.
+
+| Paired coding runs | Current projection | Fixed shape |
+|---|---:|---:|
+| First round wall tok/s | 176.07 | 175.19 |
+| Reversed round wall tok/s | 160.73 | 160.36 |
+| Pooled wall tok/s | 168.05 | 167.45 |
+| Pooled GPU tok/s | 182.94 | 183.22 |
+| Pooled passing tok/s | 133.36 | 132.88 |
+
+The estimated change in wall throughput was −0.36%, with a 95% task-bootstrap interval of −1.81% to +0.94%. The release retained the previous attention output projection.
 
 ### Adaptive prompt verification and Pi
 
