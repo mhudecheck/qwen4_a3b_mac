@@ -112,6 +112,9 @@ build/test-ane-draft-resume: tests/ane_draft_resume.cpp $(filter-out build/main.
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
 
 # Optional synthetic-weight parity check (~4 GiB); run on an idle GPU.
+build/test-metal-compile: tests/metal_compile.cpp build/metal4_runtime.mm.o Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< build/metal4_runtime.mm.o $(FRAMEWORKS) $(LDLIBS)
+
 build/test-context-parking: tests/context_parking.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
 
@@ -119,13 +122,14 @@ build/test-context-parking: tests/context_parking.cpp $(filter-out build/main.cp
 build/test-mtp-parity: tests/mtp_parity.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
 
-test: $(TARGET) test-q3-clipping test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
+test: $(TARGET) build/test-metal-compile test-q3-clipping test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
+	./build/test-metal-compile
 	./$(TARGET) verify
 
 bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include $(OBJECTS:.o=.d)

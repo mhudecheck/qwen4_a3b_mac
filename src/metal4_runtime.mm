@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -146,6 +147,28 @@ private:
     std::map<fs::path, std::size_t> file_ids_;
     std::unordered_set<fs::path> active_;
 };
+
+// Bound outstanding compiler tasks, including their source and diagnostic
+// lifetimes. Each index owns a separate result. Publish on the caller thread
+// only after all tasks drain, and report failures in deterministic input order.
+template<class Operation>
+void compile_parallel(std::size_t count, const Operation& op) {
+    std::atomic<std::size_t> next{0};
+    std::vector<std::exception_ptr> errors(count);
+    auto* cursor = &next;
+    auto* failures = errors.data();
+    dispatch_apply(std::min<std::size_t>(count, 4), DISPATCH_APPLY_AUTO, ^(std::size_t) {
+        for (;;) {
+            const auto i = cursor->fetch_add(1, std::memory_order_relaxed);
+            if (i >= count) break;
+            @autoreleasepool {
+                try { op(i); }
+                catch (...) { failures[i] = std::current_exception(); }
+            }
+        }
+    });
+    for (const auto& error : errors) if (error) std::rethrow_exception(error);
+}
 
 id<MTLLibrary> compile_library(id<MTL4Compiler> compiler, NSString* source, NSString* label,
                                bool fast_math, NSError** error) {
@@ -964,46 +987,56 @@ void Metal4Runtime::compile_shaders(std::span<const std::string_view> entry_poin
 
         struct Entry { id<MTLLibrary> library; fs::path file; };
         std::map<std::string, Entry, std::less<>> exports;
-        for (const auto& file : files) {
-            @autoreleasepool {
-                const auto source = ShaderSource(options.project_include_dir).load(file);
-                NSError* error = nil;
-                auto library = compile_library(impl_->compiler, ns_text(source), ns_text(file.string()),
-                                               options.fast_math, &error);
-                if (!library) metal_error("compile " + file.string(), error);
-                for (NSString* function in library.functionNames) {
-                    auto name = text(function);
-                    if (!requested.contains(name)) continue;
-                    const auto [it, added] = exports.try_emplace(name, Entry{library, file});
-                    if (!added) fail("duplicate shader entry point '" + name + "' in " +
-                                     it->second.file.string() + " and " + file.string());
-                }
+        std::vector<Entry> libraries(files.size());
+        compile_parallel(files.size(), [&](std::size_t i) {
+            const auto& file = files[i];
+            const auto source = ShaderSource(options.project_include_dir).load(file);
+            NSError* error = nil;
+            auto library = compile_library(impl_->compiler, ns_text(source), ns_text(file.string()),
+                                           options.fast_math, &error);
+            if (!library) metal_error("compile " + file.string(), error);
+            libraries[i] = {library, file};
+        });
+        for (const auto& entry : libraries) {
+            for (NSString* function in entry.library.functionNames) {
+                auto name = text(function);
+                if (!requested.contains(name)) continue;
+                const auto [it, added] = exports.try_emplace(name, entry);
+                if (!added) fail("duplicate shader entry point '" + name + "' in " +
+                                 it->second.file.string() + " and " + entry.file.string());
             }
         }
 
-        std::vector<Impl::Pipeline> states;
-        states.reserve(requested.size());
+        struct Job { const std::string& name; const Entry& entry; PipelineInfo& info; };
+        std::vector<Job> jobs;
+        jobs.reserve(requested.size());
         for (auto& [name, info] : requested) {
             const auto it = exports.find(name);
             if (it == exports.end()) fail("missing compute entry point '" + name + "' in " + options.source_dir.string());
+            jobs.push_back({name, it->second, info});
+        }
+        const auto first_id = impl_->pipelines.size() + 1;
+        std::vector<Impl::Pipeline> states(jobs.size());
+        compile_parallel(jobs.size(), [&](std::size_t i) {
+            auto& [name, entry, info] = jobs[i];
             NSString* function_name = ns_text(name);
-            auto function = [it->second.library newFunctionWithName:function_name];
+            auto function = [entry.library newFunctionWithName:function_name];
             if (!function || function.functionType != MTLFunctionTypeKernel)
-                fail("'" + name + "' in " + it->second.file.string() + " is not an unspecialized compute kernel");
+                fail("'" + name + "' in " + entry.file.string() + " is not an unspecialized compute kernel");
             bool supports_icb = true;
             NSError* error = nil;
-            auto state = create_pipeline(impl_->compiler, it->second.library, function_name, true, &error);
+            auto state = create_pipeline(impl_->compiler, entry.library, function_name, true, &error);
             if (!state) {
                 supports_icb = false;
                 error = nil;
-                state = create_pipeline(impl_->compiler, it->second.library, function_name, false, &error);
+                state = create_pipeline(impl_->compiler, entry.library, function_name, false, &error);
             }
-            if (!state) metal_error("create compute pipeline '" + name + "' from " + it->second.file.string(), error);
+            if (!state) metal_error("create compute pipeline '" + name + "' from " + entry.file.string(), error);
             const auto max_threads = state.maxTotalThreadsPerThreadgroup;
-            states.push_back({state, max_threads, state.staticThreadgroupMemoryLength, supports_icb});
-            info = {{impl_->pipelines.size() + states.size()}, static_cast<std::uint32_t>(state.threadExecutionWidth),
+            states[i] = {state, max_threads, state.staticThreadgroupMemoryLength, supports_icb};
+            info = {{first_id + i}, static_cast<std::uint32_t>(state.threadExecutionWidth),
                     static_cast<std::uint32_t>(max_threads)};
-        }
+        });
         // Publish only after every requested pipeline has compiled.
         impl_->pipelines.insert(impl_->pipelines.end(), states.begin(), states.end());
         impl_->pipeline_names.merge(requested);
