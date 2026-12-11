@@ -36,7 +36,7 @@ build/%.mm.o: src/%.mm Makefile | build
 	@mkdir -p $(@D)
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-build/pack_mlx_qwen4: tools/pack_mlx_qwen4.cpp $(HEADERS) Makefile | build
+build/pack_mlx_qwen4: tools/pack_mlx_qwen4.cpp tools/q3_clipping.hpp $(HEADERS) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 -O3 $(CXXFLAGS) $(LDFLAGS) -o $@ $< -lpthread $(LDLIBS)
 
 build/pack_mtp_qwen4: tools/pack_mtp_qwen4.cpp tools/packer_destination.hpp $(HEADERS) Makefile | build
@@ -55,6 +55,13 @@ check-headers:
 	        $(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) \
 	        -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c++ -; \
 	done
+
+.PHONY: test-q3-clipping
+test-q3-clipping: build/test-q3-clipping
+	./build/test-q3-clipping
+
+build/test-q3-clipping: tests/q3_clipping.cpp tools/q3_clipping.hpp Makefile | build
+	$(CXX) $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 -O3 -ffp-contract=off $(CXXFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
 
 .PHONY: test-bounds test-python test-packer-output
 test-packer-output: build/pack_mtp_qwen4 build/pack_dflash2_qwen4 build/test-packer-destination
@@ -112,7 +119,7 @@ build/test-context-parking: tests/context_parking.cpp $(filter-out build/main.cp
 build/test-mtp-parity: tests/mtp_parity.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
 
-test: $(TARGET) test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
+test: $(TARGET) test-q3-clipping test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
 	./$(TARGET) verify
 
 bench: $(TARGET)

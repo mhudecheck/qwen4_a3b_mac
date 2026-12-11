@@ -22,6 +22,33 @@ class KitaniPackTests(unittest.TestCase):
         self.assertEqual(packed[32:64], bytes(32))
         np.testing.assert_array_equal(np.frombuffer(packed[64:], dtype="<f2"), [1, -5, 0, 3.25])
 
+    def test_projection_clipping_uses_wire_metadata_per_group(self):
+        import numpy as np
+        from pack_kitani_qwen4 import quantize_projection
+
+        rng = np.random.default_rng(42)
+        values = rng.normal(size=(65, 2, 64)).astype("<f4")
+        values[0, 0] = 3.25
+        values[0, 1] = np.linspace(-1e-9, 1e-9, 64)
+        bf16 = (values.view("<u4") >> 16).astype("<u2")
+        source = (bf16.astype("<u4") << 16).view("<f4")
+
+        def errors(mse):
+            packed = quantize_projection(bf16.tobytes(), (65, 128), mse=mse)
+            wire = np.frombuffer(packed, "u1").reshape(65, 72)
+            nibbles = wire[:, :64]
+            codes = np.stack((nibbles & 15, nibbles >> 4), axis=-1).reshape(65, 2, 64)
+            params = wire[:, 64:].view("<f2").reshape(65, 2, 2)
+            decoded = codes.astype("<f4") * params[..., :1] + params[..., 1:]
+            return np.square(decoded - source, dtype=np.float64).sum(axis=-1)
+
+        baseline, clipped = errors(False), errors(True)
+        self.assertTrue(np.all(clipped <= baseline))
+        self.assertLess(clipped.sum(), baseline.sum())
+        self.assertEqual(clipped[0, 0], 0)
+        with self.assertRaisesRegex(ValueError, "nonfinite"):
+            quantize_projection(bytes.fromhex("807f") * 64, (1, 64), mse=True)
+
     def test_wrong_base_cannot_publish_checkpoint(self):
         from pack_kitani_qwen4 import pack
 

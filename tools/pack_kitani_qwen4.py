@@ -24,29 +24,55 @@ BASE_SHA256 = "7223d3b845f6a3a99a34ad974498e32e6fa6c3418f5f73a7504d51ef5eba0bba"
 PACK_NAME = "qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5"
 
 
-def quantize_projection(raw, shape):
-    """Encode BF16 matrix rows as Q4_G64 nibbles followed by FP16 scale/bias pairs."""
+def _encode_groups(values, lo, hi):
+    scale = ((hi - lo) / 15).astype("<f2")
+    bias = lo.astype("<f2")
+    if not np.isfinite(scale).all() or not np.isfinite(bias).all():
+        raise ValueError("nonfinite projection")
+    norm = values - bias[..., None]
+    np.divide(norm, scale[..., None], out=norm, where=scale[..., None] != 0)
+    norm[scale == 0] = 0
+    return scale, bias, np.floor(np.clip(norm, 0, 15) + 0.5).astype("u1")
+
+
+def _group_error(values, scale, bias, codes):
+    decoded = codes.astype("<f4") * scale[..., None] + bias[..., None]
+    return np.square(decoded - values, dtype=np.float64).sum(axis=-1)
+
+
+def quantize_projection(raw, shape, *, mse=False):
+    """Encode BF16 rows as Q4_G64. Optionally minimize error after FP16 metadata rounding."""
     rows, width = shape
     if width % 64 or len(raw) != rows * width * 2:
         raise ValueError(f"invalid BF16 projection size for {shape}")
     bits = np.frombuffer(raw, dtype="<u2").astype("<u4") << 16
     values = bits.view("<f4").reshape(rows, width // 64, 64)
+    if not np.isfinite(values).all():
+        raise ValueError("nonfinite projection")
     lo, hi = values.min(axis=2), values.max(axis=2)
     with np.errstate(over="raise", invalid="raise"):
-        scale = ((hi - lo) / 15).astype("<f2")
-        bias = lo.astype("<f2")
-        if not np.isfinite(scale).all() or not np.isfinite(bias).all():
-            raise ValueError("nonfinite projection")
-        norm = values - bias[..., None]
-        np.divide(norm, scale[..., None], out=norm, where=scale[..., None] != 0)
-        norm[scale == 0] = 0
-        codes = np.floor(np.clip(norm, 0, 15) + 0.5).astype("u1")
+        scale, bias, codes = _encode_groups(values, lo, hi)
+        if mse:
+            # Bound search scratch space independently of projection size.
+            for start in range(0, rows, 64):
+                batch = slice(start, start + 64)
+                group = values[batch]
+                best = _group_error(group, scale[batch], bias[batch], codes[batch])
+                for step in range(1, 16):
+                    trim = (hi[batch] - lo[batch]) * (step / 150)
+                    s, b, q = _encode_groups(group, lo[batch] + trim, hi[batch] - trim)
+                    error = _group_error(group, s, b, q)
+                    better = error < best
+                    np.copyto(best, error, where=better)
+                    np.copyto(scale[batch], s, where=better)
+                    np.copyto(bias[batch], b, where=better)
+                    np.copyto(codes[batch], q, where=better[..., None])
     packed = (codes[..., ::2] | (codes[..., 1::2] << 4)).reshape(rows, -1)
     params = np.stack((scale, bias), axis=-1).view("u1").reshape(rows, -1)
     return np.concatenate((packed, params), axis=1).tobytes()
 
 
-def pack(base, output, shard_dir):
+def pack(base, output, shard_dir, *, mse=False):
     manifest = json.loads(Path(__file__).with_name("kitani_projections.json").read_text())
     if output.exists():
         raise FileExistsError(f"{output} already exists")
@@ -83,7 +109,7 @@ def pack(base, output, shard_dir):
                     raw = _fetch_range(opener, url, start, start + size - 1, None)
                 if hashlib.sha256(raw).hexdigest() != row["sha256"]:
                     raise ValueError(f"Kitani source hash mismatch for {name}")
-                data = quantize_projection(raw, shape)
+                data = quantize_projection(raw, shape, mse=mse)
                 if len(data) != entry[8]:
                     raise ValueError(f"packed size mismatch for {name}")
                 f.seek(entry[7])
@@ -99,8 +125,9 @@ if __name__ == "__main__":
     parser.add_argument("--base", type=Path, default=ROOT / "models/qwen4_a3b_hybrid_q3e.q4m5")
     parser.add_argument("--output", type=Path, default=ROOT / "models" / PACK_NAME)
     parser.add_argument("--shard-dir", type=Path, help="use locally downloaded Kitani safetensors")
+    parser.add_argument("--mse", action="store_true", help="minimize Q4 projection error over 16 clip ratios")
     args = parser.parse_args()
     try:
-        pack(args.base, args.output, args.shard_dir)
+        pack(args.base, args.output, args.shard_dir, mse=args.mse)
     except (OSError, ValueError, RuntimeError) as exc:
         sys.exit(str(exc))

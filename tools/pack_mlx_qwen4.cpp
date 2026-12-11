@@ -1,3 +1,4 @@
+#include "q3_clipping.hpp"
 #include "qwen4/config.hpp"
 #include "qwen4/engram_streamer.hpp"
 
@@ -924,7 +925,7 @@ void pack_q3_pairs(std::uint32_t* dst, uint8x16_t even, uint8x16_t odd) {
     std::memcpy(dst, &packed, 12);
 }
 
-Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src) {
+Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src, bool mse) {
 #pragma clang fp contract(off)
     const PackedGroup4 g(src.packed, src.scale, src.bias);
     if (!std::isfinite(g.scale) || !std::isfinite(g.bias)) fail("nonfinite Q4 expert affine group");
@@ -932,8 +933,16 @@ Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src) {
     const float raw_scale = (max_w - min_w) / 7.0f;
     if (!std::isfinite(min_w) || !std::isfinite(max_w) || !std::isfinite(raw_scale))
         fail("nonfinite Q4->Q3 expert range");
-    const Half scale_h = to_finite_half(raw_scale, "Q3 scale");
-    const Half bias_h = to_finite_half(min_w, "Q3 bias");
+    auto params = std::pair{raw_scale, min_w};
+    if (mse && max_w > min_w) {
+        params = packing::clipped_q3(src.packed, g.scale, g.bias, min_w, max_w, [&](float s, float b) {
+            s = to_finite_half(s, "Q3 scale");
+            b = to_finite_half(b, "Q3 bias");
+            return std::tuple{s, b, s == 0 ? vdupq_n_u8(0) : g.code_table(s, b, 7)};
+        });
+    }
+    const Half scale_h = to_finite_half(params.first, "Q3 scale");
+    const Half bias_h = to_finite_half(params.second, "Q3 bias");
     const float scale_f = static_cast<float>(scale_h);
     const float bias_f = static_cast<float>(bias_h);
     Q3Block64 block{};
@@ -947,7 +956,7 @@ Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src) {
 }
 
 void pack_q3_experts(SourceView src, SourceView other, const Job& job, const OutputFile& out,
-                     bool interleave_gate_up, bool requant_from_q4 = false) {
+                     bool interleave_gate_up, bool requant_from_q4, bool mse) {
     const auto experts = job.shape[0], rows = job.shape[1], k = job.shape[2];
     const auto rows_per_source = other.weight ? rows / 2 : rows;
     const auto blocks_per_row = k / q3_block_elements;
@@ -1003,7 +1012,8 @@ void pack_q3_experts(SourceView src, SourceView other, const Job& job, const Out
         }
     };
     if (requant_from_q4) {
-        run_typed([](SourceView s, U64 first) { return Affine4Cursor(s, first); }, requantize_q4_to_q3_block);
+        run_typed([](SourceView s, U64 first) { return Affine4Cursor(s, first); },
+                  [mse](const Affine4Cursor& cur) { return requantize_q4_to_q3_block(cur, mse); });
     } else {
         run_typed([](SourceView s, U64 first) { return AffineCursor(s, first); }, encode_q3_block);
     }
@@ -1013,7 +1023,7 @@ void pack_q3_experts(SourceView src, SourceView other, const Job& job, const Out
 class Writer {
 public:
     void emit(SourceView src, const Job& job, const OutputFile& out, SourceView other = {},
-              bool interleave_gate_up = false, bool requant_q3_experts = false) {
+              bool interleave_gate_up = false, bool requant_q3_experts = false, bool mse = false) {
         auto offset = job.offset;
         const auto values = product(job.shape);
         if (job.dtype == DType::Q4_G128) {
@@ -1021,7 +1031,7 @@ public:
             return;
         }
         if (job.dtype == DType::Q3_G64 && job.shape.size() == 3) {
-            pack_q3_experts(src, other, job, out, interleave_gate_up, requant_q3_experts);
+            pack_q3_experts(src, other, job, out, interleave_gate_up, requant_q3_experts, mse);
             return;
         }
         if (job.dtype == DType::Q4_G64) {
@@ -1147,11 +1157,13 @@ struct ConvertOptions {
     std::optional<bool> norm_topk_override;
     std::optional<fs::path> hybrid_q3_experts_dir;
     bool requant_q3_experts = false;
+    bool mse = false;
     bool skip_engram = false;
 };
 
 void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::path>& engram_path,
              const ConvertOptions& opts) {
+    if (opts.mse && !opts.requant_q3_experts) fail("--mse requires --requant-q3-experts");
     auto cfg = read_config(dir / "config.json");
     if (opts.norm_topk_override) cfg.norm_topk_prob = *opts.norm_topk_override;
     const bool interleave_gate_up = opts.interleave_override.value_or(cfg.bits == 4);
@@ -1202,9 +1214,9 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
             if (next->second.weight) {
                 // Gate and up planes can live in different shards.
                 const MappedSource second(next->second, cat, shard, file);
-                writer.emit(first.view, *next, weights, second.view, interleave_gate_up, opts.requant_q3_experts);
+                writer.emit(first.view, *next, weights, second.view, interleave_gate_up, opts.requant_q3_experts, opts.mse);
             } else {
-                writer.emit(first.view, *next, next->engram ? *rows : weights, {}, interleave_gate_up, opts.requant_q3_experts);
+                writer.emit(first.view, *next, next->engram ? *rows : weights, {}, interleave_gate_up, opts.requant_q3_experts, opts.mse);
             }
             if (next->dtype == DType::Q4_G128 || (next->dtype == DType::Q3_G64 && next->shape.size() == 3))
                 expert_time += Clock::now() - start;
@@ -1227,7 +1239,7 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
 void print_usage() {
     std::cerr << "Usage: pack_mlx_qwen4 [--interleave-gate-up | --no-interleave-gate-up] "
                  "[--norm-topk-prob | --no-norm-topk-prob] "
-                 "[--hybrid-q3-experts <3bit_mlx_dir> | --requant-q3-experts] [--skip-engram] "
+                 "[--hybrid-q3-experts <3bit_mlx_dir> | --requant-q3-experts [--mse]] [--skip-engram] "
                  "<mlx_dir> <out.q4m5> [<out.engram>]\n";
 }
 } // namespace
@@ -1260,6 +1272,10 @@ int main(int argc, char** argv) {
         }
         if (!end_of_options && arg == "--skip-engram") {
             opts.skip_engram = true;
+            continue;
+        }
+        if (!end_of_options && arg == "--mse") {
+            opts.mse = true;
             continue;
         }
         if (!end_of_options && arg == "--requant-q3-experts") {
