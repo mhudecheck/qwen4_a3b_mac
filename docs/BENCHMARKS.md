@@ -479,6 +479,33 @@ A separate target shadow run verified three eight-row tiles at one position from
 
 The estimates include the measured draft wall time and exclude checkpoint copies, rollback and draft-state updates. The recorded drafts emitted 152 tokens including target bonuses at the twelve selected positions. The complete 806-position replay in the preceding table reflects the acceptance distribution more broadly. Pi serves the seven-proposal policy.
 
+#### Dynamic draft vocabulary with a projected head
+
+A vocabulary screen used a rank-256 PCA basis fitted to 8,520 native draft activations from passing training tasks. It projected the full vocabulary into this space, stored the projection weights in Q4 and split the vocabulary into 128 fixed, shuffled partitions. The GPU selected up to four candidates per partition and scored those 512 candidates with the original model weights. The existing CPU selector and the full-vocabulary target verification remained in the decoding path. The projected catalog occupies about 34 MiB before the bias, token map and basis.
+
+The isolated Metal 4 benchmark used the native Q4 head and actual draft activations. The head timings include the projection, selection and exact rescoring for the screen. They exclude the draft layers and CPU selector. The median is from 18 fixtures with five timed passes per layout. Proposal counts cover a separate held-out split of 828 anchors, using the same target output and the serving 0.4 confidence cutoff.
+
+| Proposals | Draft head | Median GPU ms | Accepted on 828 held-out anchors | Target rows at the cutoff |
+|---|---|---:|---:|---:|
+| 7 | Serving 32,768-token shortlist | 0.342 | 2,402 | 4,491 |
+| 7 | Full vocabulary | 2.320 | 2,715 | 4,608 |
+| 7 | Projected screen, 512 candidates | 0.331 | 2,717 | 4,609 |
+| 15 | Serving 32,768-token shortlist | 0.720 | 2,693 | 5,270 |
+| 15 | Full vocabulary | 4.931 | 3,238 | 5,607 |
+| 15 | Projected screen, 512 candidates | 0.441 | 3,238 | 5,607 |
+
+On the 164 validation anchors, the screen and the full scan both accepted 634 at width seven and 749 at width fifteen. A 256-candidate screen accepted 2,721 held-out proposals at width seven and 3,239 at width fifteen, using 15 and 20 more target rows than the 512-candidate screen respectively. The 512-candidate path used the original Q4 head for its final scores in both the isolated probe and the native request comparison.
+
+The 512-candidate path also ran one native request per task in the 36-task suite with seven proposals, the serving target and matching seeds. The comparison used the archived serving run. The screen changed 25 answer texts, recovered server assignment, independent sum and first-or-change, and regressed exact steps, residue inverse, price drops and exact tags. Passing tok/s counts only passing output against the total decode time, including failures. Pi resumed service with the fixed shortlist.
+
+| Live native request metric | Serving shortlist | Projected screen |
+|---|---:|---:|
+| Coding checks passed | 25/36 | 24/36 |
+| Held-out checks passed | 7/12 | 5/12 |
+| All decoded tok/s | 163.97 | 167.13 |
+| Passing tok/s | 96.18 | 86.59 |
+| Held-out passing tok/s | 75.92 | 53.04 |
+
 #### Draft fitting and acceptance
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
