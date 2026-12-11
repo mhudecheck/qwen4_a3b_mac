@@ -1,6 +1,6 @@
 # Qwen4 A3B on M5 Pro
 
-Technical review for December 11, 2026. The last qualified release is the native Pi worker at `17758c6` on a 24 GiB M5 Pro with macOS 26.6.2. This release parallelizes the hyperconnection mixer and routed expert projections, and reads the Neural Engine’s draft output in place after partial acceptance. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+Technical review for December 11, 2026. The benchmark baseline is the native Pi worker at `17758c6` on a 24 GiB M5 Pro with macOS 26.6.2. This release parallelizes the hyperconnection mixer and routed expert projections, and reads the Neural Engine’s draft output in place after partial acceptance. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Release assessment
 
@@ -25,6 +25,26 @@ In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds ac
 A second measure matters for coding. The suite spent 9.86 seconds generating 1,737 tokens in five failed answers. Even if those five answers had passed at the same length and speed, useful throughput would rise only to 180.12 tok/s. Getting 300 useful tokens per second at the current passing-token share would require about 378 raw tok/s. The stated decode target remains 300 raw tok/s.
 
 The earlier 578.77 tok/s result verified code already in the prompt. It measures an editing workload where most text can be copied. [Prompt copy](docs/BENCHMARKS.md#verifying-code-copied-from-the-prompt)
+
+## Audit of the December 11 update
+
+The updated engine and adapter at `e152353` keep the same model, 262,144-token capacity and seven-proposal limit. The changes affect HTTP requests, sampled verification and greedy draft selection. Unless otherwise labeled, the coding tables below are measurements of earlier builds.
+
+| Area | Previous behavior | Change and evidence |
+|---|---|---|
+| Editing tools | The parser could remove indentation and spaces from the ends of string arguments. | Preserve string content after removing one template newline at each edge. Numeric and Boolean schema coercion still handles surrounding whitespace. |
+| Stops and disconnects | The client could finish while the native worker continued to generate tokens. A clean socket close could go undetected. | Cancel at the first complete stop, including a match across token batches. Detect a clean FIN for non-streamed replies. A client that half-closes its write side can also trigger this check. |
+| Request size | The adapter trusted the declared length. | Check the 32 MiB limit on fixed and chunked uploads. Reject conflicting framing, malformed sizes and oversized bodies. |
+| Metal timeout | After recovery, later prompts inherited the smaller chunk size. | Set a retry-only ceiling on both fresh and cached prefill, including Engram lookahead. No retry once output has begun. The normal limit remains 512. |
+| Metal grid size | Four kernels depended on exact host dispatch dimensions. | Check packed LM input, DeltaNet fragments, paired Q3 output and draft screen boundaries. Dispatch excess rows, columns and threadgroups and check untouched padding. Reject more than four picks per bucket. |
+| Sampling penalties | At width eight, the CPU copied 1,986,560 mask bytes and allocated a map every cycle. | Store the eight row states in the bits of the existing 248,320-byte mask. Undo tentative counts when GPU work completes or throws. Six repeat windows match sequential history, including duplicates and evictions. This saves no mask work on greedy Pi requests. |
+| Draft context | Committed raw taps were copied after the Neural Engine had already projected them. | Keep the verifier buffer until consumption. A mode switch or prefill continuation can still take ownership, and a checkpoint copies the correct prefix. This avoids 40–320 KiB of CPU copying per eligible cycle. |
+| Candidate scores | The scalar routine accumulated the 256 terms for each candidate sequentially. | [NEON scoring](src/dflash_selector.hpp) runs candidates side by side while preserving FP32 operation order. The [isolated host test](docs/BENCHMARKS.md#vectorized-dflash2-candidate-scoring) measured 1.433 → 0.469 µs per group of 16. |
+| Launch and reuse | Reproducing the coding setup required a long list of flags. Short, parked requests could allocate an unnecessary checkpoint. | `python3 -u tools/serve_openai.py --profile fast` selects the fitted draft, matching screen and both Neural Engine packages. The parser checks missing files and duplicate ANE thresholds. Short parked requests skip the extra save. |
+
+The audit's throughput estimates depend on cost per cycle **and** tokens emitted per cycle. At 4.27 tokens per cycle, 300 tok/s requires 14.23 ms per cycle. Achieving 5.2 would raise the budget to 17.33 ms. Unique expert weight counts provide a lower bound on traffic. They cannot measure physical DRAM reads, cache hits or the time a different layout will save. The 67% top-16 coverage of rejected tokens is a proposal opportunity. It does not tell the selector which token to choose.
+
+The release gate is a fresh, complete 36-task run with at least 31 executable passes. Compare held-out results, exact reply hashes, decoded length, GPU time, wall time and passing throughput. Keep the 36 prompts outside any new training set. A faster individual operation or an isolated long-context burst cannot establish 300 tok/s for the coding suite.
 
 ## Serving stack and model choice
 
@@ -124,9 +144,9 @@ All three held-out failures were SQLite tasks. The highest-value quality check i
 
 | Check | Evidence and remaining scope |
 |---|---|
-| Host checks | Public header checks, bounds, reasoning guard, draft shortlist and packer output passed. Python 3.12 with NumPy passed 44/44 tests, including four checks of the coding runner. The default interpreter passed 42 with two NumPy-dependent skips. [Hosted build history](https://github.com/mhudecheck/qwen4_a3b_mac/actions/workflows/build.yml) |
+| Host checks | Public header checks, bounds, reasoning guard, draft shortlist and packer output passed. Python 3.12 with NumPy passed 50/50 tests, including 37 serving tests. [Hosted build history](https://github.com/mhudecheck/qwen4_a3b_mac/actions/workflows/build.yml) |
 | Coding fixtures | All 36 reference answers passed. The checker rejected 36 constant answers, 36 truncated answers and 12 targeted mistakes. The 114 fixed and 288 seeded function cases check outputs and input preservation. SQLite runs 74 queries with empty and reordered data. [Fixtures and restrictions](tools/coding_suite/README.md#check-the-fixtures-on-macos) |
-| Native Metal | The deployed build passed 99/99 checks on seeds 0, 1 and 3, including partial tiles, routed expert slot parity and draft K/V ring wrap. Seed 2 passed 98/99. IDs 376 and 3428 swapped positions 45 and 46 in a top-64 fixture. That pair is below Pi's default top-20 cutoff. Both checkpoint-specific Neural Engine tests passed, including every partial draft tile and the Engram multi-tile case. [Exact scores](docs/RELEASE_CHECKS.md#seed-2-penalized-top-k) |
+| Native Metal | All four seeds passed 100/100 checks on `e152353`. The old seed-2 rank reversal was in the serial FP32 reference. Accumulating the exactly representable fixture weights in double precision before rounding preserves the strict ID comparison. [Original scores and resolution](docs/RELEASE_CHECKS.md#seed-2-penalized-top-k) |
 | Verifier semantics | The default CLI verifier uses the canonical single-token target for greedy parity. Pi enables batched verification for speed. `--consistent-verify` aligns arithmetic across supported widths, and the paired checks establish parity between the specific release arms. Near-tie selections can still vary across verifier paths. [Parity investigation](docs/RELEASE_CHECKS.md#two-token-parity-finding-and-correction) |
 | Metal prefill failure | The reported timeout coincided with a second full-size worker on the 24 GiB machine. The serving fix splits long prefill submissions and retries once with a smaller chunk on a fresh worker before the first response token. A failure after streaming begins is reported to the client. Later runs completed at 20,558 and 23,559 input tokens. A 17,974-token record lookup completed but returned the adjacent value. [Timeout investigation](docs/BENCHMARKS.md#metal-prefill-timeout-recovery) |
 | Repetitive reasoning | The reported loop triggered the guard after 248 tokens in tokenizer replay. Live recovery returned the expected integer, JSON array and executable SQL statement. A structured tool call was truncated at 128 output tokens and passed at 192. Strict-format coverage has one remaining regex failure from a separate retry-instruction fixture. [Guard and retry results](docs/BENCHMARKS.md#reply-format-after-a-reasoning-retry) |
@@ -136,11 +156,11 @@ All three held-out failures were SQLite tasks. The highest-value quality check i
 
 | Area | Finding | What to preserve or change |
 |---|---|---|
-| Worker lifecycle | [The adapter](tools/serve_openai.py) serializes generation, drains cancellation and reaps an incomplete worker before another request can use its pipes. A prefill timeout lowers the adapter's chunk setting for subsequent requests too. | Keep the one-worker limit on this machine. After recovery, check the active chunk size before comparing prefill rates. Cover cancellation while queued and after the first streamed token in [serving tests](tests/test_serving.py). |
+| Worker lifecycle | [The adapter](tools/serve_openai.py) serializes generation, drains cancellation and reaps an incomplete worker before another request can use its pipes. The smaller prefill ceiling expires after the retry. | Keep the one-worker limit on this machine. After recovery, check the active chunk size before comparing prefill rates. Cover cancellation while queued and after the first streamed token in [serving tests](tests/test_serving.py). |
 | Speculative state | [The native engine](src/engine.mm) reuses scratch buffers across projection stages. Partial acceptance must restore the DeltaNet state, QSA ring and Engram history at the same committed position. | Keep raw projection comparisons and rollback tests together. A test of only the final winning token can miss corruption that affects the next request. |
 | Neural Engine boundary | [Package validation](src/ane_model.hpp) checks compute-plan placement and weight digests. Row counters show submitted work. Neither is a measurement of hardware utilization. | Keep the checkpoint-specific [context](tests/ane_draft_context.cpp) and [Engram](tests/ane_ple.cpp) tests. Compare total latency including copies before extending offload. |
 | Conversation state | [The worker](src/main.cpp) can preserve a long conversation while serving a short, unrelated request. [The engine](src/engine.mm) checks the available working set before allocating the temporary state. | Log the parked flag and newly processed prompt tokens in local performance work. A missed prefix can cost more than a complete short answer. [Context measurements](docs/BENCHMARKS.md#pi-conversation-replay) |
-| Verification and release tooling | The 12,216-line `src/engine.mm` combines dispatch, state management, fixtures and CPU references. The [coding suite](tools/coding_suite/README.md) now tracks its prompts, fixtures, runner and table auditor. | Move fixture generation out of the inference translation unit first. Keep the measured model and package identities with future performance tables so a passing run can be attributed to the exact binaries and weights. |
+| Verification and release tooling | The roughly 12,000-line `src/engine.mm` combines dispatch, state management, fixtures and CPU references. The [coding suite](tools/coding_suite/README.md) now tracks its prompts, fixtures, runner and table auditor. | Move fixture generation out of the inference translation unit first. Keep the measured model and package identities with future performance tables so a passing run can be attributed to the exact binaries and weights. |
 
 ## Candidate under review
 

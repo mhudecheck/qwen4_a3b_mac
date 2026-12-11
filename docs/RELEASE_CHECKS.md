@@ -6,8 +6,9 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 | Check | Result |
 |---|---|
-| Native Metal verification | Seeds 0, 1 and 3 passed 99/99, including bit-for-bit Q4 attention, paired Q3 expert output and DeltaNet sibling state and output. Seed 2 passed 98/99 and reproduced the previous release's penalized top-k ID mismatch. [Seed 2 diagnostic](#seed-2-penalized-top-k) |
-| Python unit tests | 44/44 passed with Python 3.12 and NumPy 2.5.3. The default interpreter passed 42 and skipped both NumPy-dependent Kitani tests. |
+| Native Metal verification | Seeds 0, 1, 2 and 3 each passed 100/100. Tests cover over-dispatched grids, row-specific penalties, selector cache collisions and exact top-k IDs. [Seed 2 investigation](#seed-2-penalized-top-k) |
+| Python unit tests | Python 3.12 with NumPy passed 50/50, including all 37 serving tests. |
+| Host and HTTP regressions | Public headers, reasoning guard, draft shortlist, bounds and packer checks passed. HTTP tests cover XML indentation, bounded chunked uploads, clean disconnects, cross-batch stops, retry scope and fast profile selection. |
 | Coding suite audit | All 36 reference solutions passed, and all 84 negative controls failed as expected. The [tracked checker](../tools/coding_suite/README.md) reproduced the 31/36 release score. Reply digests, lengths, finish reasons and verdicts matched across all three release tables. |
 | Native fresh coding | The paired cutoff comparison reached 177.88 pooled decode tok/s and 141.16 passing tok/s at 0.45, versus 176.65 and 140.19 at 0.40. All 36 replies matched exactly, and the same 31 passed, including nine held-out tasks. |
 | Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
@@ -47,7 +48,7 @@ The [expert comparison](BENCHMARKS.md#parallel-q3-expert-activation-and-scatter)
 | 376 | 0.1052491143 | 0.1052490771 | 45 | 46 |
 | 3428 | 0.1052490398 | 0.1052490994 | 46 | 45 |
 
-The reference separated these scores by about 7.45 × 10⁻⁸. The GPU reversed their order by about 2.23 × 10⁻⁸. This pair sits below the default top-20 cutoff. The fixture remains a failure under the existing exact ordering check. Greedy coding results alone cannot establish parity for wider sampled distributions.
+The reference separated these scores by about 7.45 × 10⁻⁸. The GPU reversed their order by about 2.23 × 10⁻⁸. This pair sits below the default top-20 cutoff. The Q4 fixture uses power-of-two units. Its decoded weights and centered biases are exactly representable in FP16. The reference previously accumulated 2,048 terms in serial FP32 order. The updated oracle accumulates in FP64 and rounds once to FP32 before applying the original penalties. The GPU order agrees with this reference on all four seeds. Seed 2's maximum absolute error for this test is 5.22 × 10⁻⁸. The test still requires every selected ID in order, including ranks 45 and 46. No tolerance changed. Real checkpoint weights can have additional FP16 rounding error. Greedy coding results alone cannot establish parity for wider sampled distributions.
 
 ## Earlier M5 Pro qualification
 

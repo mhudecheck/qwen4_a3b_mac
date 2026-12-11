@@ -687,7 +687,7 @@ Thirty-two responses changed. The held-out rate rose from 158.5 to 162.1 tok/s, 
 
 ### Metal prefill timeout recovery
 
-On December 11 a native prefill submission exceeded Metal's execution time limit while a second full-size benchmark instance was running on the 24 GiB laptop. The interactive server recovered after the competing instance stopped. Large prompt chunks are now submitted in groups of four transformer layers while preserving their original token tile size. A timeout before any response tokens are emitted triggers one cold-worker retry with a smaller prompt chunk. A failure after streaming has started is surfaced to the caller. With the fix deployed, the server completed a 20,558-token prompt and generated 233 tokens. A separate 8,211-token handoff-code lookup returned the correct answer. A more demanding 17,974-token Pi lookup among numbered records completed but returned the adjacent record’s value.
+On December 11 a native prefill submission exceeded Metal's execution time limit while a second full-size benchmark instance was running on the 24 GiB laptop. The interactive server recovered after the competing instance stopped. Large prompt chunks are now submitted in groups of four transformer layers while preserving their original token tile size. A timeout before any response tokens are emitted triggers one cold-worker retry with a smaller prompt chunk. As of `0c640ea` the adapter sends a per-request limit on the retry. The next prompt returns to the configured size without another reload. A failure after streaming has started is surfaced to the caller. With the fix deployed, the server completed a 20,558-token prompt and generated 233 tokens. A separate 8,211-token handoff-code lookup returned the correct answer. A more demanding 17,974-token Pi lookup among numbered records completed but returned the adjacent record’s value.
 
 ### Live native coding requests on the M5 Pro
 
@@ -1482,3 +1482,15 @@ The native worker now saves the existing prefill boundary before the assistant h
 After the recovery change, all four coding answers matched the preceding build and passed their executable tests. The three fresh-code tasks pooled to 145.0 decode tok/s in one run per task. The tokenizer edit reached 308.6 tok/s. A 96-token arithmetic request with reasoning enabled returned the correct JSON value within 88 tokens but wrapped it in a Markdown fence.
 
 After deploying both the selector and cancellation changes, one request per task passed the Python deduplication, interval merger, SQLite ranking and tokenizer-offset checks. Decode rates were 135.7, 142.9, 149.7 and 303.9 tok/s respectively. The first three tasks pooled to 142.1 tok/s. Pi returned the correct answer to 17 × 23 but included an equation and Markdown despite a request for three digits only.
+
+### Vectorized DFlash2 candidate scoring
+
+The selector computes 16 dot products of length 256 per proposal. The NEON path transposes small blocks of FP16 values, converts them to FP32 and evaluates four candidates per vector. It keeps the scalar multiply and addition order within each score. Cached rows can evict one another during a single lookup batch, so the selector reads the original mapping for an evicted token. The loader now requests random access for the CPU codebooks. Previously it requested read-ahead for the entire mapped suffix.
+
+| M5 Pro host measurement | Scalar | NEON |
+|---|---:|---:|
+| Median microseconds per 16 candidates | 1.433 | 0.469 |
+| Candidate rows per round | 262,144 | 262,144 |
+| Alternating rounds | 12 | 12 |
+
+The synthetic comparison used a 32,768-row table, a 16,384-row cache, a fixed query, seed 42 and 16,384 groups of 16 tokens. Nine out of ten token draws used the first 1,024 rows. Each pair had the same aggregate score. The median paired ratio was 3.11×. A separate native test compares FP32 scores bit for bit against the scalar loop with collisions and duplicate IDs. These times cover only the selector dot products and lookups. Actual page faults, target verification and acceptance can dominate wall throughput.

@@ -29,7 +29,7 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 
 Each optimization was tested against its own control. Packing QSA inputs improved wall throughput by 1.08%, caching selector rows by 1.34%, parallel hyperconnection mixing by 1.70% and the routed expert specialization by 0.99%. The gains came from separate comparisons with identical replies within each pair. Passing throughput includes time spent on failed replies. All profiles passed 9 of 12 held-out checks. [Expert results](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Mixer results](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Per-task results](docs/reference/experts-17758c6.csv)
 
-The deployed worker passed the cold 23,559-token coding check at 147.21 decode tok/s with both Neural Engine projections active. Metal now reads committed draft rows directly from the original projection after a rejection. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The native suite passed 99/99 checks on seeds 0, 1 and 3. Seed 2 passed 98/99 with a known top-k ordering difference. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
+The deployed worker passed the cold 23,559-token coding check at 147.21 decode tok/s with both Neural Engine projections active. Metal now reads committed draft rows directly from the original projection after a rejection. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The updated native suite passes 100/100 checks on each of seeds 0 through 3. The new rank reference uses double precision for the dot products and still requires exact token IDs. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
 
 ### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 
@@ -207,12 +207,17 @@ python3 tools/run_a3b.py \
 
 ### 6. Run OpenAI-Compatible Server (for Pi CLI / OpenAI Clients)
 
-Start the local server (defaults to `hybrid_q3e.q4m5`, `dflash2_q4.q4m5`, `--draft-k 3`, `262,144` (`256K`) context, `Q4_0` KV cache, `--prefill-chunk 512`, and 2-slot host-RAM prefix checkpointing; add `--parallel-verify` for high-throughput batched speculative decoding):
+For the measured Pi configuration, install the Kitani hybrid pack, fitted Q4 draft and its matching screen, syntax prior and both Neural Engine packages described in the [review](wiki.md). Run one listener on the 24 GiB M5 Pro.
 
 ```sh
-python3 -u tools/serve_openai.py --parallel-verify
-# Listening on http://127.0.0.1:8080/v1 (health check: curl http://127.0.0.1:8080/health)
+python3 -u tools/serve_openai.py --profile fast
+# From a second terminal
+curl http://127.0.0.1:8080/health
 ```
+
+The preset sets seven proposals, parallel and consistent verification, matrix DeltaNet, confidence 0.45, prompt lookup 128 and greedy sampling. Explicit options override these values. Missing artifacts stop startup. The standard profile keeps the previous CLI defaults, including three proposals. Both profiles use a 512-token prefill chunk by default. A Metal timeout before output can reduce the chunk for **one retry**. The next request uses the configured chunk.
+
+The adapter accepts Content-Length or chunked request bodies up to 32 MiB. A text stop cancels generation. Keep the connection open for the reply, as a clean TCP write-side close signals cancellation on non-streamed requests.
 
 To use with **Pi CLI**, add the provider to `~/.pi/agent/models.json`:
 
