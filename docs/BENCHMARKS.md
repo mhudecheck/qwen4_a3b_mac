@@ -153,6 +153,22 @@ Replaying 15 recorded selection lists with synthetic query and cache values redu
 
 Each task ran once per configuration and passed its executable check in both runs. All three responses changed in text and length. The prototype used shared selection on sparse verifier batches of seven or eight rows. Pi resumed its standard sparse attention path after the trial.
 
+The serving implementation measures overlap on the GPU and picks a path per tile. It uses the shared matrix path for up to 1,152 distinct groups across four rows or 960 across three. Larger unions use the existing scalar verifier. The native check covers dense-to-sparse transitions, partial groups, and a batch where one tile shares keys while the other falls back. The maximum error on the shared tiles was 0.000008. Fallback output matched the scalar reference bit for bit. In a separate run on the 15 recorded selections, the guarded implementation improved 14 fixtures. A batch using both the shared and scalar paths took longer than the scalar reference.
+
+| Native request | Cold prompt tokens | Before, decode tok/s | With overlap fallback, decode tok/s |
+|---|---:|---:|---:|
+| SQLite dense ranking | 3,431 | 143.9 | 152.8 |
+| Python run-length encoding | 6,075 | 144.5 | 162.2 |
+| Python topological ordering | 10,159 | 156.7 | 159.0 |
+| Python deduplication | 13,242 | 121.4 | 120.5 |
+| SQLite employee and manager join | 17,288 | 128.1 | 133.4 |
+| Python interval merging | 23,559 | 146.8 | 151.2 |
+| Pooled | | 142.3 | 145.9 |
+
+All six cold requests passed in both configurations. Five responses changed. Total decode time fell from 11.97 to 10.22 seconds while decoded length fell from 1,703 to 1,492 tokens. On the longest candidate request, the Neural Engine processed 23,552 Engram rows and 2,799 draft-context rows.
+
+The serving build passed 94 native checks and 40 Python tests. It measured 164.0 decode tok/s across 36 short-context coding tasks. All 36 responses matched the preceding release in text, token count and finish reason, with 25 passing their executable checks.
+
 ### Adaptive prompt verification and Pi
 
 At a new matching passage the target verifies at most 32 rows. When every proposal matches and the next passage continues at the same source and output positions, the verifier expands to the configured width. The M5 GPU matrix units compute the output projection on wide batches, with a full-vocabulary argmax for every row. The tokenizer edit returned the same 564 decoded token IDs in a two-run matrix-head comparison with the prior projection.

@@ -53,6 +53,11 @@ struct alignas(16) QSAParams {
     float rms_eps, softmax_scale;
 };
 
+enum : u32 {
+    qsa_union_rows = 4,
+    qsa_union_groups_per_row = 513,
+};
+
 struct alignas(16) QSAIndexerParams {
     u32 batch_size, query_len, kv_len, hidden_size;
     u32 query_heads, kv_heads, head_dim, rotary_dim;

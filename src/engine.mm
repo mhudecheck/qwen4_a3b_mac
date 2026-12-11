@@ -153,6 +153,8 @@ constexpr auto qsa_norm_rope_batch_q4kv = "qsa_norm_rope_cache_batch_q4kv_kernel
 constexpr auto qsa_sparse_prefill_q4kv = "qsa_sparse_attn_q4kv_prefill_kernel"sv;
 constexpr auto qsa_sparse_flash_q4kv = "qsa_sparse_attn_flash_q4kv_kernel"sv;
 constexpr auto qsa_sparse_flash_batch_q4kv = "qsa_sparse_attn_flash_batch_q4kv_kernel"sv;
+constexpr auto qsa_verify_union = "qsa_verify_union_kernel"sv;
+constexpr auto qsa_verify_sparse_fallback = "qsa_verify_sparse_fallback_kernel"sv;
 constexpr auto moe_q3_gu_v2 = "moe_q3_gate_up_swiglu_v2_kernel"sv;
 constexpr auto moe_q3_dr_v2 = "moe_q3_down_reduce_v2_kernel"sv;
 constexpr auto moe_q3_gu_dedup = "moe_q3_gate_up_dedup_kernel"sv;
@@ -175,6 +177,7 @@ constexpr auto dn_prefill_wy_rec = "deltanet_prefill_wy_recurrence_kernel"sv;
 constexpr auto dn_prefill_out_norm = "deltanet_prefill_out_norm_gate_kernel"sv;
 constexpr auto qsa_sparse_prefill_q4kv_gqa = "qsa_sparse_attn_q4kv_prefill_gqa_kernel"sv;
 constexpr auto qsa_dense_prefill_q4kv_mpp = "qsa_dense_attn_q4kv_prefill_mpp_kernel"sv;
+constexpr auto qsa_verify_union_mpp = "qsa_verify_union_mpp_kernel"sv;
 constexpr auto qsa_idx_score_fast = "qsa_indexer_score_fast_kernel"sv;
 constexpr auto df2_rmsnorm = "dflash2_rmsnorm_kernel"sv;
 constexpr auto df2_lin_q4 = "dflash2_linear_q4_g64_kernel"sv;
@@ -211,6 +214,7 @@ constexpr std::array kernels{rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kern
     ple_fp32_batch, ple_history_rollback,
     qsa_norm_cache_q4kv, qsa_norm_rope_fused_q4kv, qsa_norm_rope_batch_q4kv,
     qsa_sparse_prefill_q4kv, qsa_sparse_flash_q4kv, qsa_sparse_flash_batch_q4kv,
+    qsa_verify_union, qsa_verify_sparse_fallback,
     moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_dedup, moe_q3_dr_dedup,
     q4_dequant_half, cast_f32_to_f16, moe_prefill_plan, moe_prefill_gather, moe_prefill_scatter,
     dn_prefill_conv_prep, dn_prefill_out_norm, qsa_sparse_prefill_q4kv_gqa,
@@ -222,7 +226,7 @@ constexpr std::array kernels{rms_kernel, hc_mix, hc_inject, rope_kernel, lm_kern
 constexpr std::array mpp_prefill_kernels{
     mm_half, mm_half_64, linear_q4_mpp,
     moe_prefill_q3_gu, moe_prefill_q4_gu, moe_prefill_q3_dn, moe_prefill_q4_dn,
-    dn_prefill_wy_factor, dn_prefill_wy_rec, qsa_dense_prefill_q4kv_mpp, qsa_idx_score_fast,
+    dn_prefill_wy_factor, dn_prefill_wy_rec, qsa_dense_prefill_q4kv_mpp, qsa_verify_union_mpp, qsa_idx_score_fast,
     df2_lin_q4, df2_prefill_q4, df2_prefill_f16, df2_mlp_q4};
 
 
@@ -2992,6 +2996,7 @@ struct SpecVerifyPlan {
     Arena arena;
     bool matrix_delta_verify = false;
     BufferSlice step_state{}, dense_qsa_params{};
+    BufferSlice qsa_union_keys{}, qsa_union_counts{};
     BufferSlice streams{}, mixed{}, inject{}, low{}, dummy{};
     BufferSlice stream_sq_backing{};
     std::array<BufferSlice, 2> stream_sq{};
@@ -3474,7 +3479,20 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
         launch(rt, pipes.get<qsa_idx_topk_batch>(), plan.step_state, {1, M}, tg256, groups,
                {plan.qsa_idx_scores, plan.qsa_selected});
     }
-    if (partitioned_mpp) {
+    if (include_topk && q4_kv && pipes.has_mpp && M >= 7u) {
+        const auto tiles = ceil_div(M, qsa_union_rows);
+        launch(rt, pipes.get<qsa_verify_union>(), plan.step_state, {tiles}, tg256, groups,
+               {plan.qsa_selected, plan.qsa_union_keys, plan.qsa_union_counts});
+        // Each path writes a disjoint set of query rows. The combine runs after both.
+        launch(rt, pipes.get<qsa_verify_sparse_fallback>(), plan.step_state,
+               {4, SpecVerifyPlan::qsa_partitions, M}, tg256, groups,
+               {plan.qsa_query, state.keys, state.values, plan.qsa_selected,
+                plan.qsa_partial_o, plan.qsa_partial_ml, plan.qsa_union_counts}, false);
+        launch(rt, pipes.get_mpp<qsa_verify_union_mpp>(), plan.dense_qsa_params,
+               {num_key_value_heads, tiles, SpecVerifyPlan::qsa_partitions}, tg128, groups,
+               {plan.qsa_query, plan.qsa_gate, state.keys, state.values, plan.qsa_partial_ml,
+                plan.qsa_partial_o, plan.qsa_union_keys, plan.qsa_union_counts});
+    } else if (partitioned_mpp) {
         launch(rt, pipes.get_mpp<qsa_dense_prefill_q4kv_mpp>(), plan.dense_qsa_params,
                {num_key_value_heads, ceil_div(M, 4u), SpecVerifyPlan::qsa_partitions}, tg128, groups,
                {plan.qsa_query, plan.qsa_gate, state.keys, state.values, plan.qsa_partial_ml, plan.qsa_partial_o});
@@ -4313,6 +4331,12 @@ struct Qwen4Engine::Impl {
             auto& mem = plan->arena;
             plan->step_state = mem.take(sizeof(DecodeStepState), "Spec DecodeStepState", true);
             plan->dense_qsa_params = mem.take(sizeof(QSAParams), "verifier QSA parameters", true);
+            if (options.q4_kv_cache && model_cache.pipes.has_mpp) {
+                static_assert(indexer_compress_ratio == 4u && indexer_group_budget + 1u == qsa_union_groups_per_row);
+                constexpr auto tiles = ceil_div(max_spec_m, qsa_union_rows);
+                plan->qsa_union_keys = mem.elements<std::uint32_t>(tiles * qsa_union_rows * qsa_union_groups_per_row);
+                plan->qsa_union_counts = mem.elements<std::uint32_t>(tiles);
+            }
             plan->streams = mem.elements(std::uint64_t{max_spec_m} * SH);
             plan->mixed = mem.elements(std::uint64_t{max_spec_m} * H, true);
             plan->inject = mem.elements(std::uint64_t{max_spec_m} * S);
@@ -10071,11 +10095,8 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
     });
 }
 
-void verify_dense_qsa_mpp(Metal4Runtime& rt, const PipelineCache& pipes, Arena& mem, Random& rng,
-                          Comparison& check, std::uint32_t pos, std::uint32_t T, std::uint32_t parts) {
-    const std::uint32_t kv_len = pos + T, cap = ceil_div(kv_len, 32u) * 32u;
+void fill_qsa_q4_fixture(Metal4Runtime& rt, const LayerState& state, std::uint32_t kv_len, Random& rng) {
     constexpr std::uint64_t hb = qsa_q4_head_bytes(head_dim);
-    auto state = qsa_state(mem, cap, true);
     auto* k_dst = mapped<std::uint8_t>(rt, state.keys);
     auto* v_dst = mapped<std::uint8_t>(rt, state.values);
     auto pack_q4_head = [&](std::uint8_t* dst) {
@@ -10096,6 +10117,13 @@ void verify_dense_qsa_mpp(Metal4Runtime& rt, const PipelineCache& pipes, Arena& 
             pack_q4_head(v_dst + (std::size_t{p_i} * num_key_value_heads + kh) * hb);
         }
     }
+}
+
+void verify_dense_qsa_mpp(Metal4Runtime& rt, const PipelineCache& pipes, Arena& mem, Random& rng,
+                          Comparison& check, std::uint32_t pos, std::uint32_t T, std::uint32_t parts) {
+    const std::uint32_t kv_len = pos + T, cap = ceil_div(kv_len, 32u) * 32u;
+    auto state = qsa_state(mem, cap, true);
+    fill_qsa_q4_fixture(rt, state, kv_len, rng);
     // Larger logits force the partition merge to rescale distinct local maxima.
     const auto q = half_random(mem, rng, std::size_t{T} * Q, parts > 1 ? 24.0f : 0.40f);
     const auto g = half_random(mem, rng, std::size_t{T} * Q, 0.60f);
@@ -10158,6 +10186,101 @@ void verify_dense_qsa_mpp(Metal4Runtime& rt, const PipelineCache& pipes, Arena& 
     }
 }
 
+void verify_sparse_qsa_mpp(Metal4Runtime& rt, const PipelineCache& pipes, Comparison& check,
+                           Random& rng, std::uint32_t pos, std::uint32_t rows, std::uint32_t fallback_tile) {
+    Arena mem(rt);
+    constexpr auto parts = SpecVerifyPlan::qsa_partitions;
+    const auto len = pos + rows, tiles = ceil_div(rows, qsa_union_rows);
+    const auto step = make_decode_step_state(pos, len, rows);
+    const QSAParams params{1, rows, len, len, H, num_attention_heads, num_key_value_heads,
+                           head_dim, rotary_dim, 0, rms_norm_eps, step.softmax_scale};
+    auto state = qsa_state(mem, len, true);
+    fill_qsa_q4_fixture(rt, state, len, rng);
+    const auto q = half_random(mem, rng, std::size_t{rows} * Q, 4.0f);
+    const auto gate = half_random(mem, rng, std::size_t{rows} * Q, 0.60f);
+    std::vector<std::int32_t> selected(std::size_t{rows} * indexer_max_selected, -1);
+    std::vector<std::vector<std::uint32_t>> expected(tiles);
+    for (std::uint32_t tile = 0; tile < tiles; ++tile) {
+        std::vector<std::uint32_t> offsets(ceil_div(len, indexer_compress_ratio), ~0u);
+        for (std::uint32_t lane = 0; lane < qsa_union_rows && tile * qsa_union_rows + lane < rows; ++lane) {
+            const auto row = tile * qsa_union_rows + lane;
+            const auto end = pos + row + 1u;
+            const auto complete = end / indexer_compress_ratio;
+            const auto largest = std::min(complete, indexer_group_budget);
+            const auto first = tile == fallback_tile ? lane * indexer_group_budget : row;
+            const auto offset = std::size_t{row} * indexer_max_selected;
+            auto record = [&](std::uint32_t g) {
+                if (offsets[g] == ~0u) {
+                    offsets[g] = static_cast<std::uint32_t>(expected[tile].size());
+                    expected[tile].push_back((g + 1u) << qsa_union_rows);
+                }
+                expected[tile][offsets[g]] |= 1u << lane;
+            };
+            for (std::uint32_t i = 0; i < largest; ++i) {
+                const bool identity = complete <= indexer_group_budget;
+                const auto group = identity ? i : (first + i) % complete;
+                record(group);
+                if (!identity)
+                    for (std::uint32_t j = 0; j < indexer_compress_ratio; ++j)
+                        selected[offset + i * indexer_compress_ratio + j] = group * indexer_compress_ratio + j;
+            }
+            const auto tail = end % indexer_compress_ratio;
+            if (tail != 0u) record(complete);
+            for (std::uint32_t j = 0; j < tail; ++j)
+                selected[offset + indexer_budget + j] = complete * indexer_compress_ratio + j;
+        }
+    }
+    const auto selection = mem.put(std::span<const std::int32_t>(selected));
+    const auto keys = mem.elements<std::uint32_t>(tiles * qsa_union_rows * qsa_union_groups_per_row);
+    const auto counts = mem.elements<std::uint32_t>(tiles);
+    const std::size_t heads = std::size_t{rows} * num_attention_heads;
+    const auto ml = mem.elements(heads * parts * 2u);
+    const auto partial = mem.elements(heads * parts * head_dim);
+    const auto out = mem.elements<Half>(heads * head_dim);
+    const auto merge = [&] {
+        launch(rt, pipes.get<qsa_sparse_combine_batch>(), step, {num_attention_heads, rows},
+               qsa_merge_group(parts), groups, {partial, ml, gate.buffer, out, constant(rt, parts)}, false);
+    };
+    {
+        Batch batch(rt, "Q4 sparse verifier reference");
+        launch(rt, pipes.get<qsa_sparse_flash_batch_q4kv>(), step, {4, parts, rows}, tg256, groups,
+               {q.buffer, state.keys, state.values, selection, partial, ml});
+        merge();
+        (void)batch.finish();
+    }
+    const auto* result = mapped<const Half>(rt, out);
+    const std::vector<Half> reference(result, result + heads * head_dim);
+    std::fill_n(mapped<float>(rt, ml), heads * parts * 2u, std::numeric_limits<float>::quiet_NaN());
+    std::fill_n(mapped<float>(rt, partial), heads * parts * head_dim, std::numeric_limits<float>::quiet_NaN());
+    {
+        Batch batch(rt, "Shared sparse QSA with per-row fallback");
+        launch(rt, pipes.get<qsa_verify_union>(), step, {tiles}, tg256, groups, {selection, keys, counts});
+        launch(rt, pipes.get<qsa_verify_sparse_fallback>(), step, {4, parts, rows}, tg256, groups,
+               {q.buffer, state.keys, state.values, selection, partial, ml, counts}, false);
+        launch(rt, pipes.get_mpp<qsa_verify_union_mpp>(), params, {num_key_value_heads, tiles, parts}, tg128, groups,
+               {q.buffer, gate.buffer, state.keys, state.values, ml, partial, keys, counts});
+        merge();
+        (void)batch.finish();
+    }
+    for (std::uint32_t tile = 0; tile < tiles; ++tile) {
+        const auto count = mapped<const std::uint32_t>(rt, counts)[tile];
+        const auto offset = std::size_t{tile} * qsa_union_rows * Q;
+        const auto length = std::size_t{std::min<std::uint32_t>(qsa_union_rows, rows - tile * qsa_union_rows)} * Q;
+        if (tile == fallback_tile) {
+            check.require(count == 0u, "low-overlap tile did not select scalar attention");
+            check.require(std::memcmp(reference.data() + offset, result + offset, length * sizeof(Half)) == 0,
+                          "scalar fallback changed the attention output");
+        } else {
+            const auto* actual = mapped<const std::uint32_t>(rt, keys) + tile * qsa_union_rows * qsa_union_groups_per_row;
+            check.require(count == expected[tile].size() &&
+                              std::equal(expected[tile].begin(), expected[tile].end(), actual),
+                          "shared selection changed the ordered group union or a query mask");
+            const std::vector<float> values(reference.begin() + offset, reference.begin() + offset + length);
+            check.compare(values, result + offset, 1);
+        }
+    }
+}
+
 void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng) {
     vr.test("QSA split-KV MPP verifier against scalar causal attention", [&](Comparison& check) {
         Arena mem(rt);
@@ -10167,6 +10290,13 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         verify_dense_qsa_mpp(rt, pipes, mem, split_rng, check, 27, 7, parts);
         // 516 keys exercise the production dispatch and multiple KV tiles per partition.
         verify_dense_qsa_mpp(rt, pipes, mem, split_rng, check, 509, 7, parts);
+    });
+
+    vr.test("QSA sparse MPP preserves selected groups and falls back by tile", [&](Comparison& check) {
+        auto sparse_rng = rng;
+        verify_sparse_qsa_mpp(rt, pipes, check, sparse_rng, 2045u, 8u, ~0u);
+        verify_sparse_qsa_mpp(rt, pipes, check, sparse_rng, 8192u, 8u, 1u);
+        verify_sparse_qsa_mpp(rt, pipes, check, sparse_rng, 8191u, 7u, 0u);
     });
 
     // 1. Part E WY DeltaNet + GQA/MPP QSA + Fast Indexer prefill parity.

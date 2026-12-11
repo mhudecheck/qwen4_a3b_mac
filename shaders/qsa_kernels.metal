@@ -2771,6 +2771,109 @@ kernel void qsa_sparse_attn_combine_batch_kernel(
 
 // ============================================================================
 // Wave 1B: Q4_0 Symmetric Quantized QSA KV Cache Kernels (group_size = 32)
+// Each output entry packs a one-based key-group index above its query-row mask.
+kernel void qsa_verify_union_kernel(constant DecodeStepState& step [[buffer(0)]],
+                                    device const int* selected [[buffer(1)]],
+                                    device uint* union_keys [[buffer(2)]],
+                                    device uint* union_counts [[buffer(3)]],
+                                    uint tile [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint rows = qsa_union_rows;
+    constexpr uint groups_per_row = qsa_union_groups_per_row;
+    constexpr uint span = rows * groups_per_row;
+    constexpr uint passes = (span + group_threads - 1u) / group_threads;
+    constexpr uint capacity = 4096u;
+    static_assert(capacity > span);
+    constexpr ushort empty_slot = 0xffffu;
+
+    threadgroup atomic_uint hash[capacity];
+    threadgroup uint prefix[simds], shared_count;
+    ushort slots[passes];
+    const uint first_row = tile * rows;
+    const uint tile_rows = min(rows, step.query_tokens - first_row);
+    const uint width = step.token_budget + step.group_size - 1u;
+
+    for (uint slot = tid; slot < capacity; slot += group_threads)
+        atomic_store_explicit(&hash[slot], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint inserted = 0u;
+    for (uint pass = 0u; pass < passes; ++pass) {
+        const uint item = pass * group_threads + tid;
+        const uint row = item / groups_per_row;
+        const uint selected_group = item % groups_per_row;
+        slots[pass] = empty_slot;
+        if (row >= tile_rows) continue;
+
+        const uint end = step.pos + first_row + row + 1u;
+        const uint complete = end / 4u;
+        uint key = 0u;
+        if (complete <= max_topk_groups) {
+            if (selected_group < (end + 3u) / 4u) key = selected_group + 1u;
+        } else if (selected_group < max_topk_groups) {
+            const int first = selected[(first_row + row) * width + selected_group * 4u];
+            if (first >= 0 && uint(first) < end) key = uint(first) / 4u + 1u;
+        } else if (end % 4u != 0u) {
+            key = complete + 1u;
+        }
+        if (key == 0u) continue;
+
+        const uint row_bit = 1u << row;
+        const uint packed = (key << rows) | row_bit;
+        uint slot = (key * 0x9e3779b9u) >> 20u;
+        while (true) {
+            uint entry = atomic_load_explicit(&hash[slot], memory_order_relaxed);
+            if (entry == 0u) {
+                if (atomic_compare_exchange_weak_explicit(&hash[slot], &entry, packed,
+                                                          memory_order_relaxed, memory_order_relaxed)) {
+                    ++inserted;
+                    break;
+                }
+                if (entry == 0u) continue;
+            }
+            if ((entry >> rows) == key) {
+                atomic_fetch_or_explicit(&hash[slot], row_bit, memory_order_relaxed);
+                break;
+            }
+            slot = (slot + 1u) & (capacity - 1u);
+        }
+        slots[pass] = ushort(slot);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint unique = tg_prefix_inclusive_sum(inserted, prefix, sg, lane);
+    if (tid == group_threads - 1u) shared_count = unique;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // A larger union increases masked matrix work. A zero count selects the
+    // existing per-row kernel and lets the builder skip writing the key list.
+    const uint limit = tile_rows == rows ? 1152u : 960u;
+    if (shared_count > limit) {
+        if (tid == 0u) union_counts[tile] = 0u;
+        return;
+    }
+
+    // Order by the first row selecting the group, then by its position in that
+    // row's list. Parallel hash insertion can change slots without changing order.
+    uint written = 0u;
+    for (uint pass = 0u; pass < passes; ++pass) {
+        const uint row = (pass * group_threads + tid) / groups_per_row;
+        uint entry = 0u;
+        if (slots[pass] != empty_slot)
+            entry = atomic_load_explicit(&hash[slots[pass]], memory_order_relaxed);
+        const bool first = entry != 0u && (entry & ((1u << row) - 1u)) == 0u;
+        const uint place = tg_prefix_inclusive_sum(uint(first), prefix, sg, lane);
+        if (first) union_keys[tile * span + written + place - 1u] = entry;
+        if (tid == group_threads - 1u) shared_count = place;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        written += shared_count;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) union_counts[tile] = written;
+}
+
 // ============================================================================
 // Wire format per (batch, pos, kv_head) entry (head_dim % 32 == 0, D=256 -> 144 B, 16-byte aligned):
 //   - Bytes [0 .. head_dim/2 - 1] (0..127 for D=256): head_dim/8 uint32_t words (8 uint4, 1 per 32-elem group).
@@ -3842,19 +3945,17 @@ kernel void qsa_sparse_attn_flash_q4kv_kernel(
 //   4: device const int* selected      [B, M, token_budget + group_size - 1] int32 (unused when kv_len_m <= 2051; bind dummy)
 //   5: device float* partial_o         [B, M, 16, P, 256] FP32 out
 //   6: device float2* partial_ml       [B, M, 16, P] float2 out ({max_logit, sum_exp})
-kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
-    constant DecodeStepState& step [[buffer(0)]],
-    device const half* query [[buffer(1)]],
-    device const uchar* key_cache [[buffer(2)]],
-    device const uchar* value_cache [[buffer(3)]],
-    device const int* selected [[buffer(4)]],
-    device float* partial_o [[buffer(5)]],
-    device float2* partial_ml [[buffer(6)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint3 num_groups [[threadgroups_per_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+struct QsaFlashScratch {
+    alignas(16) float4 query[simds][32];
+    alignas(16) float4 odd_partial[simds][32];
+    float scores[2][4][32];
+};
+
+inline void qsa_sparse_attn_flash_batch_q4kv(
+    threadgroup QsaFlashScratch& scratch,
+    constant DecodeStepState& step, device const half* query, device const uchar* key_cache,
+    device const uchar* value_cache, device const int* selected, device float* partial_o,
+    device float2* partial_ml, uint3 group, uint3 num_groups, uint tid, uint sg, uint lane) {
     constexpr uint q_heads = 16, kv_heads = 2, q_per_tg = 4;
     const uint d = step.head_dim;
     const uint M = step.query_tokens;
@@ -3903,9 +4004,8 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
     const bool full_d256 = (d == 256u) && k_aligned4 && v_aligned4;
 
     // Reuse the query cache for even-nibble partials after the last score barrier.
-    alignas(16) threadgroup float4 q_scratch[simds][32];
-    auto q_even = q_scratch;
-    auto q_odd = q_scratch + q_per_tg;
+    auto q_even = scratch.query;
+    auto q_odd = scratch.query + q_per_tg;
     for (uint i = tid; i < q_per_tg * d8; i += group_threads) {
         const uint qh = i / d8, w = i % d8;
         auto qp = reinterpret_cast<device const half4*>(query + (ulong(row) * q_heads + q_base + qh) * d);
@@ -3926,7 +4026,6 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
         running_l[qh] = 0.0f;
     }
 
-    threadgroup float scores_tg[2][q_per_tg][32];
     const uint g_idx = lane >> 2;
     uint iter = 0;
 
@@ -3982,12 +4081,12 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
                         ? (dot(q_even[qh][lane], ke) + dot(q_odd[qh][lane], ko)) * ks
                         : 0.0f;
                     const float sc = simd_sum(dp);
-                    if (lane == 0) scores_tg[buf][qh][sg * 4u + u] = sc;
+                    if (lane == 0) scratch.scores[buf][qh][sg * 4u + u] = sc;
                 }
             } else if (lane == 0) {
                 #pragma clang loop unroll(full)
                 for (uint qh = 0; qh < q_per_tg; ++qh)
-                    scores_tg[buf][qh][sg * 4u + u] = -INFINITY;
+                    scratch.scores[buf][qh][sg * 4u + u] = -INFINITY;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3996,7 +4095,7 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
         bool any_valid = false;
         #pragma clang loop unroll(full)
         for (uint qh = 0; qh < q_per_tg; ++qh) {
-            const float s = scores_tg[buf][qh][lane];
+            const float s = scratch.scores[buf][qh][lane];
             const float tile_max = simd_max(s);
             if (tile_max > -INFINITY) {
                 any_valid = true;
@@ -4059,7 +4158,6 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
         }
     }
 
-    alignas(16) threadgroup float4 odd_partial[simds][32];
     const auto sum_simds = [&](threadgroup const float4 (*v)[32]) {
         return ((v[0][lane] + v[1][lane]) + (v[2][lane] + v[3][lane])) +
                ((v[4][lane] + v[5][lane]) + (v[6][lane] + v[7][lane]));
@@ -4068,18 +4166,56 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
         const ulong pid = (ulong(row) * q_heads + q_base + qh) * num_parts + part;
         auto out4 = reinterpret_cast<device float4*>(partial_o + pid * d);
 
-        q_scratch[sg][lane] = acc_e[qh];
-        odd_partial[sg][lane] = acc_o[qh];
+        scratch.query[sg][lane] = acc_e[qh];
+        scratch.odd_partial[sg][lane] = acc_o[qh];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0 && lane < d8) {
-            const float4 sum_e = sum_simds(q_scratch);
-            const float4 sum_o = sum_simds(odd_partial);
+            const float4 sum_e = sum_simds(scratch.query);
+            const float4 sum_o = sum_simds(scratch.odd_partial);
             out4[2u * lane]      = float4(sum_e.x, sum_o.x, sum_e.z, sum_o.z);
             out4[2u * lane + 1u] = float4(sum_e.y, sum_o.y, sum_e.w, sum_o.w);
         }
         if (tid == 0) partial_ml[pid] = float2(running_max[qh], running_l[qh]);
         if (qh + 1u < q_per_tg) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
+    constant DecodeStepState& step [[buffer(0)]],
+    device const half* query [[buffer(1)]],
+    device const uchar* key_cache [[buffer(2)]],
+    device const uchar* value_cache [[buffer(3)]],
+    device const int* selected [[buffer(4)]],
+    device float* partial_o [[buffer(5)]],
+    device float2* partial_ml [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint3 num_groups [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup QsaFlashScratch scratch;
+    qsa_sparse_attn_flash_batch_q4kv(scratch, step, query, key_cache, value_cache, selected,
+                                     partial_o, partial_ml, group, num_groups, tid, sg, lane);
+}
+
+kernel void qsa_verify_sparse_fallback_kernel(
+    constant DecodeStepState& step [[buffer(0)]],
+    device const half* query [[buffer(1)]],
+    device const uchar* key_cache [[buffer(2)]],
+    device const uchar* value_cache [[buffer(3)]],
+    device const int* selected [[buffer(4)]],
+    device float* partial_o [[buffer(5)]],
+    device float2* partial_ml [[buffer(6)]],
+    device const uint* union_counts [[buffer(7)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint3 num_groups [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    if (union_counts[group.z / qsa_union_rows] != 0u) return;
+    threadgroup QsaFlashScratch scratch;
+    qsa_sparse_attn_flash_batch_q4kv(scratch, step, query, key_cache, value_cache, selected,
+                                     partial_o, partial_ml, group, num_groups, tid, sg, lane);
 }
 
 // ============================================================================
@@ -4489,24 +4625,26 @@ kernel void qsa_sparse_attn_q4kv_prefill_gqa_kernel(
 //   4: device const uchar* value    [B, kv_capacity, kv_heads, 144] Q4_0
 //   5: device float2* partial_ml    [B, Q, heads, P] max and sum, unused for P=1
 //   6: device half* out             gated [B, Q, heads, D] for P=1, or FP32 [B, Q, heads, P, D]
-kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
-    constant QSAParams& p [[buffer(0)]],
-    device const half* query [[buffer(1)]],
-    device const half* gate [[buffer(2)]],
-    device const uchar* key [[buffer(3)]],
-    device const uchar* value [[buffer(4)]],
-    device float2* partial_ml [[buffer(5)]],
-    device half* out [[buffer(6)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint3 grid [[threadgroups_per_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd_count [[simdgroups_per_threadgroup]]) {
+// Reuse the key/value storage for output tiles after attention completes.
+struct QsaMppScratch {
+    alignas(16) half query[32 * 256];
+    alignas(16) half key_value[32 * 128];
+    alignas(16) float scores[32 * 32];
+    alignas(16) half weights[32 * 32];
+    alignas(16) float maximum[32];
+    alignas(16) float mass[32];
+    alignas(16) float rescale[32];
+};
+
+template <bool UseUnion>
+inline void qsa_attn_q4kv_mpp(threadgroup QsaMppScratch& scratch, constant QSAParams& p, device const half* query, device const half* gate,
+                              device const uchar* key, device const uchar* value, device float2* partial_ml,
+                              device half* out, device const uint* union_keys, device const uint* union_counts,
+                              uint3 group, uint3 grid, uint tid, uint sg, uint lane, uint simd_count) {
     if (!p.batch_size || grid.z % p.batch_size) return;
     const uint parts = grid.z / p.batch_size;
     const uint part = group.z % parts, batch = group.z / parts;
-    const uint kv_head = group.x, q_tok0 = group.y * 4u;
+    const uint kv_head = group.x, q_tok0 = group.y * qsa_union_rows;
     if (kv_head >= p.kv_heads || q_tok0 >= p.query_len || batch >= p.batch_size ||
         p.head_dim != 256u || p.kv_heads == 0u || p.query_heads % p.kv_heads != 0u ||
         p.query_heads / p.kv_heads > 8u || p.query_len > p.kv_len || p.kv_len > p.kv_capacity ||
@@ -4518,28 +4656,35 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
     const ulong kv_stride_bytes = ulong(p.kv_heads) * head_bytes;
     const uint kv_prefix = p.kv_len - p.query_len;
     const uint last_q_tok = min(q_tok0 + 3u, p.query_len - 1u);
-    const uint causal_end = min(p.kv_len, kv_prefix + last_q_tok + 1u);
-    const uint tiles = (causal_end + 31u) / 32u;
+    uint kv_items = min(p.kv_len, kv_prefix + last_q_tok + 1u);
+    if constexpr (UseUnion) {
+        kv_items = 4u * union_counts[group.y];
+        if (kv_items == 0u) return;
+    }
+    const auto key_group = [&](uint index) -> uint {
+        constexpr uint stride = qsa_union_rows * qsa_union_groups_per_row;
+        return index < kv_items ? union_keys[group.y * stride + index / 4u] : 0u;
+    };
+    const auto physical_at = [&](uint index) -> uint {
+        if constexpr (UseUnion) {
+            const uint g = key_group(index) >> qsa_union_rows;
+            return g != 0u ? (g - 1u) * 4u + index % 4u : ~0u;
+        } else {
+            return index;
+        }
+    };
+    const uint tiles = (kv_items + 31u) / 32u;
     const uint first = ((part * tiles) / parts) * 32u;
-    const uint tg_kv_end = min(causal_end, (((part + 1u) * tiles) / parts) * 32u);
+    const uint tg_kv_end = min(kv_items, (((part + 1u) * tiles) / parts) * 32u);
 
     device const uchar* k_base = key + (ulong(batch) * p.kv_capacity * p.kv_heads + kv_head) * head_bytes;
     device const uchar* v_base = value + (ulong(batch) * p.kv_capacity * p.kv_heads + kv_head) * head_bytes;
     const bool k_aligned4 = ((reinterpret_cast<ulong>(k_base) & 3ul) == 0ul);
     const bool v_aligned4 = ((reinterpret_cast<ulong>(v_base) & 3ul) == 0ul);
 
-    // 30.375 KiB TG SRAM (< 32 KiB limit):
-    alignas(16) threadgroup half  Q_tg[32 * 256];  // 16 KiB (loaded ONCE before KV loop!)
-    alignas(16) threadgroup half  KV_tg[32 * 128]; //  8 KiB (reused for K_lo, K_hi, V_lo, V_hi)
-    alignas(16) threadgroup float S_tg[32 * 32];   //  4 KiB (scores)
-    alignas(16) threadgroup half  P_tg[32 * 32];   //  2 KiB (softmax weights)
-    alignas(16) threadgroup float m_tg[32];
-    alignas(16) threadgroup float l_tg[32];
-    alignas(16) threadgroup float rescale_tg[32];
-
     // Load 4 tokens x 8 heads = 32 pre-scaled Q vectors into Q_tg[32, 256] ONCE.
     {
-        auto q_tg4 = reinterpret_cast<threadgroup half4*>(Q_tg);
+        auto q_tg4 = reinterpret_cast<threadgroup half4*>(scratch.query);
         const uint col4 = tid & 63u; // 0..63 -> 256 halfs
         const uint r0 = tid >> 6;    // 0..1
         #pragma clang loop unroll(full)
@@ -4555,9 +4700,9 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
             q_tg4[r * 64u + col4] = qv;
         }
         if (tid < 32u) {
-            m_tg[tid] = -INFINITY;
-            l_tg[tid] = 0.0f;
-            rescale_tg[tid] = 1.0f;
+            scratch.maximum[tid] = -INFINITY;
+            scratch.mass[tid] = 0.0f;
+            scratch.rescale[tid] = 1.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4569,12 +4714,12 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
     matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
     matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
 
-    auto tQ_lo = QsaMppTgHalfInline(Q_tg,        QsaMppExt2(128, 32), qsa_row_major(256));
-    auto tQ_hi = QsaMppTgHalfInline(Q_tg + 128,  QsaMppExt2(128, 32), qsa_row_major(256));
-    auto tKV   = QsaMppTgHalfInline(KV_tg,       QsaMppExt2(128, 32), qsa_row_major(128));
-    auto tP    = QsaMppTgHalfInline(P_tg,        QsaMppExt2(32, 32),  qsa_row_major(32));
-    auto tV0   = QsaMppTgHalfInline(KV_tg,       QsaMppExt2(64, 32),  qsa_row_major(128));
-    auto tV1   = QsaMppTgHalfInline(KV_tg + 64,  QsaMppExt2(64, 32),  qsa_row_major(128));
+    auto tQ_lo = QsaMppTgHalfInline(scratch.query,        QsaMppExt2(128, 32), qsa_row_major(256));
+    auto tQ_hi = QsaMppTgHalfInline(scratch.query + 128,  QsaMppExt2(128, 32), qsa_row_major(256));
+    auto tKV   = QsaMppTgHalfInline(scratch.key_value,       QsaMppExt2(128, 32), qsa_row_major(128));
+    auto tP    = QsaMppTgHalfInline(scratch.weights,        QsaMppExt2(32, 32),  qsa_row_major(32));
+    auto tV0   = QsaMppTgHalfInline(scratch.key_value,       QsaMppExt2(64, 32),  qsa_row_major(128));
+    auto tV1   = QsaMppTgHalfInline(scratch.key_value + 64,  QsaMppExt2(64, 32),  qsa_row_major(128));
 
     // Four FP32 [32, 64] output cooperative tensors covering all 256 head dims (64 floats/thread).
     auto O0 = op_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV0), float>();
@@ -4591,11 +4736,11 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
 
     const uint kv_row = tid >> 2;  // 0..31 KV tokens per tile
     const uint grp = tid & 3u;     // 0..3 -> four 32-elem Q4_0 groups = 128 dims
-    auto kv_dst4 = reinterpret_cast<threadgroup half4*>(KV_tg) + kv_row * 32u + grp * 8u;
+    auto kv_dst4 = reinterpret_cast<threadgroup half4*>(scratch.key_value) + kv_row * 32u + grp * 8u;
 
     auto dequant_half_tile = [&](device const uchar* base_ptr, bool aligned4, uint kv0, uint half_idx) {
-        const uint pos = kv0 + kv_row;
-        if (pos < tg_kv_end) {
+        const uint pos = physical_at(kv0 + kv_row);
+        if (kv0 + kv_row < tg_kv_end && pos < p.kv_len) {
             device const uchar* hp = base_ptr + ulong(pos) * kv_stride_bytes;
             const uint g_abs = half_idx * 4u + grp;
             const half sc = reinterpret_cast<device const half*>(hp + 128u)[g_abs];
@@ -4649,9 +4794,11 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
             const uint c = uint(coord[0]), r = uint(coord[1]);
             const uint qt = q_tok0 + (r >> 3);
             const uint max_kv = kv_prefix + qt;
-            const uint kv_pos = kv0 + c;
-            const bool valid = (qt < p.query_len) && (kv_pos <= max_kv) && (kv_pos < p.kv_len);
-            S_tg[r * 32u + c] = valid ? (*it) : -INFINITY;
+            const uint kv_pos = physical_at(kv0 + c);
+            bool valid = qt < p.query_len && kv_pos <= max_kv && kv_pos < p.kv_len;
+            if constexpr (UseUnion)
+                valid = valid && ((key_group(kv0 + c) >> (r >> 3u)) & 1u) != 0u;
+            scratch.scores[r * 32u + c] = valid ? (*it) : -INFINITY;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4659,24 +4806,24 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
         #pragma clang loop unroll(full)
         for (uint u = 0u; u < 8u; ++u) {
             const uint r = sg * 8u + u;
-            const float s = S_tg[r * 32u + lane];
+            const float s = scratch.scores[r * 32u + lane];
             const float tile_max = simd_max(s);
             if (tile_max > -INFINITY) {
-                const float m_old = m_tg[r];
-                const float l_old = l_tg[r];
+                const float m_old = scratch.maximum[r];
+                const float l_old = scratch.mass[r];
                 const float new_max = max(m_old, tile_max);
                 const float rescale = (l_old == 0.0f) ? 1.0f : exp(m_old - new_max);
                 const float pv = (s > -INFINITY) ? exp(s - new_max) : 0.0f;
                 const float row_sum = simd_sum(pv);
-                P_tg[r * 32u + lane] = half(pv);
+                scratch.weights[r * 32u + lane] = half(pv);
                 if (lane == 0u) {
-                    m_tg[r] = new_max;
-                    l_tg[r] = fma(l_old, rescale, row_sum);
-                    rescale_tg[r] = rescale;
+                    scratch.maximum[r] = new_max;
+                    scratch.mass[r] = fma(l_old, rescale, row_sum);
+                    scratch.rescale[r] = rescale;
                 }
             } else {
-                P_tg[r * 32u + lane] = half(0.0h);
-                if (lane == 0u) rescale_tg[r] = 1.0f;
+                scratch.weights[r * 32u + lane] = half(0.0h);
+                if (lane == 0u) scratch.rescale[r] = 1.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4684,16 +4831,16 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
         // 3. Rescale O0..O3 in registers.
         if (kv0 > first) {
             for (auto it = O0.begin(); it != O0.end(); ++it) {
-                *it *= rescale_tg[uint(it.get_multidimensional_index()[1])];
+                *it *= scratch.rescale[uint(it.get_multidimensional_index()[1])];
             }
             for (auto it = O1.begin(); it != O1.end(); ++it) {
-                *it *= rescale_tg[uint(it.get_multidimensional_index()[1])];
+                *it *= scratch.rescale[uint(it.get_multidimensional_index()[1])];
             }
             for (auto it = O2.begin(); it != O2.end(); ++it) {
-                *it *= rescale_tg[uint(it.get_multidimensional_index()[1])];
+                *it *= scratch.rescale[uint(it.get_multidimensional_index()[1])];
             }
             for (auto it = O3.begin(); it != O3.end(); ++it) {
-                *it *= rescale_tg[uint(it.get_multidimensional_index()[1])];
+                *it *= scratch.rescale[uint(it.get_multidimensional_index()[1])];
             }
         }
 
@@ -4714,20 +4861,20 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
     // 5. Epilogue: normalize by 1/l_tg[r], apply * sigmoid(gate), write FP16 out coalesced via KV_tg!
     // Reuse KV_tg (8 KiB = 32 * 64 floats) to stage each 64-dim block with coalesced half4 stores.
     if (tid < 32u) {
-        const float lv = l_tg[tid];
+        const float lv = scratch.mass[tid];
         if (parts > 1u) {
             const uint qt = q_tok0 + tid / 8u, head = tid % 8u;
             if (qt < p.query_len && head < gqa) {
                 const ulong row = (ulong(batch) * p.query_len + qt) * p.query_heads + kv_head * gqa + head;
-                partial_ml[row * parts + part] = float2(m_tg[tid], lv);
+                partial_ml[row * parts + part] = float2(scratch.maximum[tid], lv);
             }
         } else {
-            l_tg[tid] = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+            scratch.mass[tid] = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup float* o_stage = reinterpret_cast<threadgroup float*>(KV_tg); // 32 * 64 floats = 8 KiB
+    threadgroup float* o_stage = reinterpret_cast<threadgroup float*>(scratch.key_value); // 32 * 64 floats = 8 KiB
     const uint oc4 = tid & 15u; // 0..15 -> 64 elements
     const uint or0 = tid >> 4;  // 0..7
 
@@ -4747,7 +4894,7 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
                     *reinterpret_cast<device float4*>(partial) = st4[r * 16u + oc4];
                 } else {
                     const ulong out_off = head * 256ul + col;
-                    const float4 ov = st4[r * 16u + oc4] * l_tg[r];
+                    const float4 ov = st4[r * 16u + oc4] * scratch.mass[r];
                     const float4 gv = float4(*reinterpret_cast<device const half4*>(gate + out_off));
                     const float4 sgv = float4(sigmoid(gv.x), sigmoid(gv.y), sigmoid(gv.z), sigmoid(gv.w));
                     *reinterpret_cast<device half4*>(out + out_off) = half4(ov * sgv);
@@ -4780,6 +4927,46 @@ kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
         o_stage[uint(coord[1]) * 64u + uint(coord[0])] = *it;
     }
     flush_64(192u);
+}
+
+kernel void qsa_dense_attn_q4kv_prefill_mpp_kernel(
+    constant QSAParams& p [[buffer(0)]],
+    device const half* query [[buffer(1)]],
+    device const half* gate [[buffer(2)]],
+    device const uchar* key [[buffer(3)]],
+    device const uchar* value [[buffer(4)]],
+    device float2* partial_ml [[buffer(5)]],
+    device half* out [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]) {
+    threadgroup QsaMppScratch scratch;
+    qsa_attn_q4kv_mpp<false>(scratch, p, query, gate, key, value, partial_ml, out, nullptr, nullptr,
+                             group, grid, tid, sg, lane, simd_count);
+}
+
+kernel void qsa_verify_union_mpp_kernel(
+    constant QSAParams& p [[buffer(0)]],
+    device const half* query [[buffer(1)]],
+    device const half* gate [[buffer(2)]],
+    device const uchar* key [[buffer(3)]],
+    device const uchar* value [[buffer(4)]],
+    device float2* partial_ml [[buffer(5)]],
+    device half* out [[buffer(6)]],
+    device const uint* union_keys [[buffer(7)]],
+    device const uint* union_counts [[buffer(8)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]) {
+    threadgroup QsaMppScratch scratch;
+    qsa_attn_q4kv_mpp<true>(scratch, p, query, gate, key, value, partial_ml, out, union_keys, union_counts,
+                            group, grid, tid, sg, lane, simd_count);
 }
 
 // Wave 1A: Fast 32x64 MPP-Tiled Indexer Scorer (32x less compressed_keys DRAM reads!).
