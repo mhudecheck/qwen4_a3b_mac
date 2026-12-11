@@ -623,6 +623,33 @@ The native prefill path can also collect draft training examples in batches. On 
 
 Rates count all 11,128 prompt and continuation rows and use the native prefill wall time. The overlapping windows use continuation tokens only. These are labels from supplied trajectories. The mismatches measure the difference between the batched labeling path and the live production path, and the window counts do not measure draft acceptance on unseen prompts.
 
+#### Learning embeddings for longer drafts
+
+The M5 Pro generated answers to 48 new Python and JavaScript problems in 12 task families. Forty answers passed their executable checks, including 21 of 24 Python responses and 19 of 24 JavaScript responses. The native capture labeled 8,977 prompt and continuation rows from those answers at 611.82 rows/s. It agreed with 6,152 of 6,247 continuation tokens. Three new families were reserved for validation, and the earlier twelve held-out tasks remained outside training and validation.
+
+The on-device fit used 2,002 windows from passing training tasks, each holding 23 target tokens. It froze all five draft layers and learned a rank-32 adjustment to the mask embeddings based on the current token. A second fit kept the first seven mask embeddings fixed. Training used the packed Q4 draft weights and a 3,349-token catalog drawn from training and a fixed coding vocabulary. The offline replay used up to 224 previous context rows and the same catalog for both the control and the learned masks. Checkpoints were selected on 357 validation windows.
+
+| Offline 23-proposal comparison | Matching prefix tokens on 357 validation windows | Matching tokens beyond the first seven | Matching prefix tokens on 144 held-out windows |
+|---|---:|---:|---:|
+| Original masks | 1,309 | 194 | 375 |
+| Anchor-conditioned adjustment at all positions, best nonzero checkpoint | 1,285 | 175 | — |
+| Anchor-conditioned adjustment after the first seven, best validation checkpoint | 1,311 | 196 | 376 |
+
+The objective gave higher weight to positions whose earlier predictions matched the supplied target prefix. The two selected nonzero checkpoints came from training steps 90 and 120 respectively. Both used the unchanged native DFlash2 context and target verifier for the shadow comparison.
+
+The native shadow worker reproduced all 36 production responses and all 31 executable passes. The table compares proposals to the emitted target IDs on 691 held-out windows with 23 available labels. Timing includes generating the position-specific embeddings and scoring proposals with the native projected vocabulary and exact Q4 head.
+
+| Native held-out draft path | Matching prefix tokens | Matches at the 0.4 confidence cutoff | Windows matching at least 15 | Median draft ms | Estimated decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| Production seven-proposal draft | 2,401 | 2,245 | — | 2.560 | 167.65 |
+| Original masks, 15 proposals | 2,858 | 2,616 | 9 | 3.753 | 97.35 |
+| Learned masks at every position, 15 proposals | 2,871 | 2,612 | 12 | 3.782 | 97.65 |
+| Original masks, 23 proposals | 2,867 | 2,623 | 9 | 4.622 | 67.15 |
+| Learned masks at every position, 23 proposals | 2,879 | 2,615 | 12 | 4.650 | 67.35 |
+| Learned masks after position seven, 23 proposals | 2,852 | 2,601 | 5 | 4.651 | 66.84 |
+
+None of the drafts matched all 23 tokens. The suffix-only masks left the first seven proposals identical at every compared window. Among the 168 held-out windows where those seven were correct, they matched 451 suffix tokens compared with 466 for the original masks. The wide decode estimates charge 48.993 ms for sixteen target rows or 72.057 ms for twenty-four and credit each matching token before the confidence cutoff. Pi kept the production draft.
+
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
 
 At the first rejected proposal in that width-fifteen reference replay, 38 of 46 target tokens were in the draft head's candidate list. In a separate native width-seven replay with the confidence cutoff removed, 600 of 893 first rejected proposals had the target token in the shortlist head's top sixteen. The native replay covered 1,053 held-out anchors. These counts separate selector misses from tokens missing in the candidate lists.
