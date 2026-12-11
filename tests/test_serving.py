@@ -351,6 +351,24 @@ class CancellationTests(unittest.TestCase):
 
 
 class ServingTests(unittest.TestCase):
+    def test_occupied_port_never_launches_second_worker(self):
+        with socket.socket() as held, patch.object(server, "EngineBackend") as backend:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            args = SimpleNamespace(host="127.0.0.1", port=held.getsockname()[1])
+            with patch.object(server, "parse_args", return_value=args), self.assertRaises(OSError):
+                server.main()
+            backend.assert_not_called()
+
+    def test_failed_warmup_releases_listener(self):
+        args = SimpleNamespace(host="127.0.0.1", port=0)
+        with patch.object(server, "parse_args", return_value=args), patch.object(
+            server, "ThreadingHTTPServer"
+        ) as listener, patch.object(server, "EngineBackend", side_effect=RuntimeError("warmup failed")):
+            with self.assertRaisesRegex(RuntimeError, "warmup failed"):
+                server.main()
+            listener.return_value.server_close.assert_called_once()
+
     def test_xml_parameters_keep_indentation_and_blank_lines(self):
         schema = {"type": "function", "function": {"name": "edit", "parameters": {"properties": {
             "old": {"type": "string"}, "new": {"type": "string"}, "count": {"type": "integer"},

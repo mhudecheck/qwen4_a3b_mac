@@ -1283,8 +1283,15 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
-    backend = EngineBackend(args)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))
+    # Reserve the port before allocating a second full model. During warmup
+    # connections can wait in the listen backlog until the worker is ready.
+    server = ThreadingHTTPServer((args.host, args.port), BaseHTTPRequestHandler)
+    try:
+        backend = EngineBackend(args)
+    except BaseException:
+        server.server_close()
+        raise
+    server.RequestHandlerClass = make_handler(backend)
 
     def shutdown_handler(_signum, _frame):
         threading.Thread(target=server.shutdown, daemon=True).start()
