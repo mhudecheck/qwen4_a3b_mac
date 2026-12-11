@@ -255,6 +255,30 @@ The first-token reranker used MTP scores only when DFlash2's first-token probabi
 
 A separate recurrent-state trial fitted one four-by-four map per hidden channel using paired MTP and target streams from passing training tasks. It reduced held-out normalized hidden-state mean squared error from 1.078 to 0.681. The native four-proposal replay accepted 1,680 contiguous proposals with the fitted map, compared with 1,909 without it. With the training-selected confidence cutoff, estimated throughput fell from 144.5 to 138.4 tok/s. Pi uses DFlash2 for fresh generation.
 
+### Fitting the final DFlash2 feed-forward block
+
+The native engine captured final-layer activations for 2,128 draft cycles on 36 coding tasks. The replay reconstructed the serving confidence widths and accepted prefixes. Fits used 5,384 labeled positions from passing training tasks. Coefficient strengths were selected by three-fold validation across training task families, and twelve separate tasks contributed 854 held-out cycles.
+
+The first fit applied a rank-12 change to the final down projection's Q4 affine biases. Two other fits adjusted the two convolution taps after the down projection. One used the target token as the label. The other mixed that label with the target's measured distribution over the seven training candidates. All 5,384 distributions came from real target states on the committed prefix. The tap fits change a single 16 KiB draft tensor and use the existing Metal and Neural Engine execution paths.
+
+| Replay on held-out cycles | Emitted tokens including target bonuses | Target verifier rows | Estimated decode tok/s |
+|---|---:|---:|---:|
+| Serving DFlash2 draft | 3,363 | 4,658 | 155.0 |
+| Fitted Q4 affine biases | 3,363 | 4,660 | 155.0 |
+| Fitted taps with target token labels | 3,385 | 4,681 | 155.8 |
+| Fitted taps with target score distributions | 3,384 | 4,673 | 155.9 |
+
+These estimates keep the recorded generation positions and candidate lists fixed. They charge for drafting and use native target verification costs by width and rejection state.
+
+| Native coding checks | Serving draft | Target-token fit | Target-score fit |
+|---|---:|---:|---:|
+| All tasks passed | 25/36 | 23/36 | 26/36 |
+| Held-out tasks passed | 7/12 | 6/12 | 6/12 |
+| Previously passing tasks that failed | 0 | 3 | 2 |
+| Previous failures that passed | 0 | 1 | 3 |
+
+The target-score fit measured 162.6 wall decode tok/s over all 36 tasks, compared with 163.8 for the serving draft. Its passing output rose from 96.1 to 115.7 tokens per second of total suite decode time. This metric counts the full lengths of passing responses. It passed the previously failing stream merge, server assignment and date difference tasks. The leaf-path and exact-tag tasks regressed. Pi resumed service with the original draft.
+
 ### Full-vocabulary projection during verification
 
 On M5, running the existing eight-row Q4 output projection is faster for five to seven verifier rows. The projection uses the verifier's eight-row scratch allocation. Argmax reduction reads only the requested rows. In an isolated test on the full Kitani vocabulary, the live rows had bit-identical partial scores, winning token IDs and nonfinite flags. The native test also fills the extra input rows with NaNs and checks that the live rows remain bit-identical.
