@@ -1,6 +1,8 @@
 #include "qwen4/engine.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -75,12 +77,33 @@ int main() {
         engine.set_sampling(deterministic);
         std::vector<std::size_t> boundaries;
         const auto track = [&](std::size_t pos) { boundaries.push_back(pos); };
-        (void)engine.prefill(recovery, track, 4);
+        // Compare identical chunk schedules. A width change can alter the
+        // floating-point reduction tree even without checkpoint restoration.
+        const auto capped = engine.prefill(recovery, [&](std::size_t pos) {
+            track(pos);
+            if (pos == 16) engine.save_prefix_checkpoint(2);
+        }, 4);
         require(boundaries == std::vector<std::size_t>{4, 8, 12, 16, 20}, "retry ignored chunk cap");
+        boundaries.clear();
+        require(engine.restore_prefix_checkpoint(recovery, 2) == 16, "capped checkpoint was not restored");
+        engine.set_sampling(deterministic);
+        const auto resumed_cap = engine.prefill_continue(std::span(recovery).subspan(16), track, 4);
+        require(boundaries == std::vector<std::size_t>{20}, "cached retry ignored chunk cap");
+        require(resumed_cap.greedy_token == capped.greedy_token && resumed_cap.logits == capped.logits,
+                "cached capped prefill differs from cold capped prefill");
         boundaries.clear();
         engine.set_sampling(deterministic);
         const auto cold_recovery = engine.prefill(recovery, track);
         require(boundaries == std::vector<std::size_t>{8, 16}, "retry leaked chunk cap to next prompt");
+        require(!capped.logits.empty() && cold_recovery.logits.size() == capped.logits.size(),
+                "prefill did not return comparable logits");
+        float width_diff = 0.0f;
+        for (std::size_t i = 0; i < capped.logits.size(); ++i) {
+            const auto diff = std::abs(cold_recovery.logits[i] - capped.logits[i]);
+            require(std::isfinite(diff), "nonfinite prefill result");
+            width_diff = std::max(width_diff, diff);
+        }
+        std::cout << "Fresh prefill at widths 4 and 8, max logit difference " << width_diff << '\n';
         boundaries.clear();
         engine.set_sampling(deterministic);
         const auto first = engine.prefill(before_recovery, [&](std::size_t position) {
@@ -90,8 +113,8 @@ int main() {
         (void)engine.decode_step(first.greedy_token);
         require(engine.restore_prefix_checkpoint(recovery, 2) == 16, "guard checkpoint was not restored");
         engine.set_sampling(deterministic);
-        const auto cached_recovery = engine.prefill_continue(std::span(recovery).subspan(16), track, 2);
-        require(boundaries == std::vector<std::size_t>{18, 20}, "cached retry ignored chunk cap");
+        const auto cached_recovery = engine.prefill_continue(std::span(recovery).subspan(16), track);
+        require(boundaries.empty(), "normal continuation inherited a retry cap");
         require(cached_recovery.greedy_token == cold_recovery.greedy_token &&
                 cached_recovery.logits == cold_recovery.logits, "cached guard recovery differs from cold prefill");
         TokenId old_token = 0;
