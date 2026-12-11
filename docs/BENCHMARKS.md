@@ -315,7 +315,40 @@ The FP32 matrix changes the summation order while retaining the same half-precis
 
 Both lossless layouts matched all 995,328 values and used the original byte count per expert. The layout with separate payload word planes improved 43 of 45 fixtures, with a 2.27% median paired kernel speedup. Testing 128 or 512 threads per group, or processing two output tiles per group, yielded no consistent improvement. A separate FP32 two-accumulator prototype was 1.1% slower by median and changed 767 routed outputs.
 
-A read-only test traversed every packed Q3 word for the routed experts and reduced a checksum on the GPU. At eight rows with the 24-expert pool it took a median 47.3 µs, compared with 145.0 µs for gated projection. With the 64-expert pool those times were 120.6 and 172.2 µs respectively. The repeated single-layer reads can benefit from cache residency. Native generation uses the original layout and gate/up kernel.
+A read-only test traversed every packed Q3 word for the routed experts and reduced a checksum on the GPU. At eight rows with the 24-expert pool it took a median 47.3 µs, compared with 145.0 µs for gated projection. With the 64-expert pool those times were 120.6 and 172.2 µs respectively. The repeated single-layer reads can benefit from cache residency. Pi retained the original weight layout.
+
+#### Expanding only the active expert routes
+
+The Q3 gate/up projection counts the set bits in each expert's request mask and expands the routes inside the existing compile-time specialization. It visits active rows in ascending order and still looks up the destination slot separately for each row. The native regression checks an expert shared between rows 1 and 3, with two different output slots, and verifies that every other routed slot retains its sentinel value.
+
+The replay used 84 route plans recorded from native coding requests at verifier widths two through eight. It used the original Kitani weights from layers 0, 9 and 21 and held the replay activations fixed. Reusing activations for four projections improved widths two and three and slowed widths seven and eight. Assigning gate and up to separate SIMD groups took 38.9% longer across 45 generated-route fixtures when enabled for all experts. All variants reproduced the FP16 gate/up outputs on their respective fixtures.
+
+| Captured routes | Count-specialized route expansion, median paired GPU time reduction |
+|---:|---:|
+| 2 verifier rows | 2.85% |
+| 3 verifier rows | 2.57% |
+| 4 verifier rows | 2.89% |
+| 5 verifier rows | 2.46% |
+| 6 verifier rows | 2.14% |
+| 7 verifier rows | 1.98% |
+| 8 verifier rows | 2.06% |
+| All 84 fixtures | 2.39% |
+
+The specialization ran faster on 83 of 84 fixtures. All 1,935,360 routed and shared FP16 activation values matched bit for bit.
+
+A kernel-only follow-up packed the eight three-bit slot numbers into the upper bits of the route mask. The same 84 fixtures matched bit for bit, with a median GPU time reduction of 2.89% against runtime route expansion. This trial excludes the cost of packing the slot numbers and uses a separate fixture input. The serving planner passes the existing slot table to the count-specialized kernel.
+
+| Matched live coding run | Runtime route expansion | Count-specialized route expansion |
+|---|---:|---:|
+| Pooled wall decode tok/s | 170.96 | 171.46 |
+| Passing tok/s | 135.67 | 136.06 |
+| Held-out wall decode tok/s | 172.67 | 172.79 |
+| Executable checks passed | 31/36 | 31/36 |
+| Held-out executable checks passed | 9/12 | 9/12 |
+
+All 36 replies matched in text, token usage and finish reason. The median paired wall-clock speedup was 0.24%, with a 95% task-bootstrap interval from −0.05% to +0.40%. Each arm ran once per task.
+
+After the request-boundary restart, Pi returned the same passing 637-token answer to the cold 23,559-token interval-merging prompt. It decoded at 144.45 tok/s and processed 23,552 Engram rows and 2,886 draft-context rows on the Neural Engine. A subsequent streaming request returned `READY`.
 
 #### Reducing the number of routed experts during verification
 

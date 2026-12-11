@@ -10148,6 +10148,35 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                                           I * sizeof(Half)) == 0, "Q3 expert arithmetic changed with route multiplicity");
             }
 
+            static_assert(M == 4);
+            constexpr std::array<std::int32_t, M> sparse_slots{-1, 6, -1, 3};
+            const auto sparse = mem.elements<Half>(M * (TopK + 1u) * I);
+            auto* sparse_data = mapped<Half>(rt, sparse);
+            constexpr Half sentinel = -123.0f;
+            std::fill_n(sparse_data, M * (TopK + 1u) * I, sentinel);
+            std::ranges::copy(sparse_slots, mapped<std::int32_t>(rt, slots));
+            *mapped<std::uint32_t>(rt, all_routes) = (1u << 1u) | (1u << 3u);
+            {
+                Batch batch(rt, "Nonconsecutive Q3 expert routes");
+                gate_up(M, input, all_routes, sparse);
+                (void)batch.finish();
+            }
+            const auto* all_data = mapped<const Half>(rt, all);
+            for (std::uint32_t m = 0; m < M; ++m) {
+                for (std::uint32_t slot = 0; slot < TopK; ++slot) {
+                    const auto* output = sparse_data + (m * (TopK + 1u) + slot) * I;
+                    if (std::int32_t(slot) == sparse_slots[m]) {
+                        const auto* expected = all_data + m * (TopK + 1u) * I;
+                        check.require(std::memcmp(output, expected, I * sizeof(Half)) == 0,
+                                      "Q3 sparse route returned the wrong activation");
+                    } else {
+                        const auto range = std::span(output, I);
+                        check.require(std::ranges::all_of(range, [](Half x) { return x == sentinel; }),
+                                      "Q3 sparse route wrote an unassigned slot");
+                    }
+                }
+            }
+
             std::vector<float> rlogits_ref(M * ne);
             cpu_ref::matmul2d(x_ref, r_w.ref, rlogits_ref, M, ne, H, H, H, ne, false, true);
             std::vector<float> y_all(M * H);

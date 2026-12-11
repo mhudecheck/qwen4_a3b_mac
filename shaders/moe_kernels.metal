@@ -2949,11 +2949,21 @@ inline void q3_dot_batch_2row(BatchX x, device const uchar* w0, device const uch
 
 template <uint Cnt>
 inline void moe_gu_q3_routed_dedup_batch(constant MoEParams& p, device const float* hidden,
-                                         uint expert, thread const uint toks[8], thread const int slots_m[8],
+                                         uint expert, uint mask, device const int* slot_map,
                                          device const uchar* experts_gate_up_q3_g64,
                                          device half* inter_out,
                                          uint col0, uint col1, uint stride, bool interleaved, uint lane) {
     const uint h = p.hidden_size, mid = p.intermediate_size;
+    uint toks[moe_max_batch] = {};
+    int slots_m[Cnt];
+    // Compile route expansion with the same count as the dot products.
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < Cnt; ++i) {
+        const uint token = ctz(mask);
+        toks[i] = token;
+        slots_m[i] = slot_map[token];
+        mask &= mask - 1u;
+    }
     const ulong tok_stride = (ulong(p.top_k) + 1ul) * stride;
     if (col0 >= mid) {
         if (lane == 0) {
@@ -3696,34 +3706,25 @@ kernel void moe_q3_gate_up_dedup_kernel(constant MoEParams& p [[buffer(0)]],
     const uint mask = unique_token_mask[u];
     if (expert >= p.num_experts || mask == 0u) return;
 
-    uint toks[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    int slots_m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint cnt = 0u;
-    uint tmp = mask;
-    while (tmp != 0u && cnt < moe_max_batch) {
-        const uint m = ctz(tmp);
-        toks[cnt] = m;
-        slots_m[cnt] = unique_slot_map[u * p.rows + m];
-        ++cnt;
-        tmp &= (tmp - 1u);
-    }
+    device const int* slots = unique_slot_map + u * p.rows;
+    const uint cnt = popcount(mask);
     const bool interleaved = (p.reserved & moe_flag_interleaved_gate_up) != 0u;
     switch (cnt) {
-        case 1u: moe_gu_q3_routed_dedup_batch<1>(p, hidden, expert, toks, slots_m, experts_gate_up_q3_g64,
+        case 1u: moe_gu_q3_routed_dedup_batch<1>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 2u: moe_gu_q3_routed_dedup_batch<2>(p, hidden, expert, toks, slots_m, experts_gate_up_q3_g64,
+        case 2u: moe_gu_q3_routed_dedup_batch<2>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 3u: moe_gu_q3_routed_dedup_batch<3>(p, hidden, expert, toks, slots_m, experts_gate_up_q3_g64,
+        case 3u: moe_gu_q3_routed_dedup_batch<3>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 4u: moe_gu_q3_routed_dedup_batch<4>(p, hidden, expert, toks, slots_m, experts_gate_up_q3_g64,
+        case 4u: moe_gu_q3_routed_dedup_batch<4>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 5u: moe_gu_q3_routed_dedup_batch<5>(p, hidden, expert, toks, slots_m, experts_gate_up_q3_g64,
+        case 5u: moe_gu_q3_routed_dedup_batch<5>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 6u: moe_gu_q3_routed_dedup_batch<6>(p, hidden, expert, toks, slots_m, experts_gate_up_q3_g64,
+        case 6u: moe_gu_q3_routed_dedup_batch<6>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 7u: moe_gu_q3_routed_dedup_batch<7>(p, hidden, expert, toks, slots_m, experts_gate_up_q3_g64,
+        case 7u: moe_gu_q3_routed_dedup_batch<7>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        default: moe_gu_q3_routed_dedup_batch<8>(p, hidden, expert, toks, slots_m, experts_gate_up_q3_g64,
+        default: moe_gu_q3_routed_dedup_batch<8>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
     }
 }

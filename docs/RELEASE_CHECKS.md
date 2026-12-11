@@ -8,7 +8,7 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 |---|---|
 | Native Metal verification | Seeds 0 and 1 passed 97/97, including bit-for-bit Q4 attention, paired Q3 expert output and DeltaNet sibling state and output. Seed 2 reproduced the previous release's penalized top-k ID mismatch at row 2, rank 45. The DeltaNet fork check passed on all three seeds. |
 | Python unit tests | 38 passed and two NumPy-dependent tests skipped in the default environment. |
-| Native fresh coding | 31/36 passed, including 9/12 held-out tasks. The paired Q3 expert run reached 170.83 pooled decode tok/s and 135.57 passing tok/s. |
+| Native fresh coding | 31/36 passed, including 9/12 held-out tasks. The count-specialized Q3 gate/up route expansion reached 171.46 pooled decode tok/s and 136.06 passing tok/s. All 36 replies matched the control. |
 | Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
 | Native reasoning guard and retry | Guard unit test and Pi streaming smoke passed. Live retry preserved the requested integer, JSON, SQL and tool call in the successful cases. The tool call needed a larger output cap in this test. |
 | Two-pass longer drafts | The native shadow worker matched all 36 production responses. Proposal acceptance and the timing replay favored the seven-proposal production path. |
