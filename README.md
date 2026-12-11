@@ -12,13 +12,19 @@ By default, draft acceptance uses the canonical single-token target (`verifier=g
 
 Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4 KV and a configured capacity of 262,144 tokens. Decode rates exclude prefill and include drafting, verification and rollback. [Pi coding profile](#kitani-qwen4-35b-a3b-uncensored)
 
-| Workload | Previous verifier | Packed DeltaNet verifier | Executable checks |
-|---|---:|---:|---:|
-| 36 fresh-coding tasks in Python, JavaScript and SQLite | 180.50 tok/s | **182.41 tok/s** | 31/36 passed in both runs |
-| Passing output across all 36 tasks, including time spent on failed checks | 143.25 tok/s | **144.75 tok/s** | 31/36 passed in both runs |
-| 12 held-out tasks in the same suite | 178.01 tok/s | **180.34 tok/s** | 9/12 passed in both runs |
+| Native Pi run | 36 fresh-coding tasks, wall tok/s | Passing tok/s | Held-out wall tok/s | Executable checks |
+|---|---:|---:|---:|---:|
+| Packed DeltaNet, earlier peak | 182.41 | 144.75 | 180.34 | 31/36 |
+| QSA comparison, row-major control | 177.86 | 141.15 | 175.12 | 31/36 |
+| QSA comparison, packed projection | 179.78 | 142.67 | 176.74 | 31/36 |
+| Packed QSA and tiled Neural Engine transfers at `b6dd040` | 171.71 | 136.27 | 170.37 | 31/36 |
+| DFlash2 selector comparison, mapped rows | 176.68 | 140.21 | 173.11 | 31/36 |
+| DFlash2 selector comparison, cached rows | 179.05 | 142.09 | 176.71 | 31/36 |
+| **Deployed worker at `ef61979`** | **173.94** | **138.03** | **174.55** | **31/36** |
 
-Each task ran once per profile. All 36 responses matched in text, token usage and finish reason. After the request-boundary restart, the cold 23,559-token request returned the same passing 637-token reply at 149.34 decode tok/s, with both Neural Engine projections active. The native suite passed 97 checks each on seeds 0 and 1. [Paired benchmark and cold check](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
+Packing QSA inputs raised wall throughput by 1.08% in its paired comparison. Caching selector rows raised it by 1.34% in a separate paired comparison. Both preserved all 36 replies. The deployed worker and earlier peak were measured in separate sessions. Passing throughput counts tokens in passing replies over all decode time. All runs passed the same 9 of 12 held-out checks. [Selector results](docs/BENCHMARKS.md#caching-dflash2-selector-rows) · [QSA results](docs/BENCHMARKS.md#packing-qsa-projection-activations) · [DeltaNet results](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands)
+
+The deployed worker passed the cold 23,559-token coding check at 145.81 decode tok/s with both Neural Engine projections active. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The native suite passed 97 checks each on seeds 0 and 1. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
 
 ### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 

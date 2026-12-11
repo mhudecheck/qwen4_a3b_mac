@@ -118,6 +118,17 @@ The paired benchmark used the Kitani Engram and coding-fitted DFlash2 packages. 
 
 Full 32-row calls took 25.09% less time for draft context and 9.70% less for Engram. On the Pi profile the Engram path handles long prefill chunks. Draft-context projection overlaps the final target layers during decode, so the full call savings can exceed the change in request latency.
 
+The uninstrumented worker at `b6dd040` returned the same 36 replies as the earlier DeltaNet control, including token usage, finish reasons and the same 31 passes. It decoded 8,415 tokens in 49.01 seconds, with 12,837 draft-context rows on the Neural Engine. The 23,559-token cold check returned the same 637-token passing reply at 141.22 tok/s. The two Neural Engine paths processed 23,552 Engram and 2,840 draft-context rows. Streaming passed after the restart.
+
+| Fresh coding on the deployed worker | All 36 tasks | Held-out 12 tasks |
+|---|---:|---:|
+| Wall decode tok/s | 171.71 | 170.37 |
+| GPU decode tok/s | 191.89 | 189.64 |
+| Passing tok/s | 136.27 | 119.49 |
+| Executable checks | 31/36 | 9/12 |
+
+In this run the difference between total wall and GPU decode time was 5.15 seconds, up from 2.58 seconds in the earlier 182.41 tok/s run. A paired diagnostic tested a user-initiated scheduling override for the request thread. Pooled wall throughput moved from 177.36 to 177.88 tok/s while held-out throughput moved from 174.69 to 174.66. In the control, target GPU work took 38.98 seconds across 1,973 cycles and CPU candidate selection took 0.87 seconds. The deployed worker uses the existing scheduling policy.
+
 #### A contiguous five-layer draft on the Neural Engine
 
 A Core ML prototype combined all five DFlash2 layers and the selector projection in one prediction. It used eight draft rows, the original Q4 checkpoint weights expanded to FP16, and up to 128 cached context positions. The test replayed 108 native captures from 36 synthetic coding tasks, using the actual embeddings and FP32 Metal KV cache cast to FP16 at the input. All 36 responses from the capture worker matched the serving baseline. Core ML's CPU-plus-Neural Engine compute plan preferred the Neural Engine for all 46 convolutions, ten attention matrix multiplications, five masked softmax operations and the other arithmetic in the FP16 graph. [Inspecting a Core ML compute plan](https://developer.apple.com/documentation/coreml/analyzing-a-core-ml-model-s-performance-in-xcode)
@@ -661,6 +672,34 @@ The same activation transpose was slower on the routed expert gate/up projection
 All 36 replies matched in text, token usage and finish reason. Both test arms held the packed weights resident. The candidate used them on all 1,973 recorded verifier cycles. The paired wall-throughput change was +1.05%, with a task-bootstrap 95% interval of +0.56% to +1.50%.
 
 The request-boundary restart passed the cold 23,559-token check. The identical 637-token reply decoded at 149.34 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows.
+
+#### Caching DFlash2 selector rows
+
+Both greedy and sampled drafts reuse exact FP16 rows from the predecessor and successor codebooks. Two direct-mapped CPU caches store 4,096 and 16,384 rows respectively. Each slot holds the full token ID and 256 coefficients, for about 10.08 MiB total. A collision replaces the slot from the mapped checkpoint. Reloading the draft replaces both caches. The native fixture forces collisions and checks scores and token IDs against uncached selection.
+
+The paired test used the same Kitani weights, fitted Q4 draft, packed QSA and tiled Neural Engine paths in both arms. Each task ran twice with alternating order, temperature zero, reasoning disabled and a 768-token limit. The only switch was whether the selector reused rows. The 36 replies matched in text, token usage, finish reason and pass status. Both arms recorded the same position, width and accepted count across 1,973 cycles.
+
+| Paired 36-task live run | Mapped selector rows | Cached selector rows |
+|---|---:|---:|
+| Pooled wall decode tok/s | 176.68 | 179.05 |
+| Pooled GPU decode tok/s | 192.75 | 192.85 |
+| Passing tok/s | 140.21 | 142.09 |
+| Held-out wall decode tok/s | 173.11 | 176.71 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+Decoding 8,415 tokens took 47.63 seconds with mapped rows and 47.00 seconds with cached rows. Pooled throughput rose **1.34%**. Resampling paired tasks 10,000 times gave a 95% interval of +0.43% to +2.35%. The cache served 12,147 of 13,811 predecessor lookups (87.95%) and 207,895 of 220,976 successor lookups (94.08%). Time between returning from the GPU draft and finishing candidate selection fell from 1.272 to 0.774 seconds, a 39.16% reduction. Target GPU execution alone took 38.95 seconds in the cached arm.
+
+The deployed worker at `ef61979` then ran all 36 tasks without diagnostic instrumentation. It produced the same 8,415 tokens in 48.38 seconds and used the Neural Engine for 12,837 draft-context rows. All replies also matched the earlier 182.41 tok/s DeltaNet run. The [per-task table](reference/selector-ef61979.csv) contains native wall decode times in milliseconds, GPU rates and SHA-256 hashes of the shared UTF-8 replies. For each run, divide total decoded tokens by total decode seconds. Passing throughput excludes failed tokens from the numerator and retains all decode seconds.
+
+| Deployed worker | All 36 tasks | Held-out 12 tasks |
+|---|---:|---:|
+| Wall decode tok/s | 173.94 | 174.55 |
+| GPU decode tok/s | 191.76 | 189.69 |
+| Passing tok/s | 138.03 | 122.43 |
+| Executable checks | 31/36 | 9/12 |
+
+After the request-boundary restart, the cold 23,559-token check returned the identical passing 637-token reply at 145.81 decode tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows. Pi streaming passed.
 
 #### Single-pass verification of longer drafts
 

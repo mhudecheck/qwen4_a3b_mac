@@ -6,8 +6,8 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 | Check | Result |
 |---|---|
-| Native Metal verification | Seeds 0 and 1 passed 97/97, including bit-for-bit Q4 attention, paired Q3 expert output and DeltaNet sibling state and output. Seed 2 reproduced the previous release's penalized top-k ID mismatch at row 2, rank 45. The DeltaNet fork check passed on all three seeds. |
-| Python unit tests | 38 passed and two NumPy-dependent tests skipped in the default environment. |
+| Native Metal verification | Seeds 0, 1 and 3 passed 97/97, including bit-for-bit Q4 attention, paired Q3 expert output and DeltaNet sibling state and output. Seed 2 passed 96/97 and reproduced the previous release's penalized top-k ID mismatch. [Seed 2 diagnostic](#seed-2-penalized-top-k) |
+| Python unit tests | 40/40 passed with Python 3.12 and NumPy 2.5.3. The default interpreter passed 38 and skipped both NumPy-dependent Kitani tests. |
 | Native fresh coding | The paired cutoff comparison reached 177.88 pooled decode tok/s and 141.16 passing tok/s at 0.45, versus 176.65 and 140.19 at 0.40. All 36 replies matched exactly, and the same 31 passed, including nine held-out tasks. |
 | Cold coding from 3,431 to 23,559 input tokens | All six checks passed. Pooled decode reached 144.75 tok/s. |
 | Native reasoning guard and retry | Guard unit test and Pi streaming smoke passed. Live retry preserved the requested integer, JSON, SQL and tool call in the successful cases. The tool call needed a larger output cap in this test. |
@@ -27,8 +27,23 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 | Packed DeltaNet verifier after restart | The cold 23,559-token request returned the identical passing reply at 149.34 tok/s with both Neural Engine projections. |
 | Packed QSA verifier projection | All 21 isolated fixtures matched bit for bit, with a 22.99% median GPU time reduction. The paired live rates were 177.86 and 179.78 tok/s. All 36 replies matched, including the same 31 passes. |
 | Packed QSA after restart | The cold 23,559-token request returned the same passing reply at 150.95 tok/s with both Neural Engine projections. Streaming passed. |
+| Tiled Neural Engine transfers | All 32 draft and 35 Engram widths matched the original outputs bit for bit. Both checkpoint-specific tests passed, including all partial draft tiles, compact and padded Engram, weight binding and Neural Engine placement. |
+| Combined release `b6dd040` | Seeds 0 and 1 passed 97/97. The native Pi worker matched all 36 coding replies with 31 passing checks at 171.71 wall decode tok/s. Cold coding passed at 141.22 tok/s with both Neural Engine paths. Streaming passed. |
+| DFlash2 selector cache | Collision, replacement and direct-score comparisons passed. The paired coding rates were 176.68 and 179.05 tok/s, with matching text, usage, finish reasons and pass results on all 36 tasks. |
+| Deployed release `ef61979` | Seeds 0 and 1 passed 97/97. The worker decoded at 173.94 tok/s with 31/36 checks passing, including 9/12 held out. All replies matched the earlier DeltaNet peak. The cold 23,559-token check passed at 145.81 tok/s with both Neural Engine paths. Pi streaming passed. |
 
-The [updated benchmark tables](BENCHMARKS.md#integrated-server-validation) report the per-task timing, reasoning retry and draft experiments.
+The benchmark tables cover [DFlash2 selection](BENCHMARKS.md#caching-dflash2-selector-rows), [Neural Engine transfers](BENCHMARKS.md#tiled-neural-engine-transfers), [QSA verification](BENCHMARKS.md#packing-qsa-projection-activations) and [reasoning retries](BENCHMARKS.md#integrated-server-validation). The [per-task table](reference/selector-ef61979.csv) includes the paired measurements and the deployed run.
+
+### Seed 2 penalized top-k
+
+`./build/qwen4_m5 verify --seed 2` on `ef61979` failed one strict ID comparison. A separate diagnostic build logged the FP32 reference and Metal scores for the eight-row, top-64 fixture. On row 2 the same two IDs swapped order at zero-based positions 45 and 46.
+
+| Token ID | CPU reference score | GPU score | CPU index | GPU index |
+|---|---:|---:|---:|---:|
+| 376 | 0.1052491143 | 0.1052490771 | 45 | 46 |
+| 3428 | 0.1052490398 | 0.1052490994 | 46 | 45 |
+
+The reference separated these scores by about 7.45 × 10⁻⁸. The GPU reversed their order by about 2.23 × 10⁻⁸. This pair sits below the default top-20 cutoff. The fixture remains a failure under the existing exact ordering check. Greedy coding results alone cannot establish parity for wider sampled distributions.
 
 ## Earlier M5 Pro qualification
 
