@@ -1127,6 +1127,36 @@ The cold 23,559-token interval-merging request completed at 1,007.4 prefill tok/
 
 A second experiment screened vocabulary rows using the high three bits from each Q4 code. It evaluated the approximate winner with the original Q4 weights, then used conservative group bounds to decide which other rows could beat it. On 158 held-out activations, the approximate winner alone agreed with the Q4 winner 153 times. Group bounds retained a median of eight exact candidates per activation and retained the Q4 winner on every replayed activation. The full Metal pipeline matched the native winner on all 87 GPU-tested rows. At six verifier rows, it took a median 2.99 ms with the original Q4 rescoring pass. At eight rows it took 3.15 ms. The serving engine keeps the direct Q4 projection.
 
+#### Packing full-vocabulary verifier activations
+
+The native verifier transposes its FP32 head input into contiguous SIMD loads. The kernel projects two vocabulary rows per SIMD group and merges all live verifier rows after one threadgroup synchronization. The packed input reuses scratch from the completed attention and hyperconnection stages. Weight storage, dequantization, accumulation order within each output score, and NaN handling are preserved.
+
+| Live verifier rows | Prior GPU ms | Packed GPU ms |
+|---:|---:|---:|
+| 2 | 1.327 | 1.075 |
+| 4 | 2.132 | 1.381 |
+| 5 | 2.220 | 1.698 |
+| 6 | 2.220 | 1.573 |
+| 7 | 2.220 | 1.768 |
+| 8 | 2.220 | 1.970 |
+
+The timings include projection and merge, and the packed timing includes the transpose. For widths five through seven, the prior column uses the isolated eight-row median, which reflects the padding used by the previous server. All 87 rows from 15 recorded activation batches selected the same tokens and nonfinite flags. The native regression also checked bit-identical winning scores, an odd vocabulary size and per-token NaN isolation at widths two through eight.
+
+A separate Metal 4 matrix-accelerator experiment repacked the Q4 codes for native INT4 tensor views and applied the original per-block affine values after each 64-element reduction. It matched the 87 recorded winners. The eight-row median was 11.376 ms versus 2.233 ms for the paired scalar control, including conversion and merge. The serving engine uses the packed FP32 scalar projection.
+
+| Paired 36-task live run | Serving vocabulary projection | Packed vocabulary projection |
+|---|---:|---:|
+| Pooled wall decode tok/s | 177.68 | 180.84 |
+| Pooled GPU decode tok/s | 187.57 | 190.80 |
+| Passing tok/s | 141.00 | 143.51 |
+| Held-out wall decode tok/s | 175.37 | 178.71 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+All 36 replies matched in text, token usage and finish reason. The packed projection ran on all 1,973 recorded verifier cycles. The paired wall-throughput change was +1.78%, with a task-bootstrap 95% interval of +1.47% to +2.07%.
+
+The request-boundary restart passed the cold 23,559-token check. The identical 637-token reply decoded at 146.39 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows.
+
 ### MoE arithmetic across verifier widths
 
 A native diagnostic replayed 27 fixed token prefixes from five synthetic coding tasks. At each prefix the verifier consumed the same first two tokens at widths two, four, six and eight. Repeating width two after the other trials produced bit-identical stage captures for both rows. The 54 first-two-row next-token predictions agreed across the tested variants. The first FP32 difference between scalar widths two and eight appeared at layer-zero MoE in 49 of 54 comparisons. Recomputing router scores from the captured inputs showed a different top-eight expert set later in the network for 23 of the 54 rows. At width eight, toggling the matrix DeltaNet projection changed layer-zero attention. Toggling the partitioned MPP QSA path first changed the attention output at layer three on the prefixes where that path was eligible.

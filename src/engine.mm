@@ -122,6 +122,8 @@ constexpr auto linear_q4_half_inject_sq_batch = "linear_q4_g64_half_hc_inject_sq
 constexpr auto linear_q4_inject_sq_batch = "linear_q4_g64_hc_inject_sq_batch_kernel"sv;
 constexpr auto hc_q4_down_fused_batch = "hc_mix_down_fused_q4_g64_batch_kernel"sv;
 constexpr auto hc_q4_up_repacked_batch = "hc_mix_up_repacked_q4_g64_batch_kernel"sv;
+constexpr auto lm_head_pack_input = "lm_head_pack_input_kernel"sv;
+constexpr auto lm_q4_g64_argmax_packed = "lm_head_q4_g64_argmax_packed_kernel"sv;
 constexpr auto lm_q4_g64_argmax_batch = "lm_head_q4_g64_argmax_batch_kernel"sv;
 constexpr auto logits_argmax_stripes = "logits_argmax_stripes_kernel"sv;
 constexpr auto argmax2_safe_batch = "argmax_stage2_safe_batch_kernel"sv;
@@ -217,7 +219,7 @@ constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2_screen
     qsa_qkv_idx_proj, qsa_norm_rope_fused, qsa_idx_score_decode, qsa_idx_topk_fast,
     qsa_sparse_flash, qsa_sparse_combine, ple_fp32,
     linear_q4_batch, linear_q4_half_inject_batch, linear_q4_half_inject_sq_batch, linear_q4_inject_sq_batch,
-    hc_pack_streams, hc_q4_down_fused_batch, hc_q4_up_repacked_batch, lm_q4_g64_argmax_batch, argmax2_safe_batch, logits_argmax_stripes,
+    hc_pack_streams, hc_q4_down_fused_batch, hc_q4_up_repacked_batch, lm_q4_g64_argmax_batch, lm_head_pack_input, lm_q4_g64_argmax_packed, argmax2_safe_batch, logits_argmax_stripes,
     lm_q4_g64_shortlist_argmax, mtp_pre_fc_norm, mtp_fc_proj_sq,
     moe_router_proj_batch, moe_dedup_plan, moe_q4_gu_dedup, moe_q4_dr_dedup,
     dn_in_proj_conv_batch, dn_conv_rollback, dn_regtiled_verify, dn_regtiled_commit, dn_verify_rows, dn_commit_rows,
@@ -3723,12 +3725,17 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
                {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan,
                 plan.topk_out_vals, plan.topk_out_ids, plan.topk_out_has_nan}, false);
     } else {
-        // On M5 the eight-row specialization projects five to seven rows faster.
-        // The verifier scratch has capacity for all eight and the merge reads only live rows.
-        const auto projection_rows = pipes.has_mpp && M >= 5u ? max_spec_m : M;
-        launch(rt, pipes.get<lm_q4_g64_argmax_batch>(), LmHeadParams{projection_rows, H, V, 0}, {SpecVerifyPlan::lm_groups},
-               tg256, groups, {plan.mixed, model_cache.lm_head.slice, plan.lm_partial_vals,
-                               plan.lm_partial_idxs, plan.lm_partial_has_nan});
+        const LmHeadParams hp{M, H, V, 0};
+        if (pipes.has_mpp) {
+            // Attention and packed HC scratch are both dead after the final HC mix.
+            const auto packed = sub_slice(plan.qsa_partial_o, 0, std::uint64_t{M} * H * sizeof(float));
+            launch(rt, pipes.get<lm_head_pack_input>(), hp, {H / 4u, M}, tg256, threads, {plan.mixed, packed});
+            launch(rt, pipes.get<lm_q4_g64_argmax_packed>(), hp, {SpecVerifyPlan::lm_groups}, tg256, groups,
+                   {packed, model_cache.lm_head.slice, plan.lm_partial_vals, plan.lm_partial_idxs, plan.lm_partial_has_nan});
+        } else {
+            launch(rt, pipes.get<lm_q4_g64_argmax_batch>(), hp, {SpecVerifyPlan::lm_groups}, tg256, groups,
+                   {plan.mixed, model_cache.lm_head.slice, plan.lm_partial_vals, plan.lm_partial_idxs, plan.lm_partial_has_nan});
+        }
         launch(rt, pipes.get<argmax2_safe_batch>(), SpecVerifyPlan::lm_groups, {M}, tg256, groups,
                {plan.lm_partial_vals, plan.lm_partial_idxs, plan.lm_partial_has_nan, plan.argmax_out}, false);
     }
@@ -8928,7 +8935,7 @@ void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                       "batched LM head per-token NaN isolation failed");
     });
 
-    vr.test("Eight-row vocabulary projection preserves verifier rows", [&](Comparison& check) {
+    vr.test("Vocabulary projection layouts preserve verifier rows", [&](Comparison& check) {
         Arena mem(rt);
         constexpr std::uint32_t vocab = 3007, groups_n = 64;
         Random projection_rng{6843};
@@ -8960,6 +8967,43 @@ void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                               std::equal(ref_ids.begin(), ref_ids.end(), i) &&
                               std::equal(ref_flags.begin(), ref_flags.end(), f),
                           "padded vocabulary projection changed a live verifier row");
+        }
+
+        const auto packed = mem.elements(max_spec_m * H);
+        const auto token = mem.elements<std::uint32_t>(max_spec_m * 2u);
+        std::ranges::copy(hidden, mapped<float>(rt, input));
+        mapped<float>(rt, input)[H + 13u] = std::numeric_limits<float>::quiet_NaN();
+        for (auto rows : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
+            const LmHeadParams hp{rows, H, vocab, 0};
+            const auto winner_values = [&] {
+                const auto* values = mapped<const float>(rt, vals);
+                std::vector<float> best(rows);
+                for (std::uint32_t m = 0; m < rows; ++m)
+                    best[m] = *std::max_element(values + m * groups_n, values + (m + 1u) * groups_n);
+                return best;
+            };
+            const auto run = [&](bool packed_input) {
+                Batch batch(rt, "Vocabulary projection layout parity");
+                if (packed_input) {
+                    launch(rt, pipes.get<lm_head_pack_input>(), hp, {H / 4u, rows}, tg256, threads, {input, packed});
+                    launch(rt, pipes.get<lm_q4_g64_argmax_packed>(), hp, {groups_n}, tg256, groups,
+                           {packed, weights.buffer, vals, ids, flags});
+                } else {
+                    launch(rt, pipes.get<lm_q4_g64_argmax_batch>(), hp, {groups_n}, tg256, groups,
+                           {input, weights.buffer, vals, ids, flags});
+                }
+                launch(rt, pipes.get<argmax2_safe_batch>(), groups_n, {rows}, tg256, groups, {vals, ids, flags, token}, false);
+                (void)batch.finish();
+            };
+            run(false);
+            const auto* ids = mapped<const std::uint32_t>(rt, token);
+            const std::vector<std::uint32_t> reference(ids, ids + rows * 2u);
+            const auto scores = winner_values();
+            run(true);
+            const auto actual = winner_values();
+            check.require(std::memcmp(scores.data(), actual.data(), rows * sizeof(float)) == 0 &&
+                              std::equal(reference.begin(), reference.end(), ids),
+                          "packing the vocabulary projection changed a winning score or token");
         }
     });
 

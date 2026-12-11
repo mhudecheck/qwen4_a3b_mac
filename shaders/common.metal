@@ -468,6 +468,16 @@ inline void q4_decode_word_f16(uint packed, half scale, half bias8,
     w1 = half4(q04.y, q15.y, q26.y, q37.y);
 }
 
+struct BatchPackedHeadIn {
+    device const float4* data;
+    uint rows;
+};
+
+inline float4 q4_batch_input4(BatchPackedHeadIn x, uint m, uint j) {
+    const uint plane = (j / 256u) * 8u + (j & 7u);
+    return x.data[(plane * x.rows + m) * 32u + ((j / 8u) & 31u)];
+}
+
 inline float q4_fma_dot4_h(float4 a, half4 b, float acc) {
     acc = fma(a.x, float(b.x), acc);
     acc = fma(a.y, float(b.y), acc);
@@ -2335,7 +2345,7 @@ inline void hc_mix_up_repacked_batch_chunk_fast(constant HyperConnParams& p,
     }
 }
 
-template <uint M>
+template <uint M, bool Packed>
 inline void lm_head_q4_g64_argmax_batch_chunk(constant LmHeadParams& p,
                                               device const float* hidden,
                                               device const uchar* lm_head_q4_g64,
@@ -2351,9 +2361,13 @@ inline void lm_head_q4_g64_argmax_batch_chunk(constant LmHeadParams& p,
     device const float* x_base = hidden + (ulong(p.first_row) + base_row) * k;
     const bool x_aligned = ((reinterpret_cast<ulong>(x_base) | ulong(k * 4u)) & 15ul) == 0ul;
     const bool w_aligned = ((ulong(stride) | reinterpret_cast<ulong>(lm_head_q4_g64)) & 15ul) == 0ul;
-    const bool fast_aligned = k >= 1024u && x_aligned && w_aligned;
+    constexpr uint outputs = Packed ? 2u : 4u;
+    const bool fast_aligned = Packed || (k >= 1024u && x_aligned && w_aligned);
 
-    const BatchAlignedFloatIn ax{reinterpret_cast<device const float4*>(x_base), k / 4u};
+    const auto ax = [&]() {
+        if constexpr (Packed) return BatchPackedHeadIn{reinterpret_cast<device const float4*>(hidden), M};
+        else return BatchAlignedFloatIn{reinterpret_cast<device const float4*>(x_base), k / 4u};
+    }();
     const BatchUnalignedFloatIn ux{x_base, k};
 
     // Lane m (0 <= m < M) owns token m's running ArgmaxPair + NaN flag (3 regs total vs 11 regs at M=5!).
@@ -2361,30 +2375,31 @@ inline void lm_head_q4_g64_argmax_batch_chunk(constant LmHeadParams& p,
     uint my_nan = 0u;
 
     {
-        const uint tile_rows = simd_count * 4u;
+        const uint tile_rows = simd_count * outputs;
         const uint num_tiles = vocab == 0 ? 0u : (vocab + tile_rows - 1u) / tile_rows;
         const uint t_begin = uint((ulong(group_x) * num_tiles) / grid_x);
         const uint t_end = uint((ulong(group_x + 1u) * num_tiles) / grid_x);
 
         for (uint t = t_begin; t < t_end; ++t) {
-            const uint col0 = t * tile_rows + sg * 4u;
+            const uint col0 = t * tile_rows + sg * outputs;
             if (col0 >= vocab) break;
-            if (fast_aligned && col0 + 4u <= vocab) {
+            if (fast_aligned && col0 + outputs <= vocab) {
                 device const uchar* w0 = lm_head_q4_g64 + ulong(col0) * stride;
-                float v0[M], v1[M], v2[M], v3[M];
-                q4_dot_batch_4row_h<64, M>(ax, w0, stride, k, lane, v0, v1, v2, v3);
+                float values[outputs][M];
+                if constexpr (Packed)
+                    q4_dot_batch_2row<64, M, 1>(ax, w0, w0 + stride, k, lane, values[0], values[1]);
+                else
+                    q4_dot_batch_4row_h<64, M>(ax, w0, stride, k, lane, values[0], values[1], values[2], values[3]);
                 if (lane < M) {
-                    const float r0 = q4_pick_m<M>(v0, lane);
-                    const float r1 = q4_pick_m<M>(v1, lane);
-                    const float r2 = q4_pick_m<M>(v2, lane);
-                    const float r3 = q4_pick_m<M>(v3, lane);
-                    if (is_nonfinite_bits(r0)) my_nan = 1u; else my_best = argmax_best(my_best, {r0, col0 + 0u});
-                    if (is_nonfinite_bits(r1)) my_nan = 1u; else my_best = argmax_best(my_best, {r1, col0 + 1u});
-                    if (is_nonfinite_bits(r2)) my_nan = 1u; else my_best = argmax_best(my_best, {r2, col0 + 2u});
-                    if (is_nonfinite_bits(r3)) my_nan = 1u; else my_best = argmax_best(my_best, {r3, col0 + 3u});
+                    #pragma clang loop unroll(full)
+                    for (uint d = 0; d < outputs; ++d) {
+                        const float score = q4_pick_m<M>(values[d], lane);
+                        if (is_nonfinite_bits(score)) my_nan = 1u;
+                        else my_best = argmax_best(my_best, {score, col0 + d});
+                    }
                 }
             } else {
-                for (uint d = 0; d < 4u && col0 + d < vocab; ++d) {
+                for (uint d = 0; d < outputs && col0 + d < vocab; ++d) {
                     float v[M];
                     device const uchar* w = lm_head_q4_g64 + ulong(col0 + d) * stride;
                     if (fast_aligned) q4_dot_batch_1row<64, M, 32, 1, true>(ax, w, k, lane, v);
@@ -2399,33 +2414,59 @@ inline void lm_head_q4_g64_argmax_batch_chunk(constant LmHeadParams& p,
         }
     }
 
-    // Reuse a tiny 384 B TG scratch sequentially across M tokens (executed ONCE per persistent TG).
-    #pragma clang loop unroll(full)
-    for (uint m = 0; m < M; ++m) {
-        if (lane == m) {
-            scratch[sg] = my_best;
-            nan_scratch[sg] = my_nan;
+    if constexpr (Packed) {
+        // One SIMD merges each live row after all SIMDs publish their local winners.
+        if (lane < M) {
+            scratch[lane * 32u + sg] = my_best;
+            nan_scratch[lane * 32u + sg] = my_nan;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            ArgmaxPair gbest = {-INFINITY, ~0u};
-            uint gnan = 0u;
-            for (uint i = lane; i < simd_count; i += 32u) {
-                gbest = argmax_best(gbest, scratch[i]);
-                gnan |= nan_scratch[i];
+        for (uint m = sg; m < M; m += simd_count) {
+            ArgmaxPair best = {-INFINITY, ~0u};
+            uint bad = 0u;
+            if (lane < simd_count) {
+                best = scratch[m * 32u + lane];
+                bad = nan_scratch[m * 32u + lane];
             }
-            gbest = argmax_simd(gbest, 32u);
-            gnan = simd_or(gnan);
-            if (lane == 0) {
-                const ulong out_idx = ulong(base_row + m) * grid_x + group_x;
-                partial_vals[out_idx] = gbest.value;
-                partial_idxs[out_idx] = gbest.index;
-                partial_has_nan[out_idx] = gnan;
+            best = argmax_simd(best, 32u);
+            bad = simd_or(bad);
+            if (lane == 0u) {
+                const ulong idx = ulong(base_row + m) * grid_x + group_x;
+                partial_vals[idx] = best.value;
+                partial_idxs[idx] = best.index;
+                partial_has_nan[idx] = bad;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        // Reuse a tiny 384 B TG scratch sequentially across M tokens (executed ONCE per persistent TG).
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < M; ++m) {
+            if (lane == m) {
+                scratch[sg] = my_best;
+                nan_scratch[sg] = my_nan;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                ArgmaxPair gbest = {-INFINITY, ~0u};
+                uint gnan = 0u;
+                for (uint i = lane; i < simd_count; i += 32u) {
+                    gbest = argmax_best(gbest, scratch[i]);
+                    gnan |= nan_scratch[i];
+                }
+                gbest = argmax_simd(gbest, 32u);
+                gnan = simd_or(gnan);
+                if (lane == 0) {
+                    const ulong out_idx = ulong(base_row + m) * grid_x + group_x;
+                    partial_vals[out_idx] = gbest.value;
+                    partial_idxs[out_idx] = gbest.index;
+                    partial_has_nan[out_idx] = gnan;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
+
 } // namespace
 
 // Part C: Batched M=1..8 1x-weight-read Q4_G64 linear projection (2 output cols/SIMD).
@@ -2766,6 +2807,34 @@ kernel void hc_mix_up_repacked_q4_g64_batch_kernel(constant HyperConnParams& p [
 //   5: device uint* partial_has_nan       ([M, num_groups]; 0 or 1 per partition)
 // Grid: {num_groups} (1D persistent grid, recommended {512} or {1024})
 // Threadgroup: {256} (8 SIMDs/TG, recommended) or {128} (4 SIMDs/TG)
+template <bool Packed>
+inline void lm_head_q4_argmax_rows(constant LmHeadParams& p, device const float* hidden,
+                                   device const uchar* lm_head_q4_g64, device float* partial_vals,
+                                   device uint* partial_idxs, device uint* partial_has_nan,
+                                   threadgroup ArgmaxPair* scratch, threadgroup uint* nan_scratch,
+                                   uint group, uint grid, uint lane, uint sg, uint simd_count) {
+    for (uint m0 = 0; m0 < p.rows; m0 += 8u) {
+        const uint mc = min(8u, p.rows - m0);
+        switch (mc) {
+            case 1u: lm_head_q4_g64_argmax_batch_chunk<1, Packed>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
+                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
+            case 2u: lm_head_q4_g64_argmax_batch_chunk<2, Packed>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
+                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
+            case 3u: lm_head_q4_g64_argmax_batch_chunk<3, Packed>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
+                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
+            case 4u: lm_head_q4_g64_argmax_batch_chunk<4, Packed>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
+                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
+            case 5u: lm_head_q4_g64_argmax_batch_chunk<5, Packed>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
+                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
+            case 6u: lm_head_q4_g64_argmax_batch_chunk<6, Packed>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
+                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
+            case 7u: lm_head_q4_g64_argmax_batch_chunk<7, Packed>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
+                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
+            default: lm_head_q4_g64_argmax_batch_chunk<8, Packed>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
+                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
+        }
+    }
+}
 kernel void lm_head_q4_g64_argmax_batch_kernel(constant LmHeadParams& p [[buffer(0)]],
                                                device const float* hidden [[buffer(1)]],
                                                device const uchar* lm_head_q4_g64 [[buffer(2)]],
@@ -2782,27 +2851,37 @@ kernel void lm_head_q4_g64_argmax_batch_kernel(constant LmHeadParams& p [[buffer
 
     threadgroup ArgmaxPair scratch[32];
     threadgroup uint nan_scratch[32];
-    for (uint m0 = 0; m0 < p.rows; m0 += 8u) {
-        const uint mc = min(8u, p.rows - m0);
-        switch (mc) {
-            case 1u: lm_head_q4_g64_argmax_batch_chunk<1>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
-                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
-            case 2u: lm_head_q4_g64_argmax_batch_chunk<2>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
-                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
-            case 3u: lm_head_q4_g64_argmax_batch_chunk<3>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
-                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
-            case 4u: lm_head_q4_g64_argmax_batch_chunk<4>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
-                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
-            case 5u: lm_head_q4_g64_argmax_batch_chunk<5>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
-                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
-            case 6u: lm_head_q4_g64_argmax_batch_chunk<6>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
-                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
-            case 7u: lm_head_q4_g64_argmax_batch_chunk<7>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
-                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
-            default: lm_head_q4_g64_argmax_batch_chunk<8>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs,
-                partial_has_nan, scratch, nan_scratch, m0, group, grid, lane, sg, simd_count); break;
-        }
-    }
+    lm_head_q4_argmax_rows<false>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs, partial_has_nan,
+                                  scratch, nan_scratch, group, grid, lane, sg, simd_count);
+}
+
+kernel void lm_head_q4_g64_argmax_packed_kernel(constant LmHeadParams& p [[buffer(0)]],
+                                               device const float* hidden [[buffer(1)]],
+                                               device const uchar* lm_head_q4_g64 [[buffer(2)]],
+                                               device float* partial_vals [[buffer(3)]],
+                                               device uint* partial_idxs [[buffer(4)]],
+                                               device uint* partial_has_nan [[buffer(5)]],
+                                               uint group [[threadgroup_position_in_grid]],
+                                               uint grid [[threadgroups_per_grid]],
+                                               uint lane [[thread_index_in_simdgroup]],
+                                               uint sg [[simdgroup_index_in_threadgroup]],
+                                               uint simd_count [[simdgroups_per_threadgroup]]) {
+    const uint k = p.hidden_size;
+    if (p.rows == 0 || p.rows > 8u || k != 2048u) return;
+
+    threadgroup ArgmaxPair scratch[8 * 32];
+    threadgroup uint nan_scratch[8 * 32];
+    lm_head_q4_argmax_rows<true>(p, hidden, lm_head_q4_g64, partial_vals, partial_idxs, partial_has_nan,
+                                  scratch, nan_scratch, group, grid, lane, sg, simd_count);
+}
+
+// Transpose FP32 input vectors so the lanes of a SIMD group read contiguous memory.
+kernel void lm_head_pack_input_kernel(constant LmHeadParams& p [[buffer(0)]],
+    device const float4* source [[buffer(1)]], device float4* packed [[buffer(2)]],
+    uint2 t [[thread_position_in_grid]]) {
+    const uint j = t.x, r = t.y;
+    const uint plane = (j / 256u) * 8u + (j & 7u);
+    packed[(plane * p.rows + r) * 32u + ((j / 8u) & 31u)] = source[r * 512u + j];
 }
 
 // Part C: Batched NaN-Safe Stage-2 Argmax reduction (1 TG per token row m = 0..M-1).

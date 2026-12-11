@@ -21,6 +21,8 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 | Attention pairs at split boundaries | All 68 isolated crossing fixtures matched bit for bit. The paired full-suite rates were 177.73 and 177.92 tok/s with identical replies and the same 31 executable passes. The cold 23,559-token check passed at 146.88 tok/s with both Neural Engine projections. |
 | Specialized dense Q4 attention | All 126 isolated fixtures matched bit for bit. Median attention-plus-merge GPU time fell by 17.64%. The paired coding rates were 177.62 and 178.07 tok/s, with identical replies and the same 31 executable passes. |
 | Dense specialization after restart | The cold 23,559-token request returned the identical passing reply at 146.39 tok/s with both Neural Engine projections. |
+| Packed full-vocabulary verification | All 87 recorded activation rows preserved the winning token and nonfinite status. The paired coding rates were 177.68 and 180.84 tok/s, with identical replies and the same 31 executable passes. |
+| Packed vocabulary head after restart | The cold 23,559-token request returned the identical passing reply at 146.39 tok/s with both Neural Engine projections. |
 
 The [updated benchmark tables](BENCHMARKS.md#integrated-server-validation) report the per-task timing, reasoning retry and draft experiments.
 
