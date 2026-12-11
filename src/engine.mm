@@ -3124,7 +3124,9 @@ struct DFlash2Plan {
 
     Arena arena;
     BufferSlice target_proj{}, ane_context_kv{};
-    bool pending_context_projected = false; // Scratch derived from the current sequence's pending taps.
+    // Rows per K/V part in the pending ANE projection, including rejected rows.
+    // Zero invalidates this scratch on append or restore.
+    std::uint32_t pending_projected_rows = 0;
     BufferSlice h_buf{}, h_norm{}, h_conv{}, dyn_buf{};
     BufferSlice q_buf{}, k_ctx{}, v_ctx{}, k_noise_f32{}, v_noise_f32{}, k_noise{}, v_noise{};
     BufferSlice attn_out{}, attn_partial_o{}, attn_partial_ml{};
@@ -3922,12 +3924,16 @@ void encode_dflash2_prefill_kv_chunk(Metal4Runtime& rt, const PipelineCache& pip
 // The ANE emits raw K/V. Keep K normalization, absolute RoPE positions and ring layout
 // identical across backends by using the same Metal kernel as the all-Metal path.
 void encode_dflash2_projected_kv(Metal4Runtime& rt, const PipelineCache& pipes, const DFlash2Cache& df2,
-                                 const Sequence& seq, BufferSlice packed, std::uint32_t rows,
-                                 std::uint32_t pos, bool barrier_after) {
-    const auto part_bytes = std::uint64_t{rows} * AneDraftContext::kv_dim * sizeof(float);
+                                 const Sequence& seq, BufferSlice packed, std::uint32_t projected_rows,
+                                 std::uint32_t rows, std::uint32_t pos, bool barrier_after) {
+    if (rows > projected_rows || projected_rows > AneDraftContext::tile)
+        throw std::logic_error("invalid DFlash2 context projection length");
+    constexpr auto row_bytes = AneDraftContext::kv_dim * sizeof(float);
+    const auto pitch = projected_rows * row_bytes;
+    const auto live_bytes = rows * row_bytes;
     for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
-        const auto keys = sub_slice(packed, (2 * l) * part_bytes, part_bytes);
-        const auto values = sub_slice(packed, (2 * l + 1) * part_bytes, part_bytes);
+        const auto keys = sub_slice(packed, (2 * l) * pitch, live_bytes);
+        const auto values = sub_slice(packed, (2 * l + 1) * pitch, live_bytes);
         launch(rt, pipes.get<df2_kv_rope>(),
                DFlash2RopeCacheParams{rows, dflash2_num_kv_heads, dflash2_head_dim, pos,
                                      dflash2_sliding_window, 1u, 1e-6f, 1e7f},
@@ -4465,7 +4471,7 @@ struct Qwen4Engine::Impl {
     }
 
     void project_draft_context(BufferSlice taps, std::uint32_t rows) {
-        dflash2_plan->pending_context_projected = false;
+        dflash2_plan->pending_projected_rows = 0;
         dflash2_cache.ane_context->project(
             {mapped<const float>(rt, taps), std::size_t{rows} * dflash2_fc_in_dim}, rows,
             {mapped<float>(rt, dflash2_plan->ane_context_kv), std::size_t{rows} * AneDraftContext::parts * AneDraftContext::kv_dim});
@@ -4485,7 +4491,7 @@ struct Qwen4Engine::Impl {
                 project_draft_context(sub_slice(taps_src, off * pitch, rows * pitch), rows);
                 Batch batch(rt, "DFlash2 ANE context KV fill", ResidencyGroup::mtp);
                 encode_dflash2_projected_kv(rt, model_cache.pipes, dflash2_cache, s, dp.ane_context_kv,
-                                            rows, start_pos + off, false);
+                                            rows, rows, start_pos + off, false);
                 const auto timing = batch.finish();
                 if (total && timing.gpu_ms) *total += *timing.gpu_ms;
                 else total.reset();
@@ -4533,7 +4539,7 @@ struct Qwen4Engine::Impl {
 
     std::optional<double> append_dflash2_pending_taps(BufferSlice taps_src, std::uint32_t count) {
         if (!dflash2_cache.loaded || !sequence || count == 0u) return 0.0;
-        if (dflash2_plan) dflash2_plan->pending_context_projected = false;
+        if (dflash2_plan) dflash2_plan->pending_projected_rows = 0;
         auto& s = *sequence;
         std::optional<double> gpu_ms = 0.0;
         if (s.dflash2_pending_count + count > max_spec_m) {
@@ -5406,7 +5412,7 @@ std::size_t Qwen4Engine::restore_prefix_checkpoint(std::span<const TokenId> toke
 
 void Qwen4Engine::Impl::restore_state(const PrefixCheckpoint& cp) {
     auto& p = *this;
-    if (dflash2_plan) dflash2_plan->pending_context_projected = false;
+    if (dflash2_plan) dflash2_plan->pending_projected_rows = 0;
     auto& s = *p.sequence;
     // Replaying a different suffix may overwrite KV used by later snapshots.
     for (auto& other : p.prefix_checkpoints)
@@ -6637,12 +6643,13 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         s.valid = false;
         {
             const bool projected = use_ane_draft_context(C);
-            if (projected && !dp.pending_context_projected) project_draft_context(s.dflash2_pending_taps, C);
-            dp.pending_context_projected = false;
+            const auto projected_rows = dp.pending_projected_rows;
+            dp.pending_projected_rows = 0;
+            if (projected && !projected_rows) project_draft_context(s.dflash2_pending_taps, C);
             Batch draft_batch(rt, "Qwen4 DFlash2 Draft (5-layer + Top-16)", ResidencyGroup::mtp);
             if (projected)
                 encode_dflash2_projected_kv(rt, model_cache.pipes, dflash2_cache, s, dp.ane_context_kv,
-                                            C, ctx_start_pos, true);
+                                            projected_rows ? projected_rows : C, C, ctx_start_pos, true);
             encode_dflash2_draft_step(rt, model_cache, dflash2_cache, s, dp, s.dflash2_pending_taps,
                                       projected ? 0u : C, Llen, projected ? pos : ctx_start_pos, dp.shortlist_len, !do_sample);
             const auto dt = draft_batch.finish();
@@ -7023,15 +7030,10 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     }
     if (dflash2_cache.loaded) {
         const auto df2_gpu = append_dflash2_pending_taps(sp.dflash2_taps, committed);
-        if (early_context && committed < M) {
-            // Each output part keeps the committed prefix and drops the rejected rows.
-            constexpr auto stride = AneDraftContext::kv_dim;
-            auto* projected = mapped<float>(rt, dflash2_plan->ane_context_kv);
-            for (std::size_t part = 1; part < AneDraftContext::parts; ++part)
-                std::memmove(projected + part * committed * stride, projected + part * M * stride,
-                             committed * stride * sizeof(float));
-        }
-        if (early_context || overlap_context) dflash2_plan->pending_context_projected = true;
+        // Keep the original stride so Metal can read each committed prefix
+        // without moving the ten K/V parts on the CPU.
+        if (early_context || overlap_context)
+            dflash2_plan->pending_projected_rows = early_context ? M : committed;
         if (df2_gpu) verify_gpu_ms += *df2_gpu;
     }
     s.tokens.insert(s.tokens.end(), cand.begin(), cand.begin() + committed);
@@ -11586,6 +11588,43 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         check.require(dflash2_prefix_length(scores.data(), 4, 0.4f) == 1, "first proposal lost");
     });
 
+    vr.test("DFlash2 projected K/V skips rejected rows at ring wrap", [&](Comparison& check) {
+        Arena mem(rt);
+        Random fixture{162251};
+        DFlash2Cache df2{};
+        Sequence compact(rt), strided(rt);
+        constexpr auto dim = AneDraftContext::kv_dim;
+        constexpr auto ring = dflash2_sliding_window * dim;
+        constexpr auto columns = AneDraftContext::parts * dim;
+        constexpr auto pos = dflash2_sliding_window - 2;
+        for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+            df2.layers[l].k_norm = {half_random(mem, fixture, dflash2_head_dim, 0.08f, 1.0f).buffer, DType::FP16};
+            for (auto* seq : {&compact, &strided}) {
+                seq->dflash2_k_cache[l] = seq->mtp_arena.elements(ring, true);
+                seq->dflash2_v_cache[l] = seq->mtp_arena.elements(ring, true);
+            }
+        }
+        for (const auto [projected, kept] : {std::pair{2u, 1u}, {8u, 3u}, {8u, 7u}, {8u, 8u}, {32u, 32u}}) {
+            const auto values = floats(fixture, projected * columns, 0.25f);
+            const auto padded = upload(mem, values);
+            const auto dense = mem.elements(kept * columns);
+            for (std::uint32_t part = 0; part < AneDraftContext::parts; ++part)
+                std::copy_n(values.data() + part * projected * dim, kept * dim,
+                            mapped<float>(rt, dense) + part * kept * dim);
+            Batch batch(rt, "DFlash2 projection pitch parity", ResidencyGroup::mtp);
+            encode_dflash2_projected_kv(rt, pipes, df2, compact, dense, kept, kept, pos, false);
+            encode_dflash2_projected_kv(rt, pipes, df2, strided, padded, projected, kept, pos, false);
+            (void)batch.finish();
+            for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                for (const auto field : {&Sequence::dflash2_k_cache, &Sequence::dflash2_v_cache}) {
+                    const auto* ref = mapped<float>(rt, (compact.*field)[l]);
+                    const auto* got = mapped<float>(rt, (strided.*field)[l]);
+                    check.require(std::memcmp(ref, got, ring * sizeof(float)) == 0,
+                                  "projected K/V pitch changed the draft ring");
+                }
+            }
+        }
+    });
     vr.test("Part E DFlash2 5-layer draft + lm_head top-16 + CandidateSelector parity", [&](Comparison& check) {
         check.require(pipes.has_mpp, "M5 MPP matmul2d pipelines not available on this device");
         Arena mem(rt);
