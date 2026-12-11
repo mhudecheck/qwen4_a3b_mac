@@ -382,6 +382,30 @@ A second shadow run lowered the threshold for MPP dense target projections from 
 
 Seven positions changed at least one prediction after the first rejected proposal. The accepted prefix and bonus token agreed at every position. The alternate dense path was slower through twelve rows and improved the sixteen-row median by 0.26 ms. The serving profile uses the existing verifier.
 
+#### Sixteen rows on the native decode kernels
+
+A shadow verifier ran two eight-row tiles through the native decode kernels at one archived draft position in each of the 36 fresh coding tasks. Each layout had a warm run followed by a timed run from the same checkpoint. All layouts matched all sixteen target predictions and the saved native prefix state byte for byte. All 36 responses matched the serving control in text, decoded length and finish reason, with 25 executable checks passing.
+
+| Target verifier layout | Median target wall ms | Median target GPU ms | Estimated tok/s with recorded proposals | Perfect-acceptance ceiling tok/s |
+|---|---:|---:|---:|---:|
+| Two successive native passes | 52.579 | 52.390 | 129.13 | 281.74 |
+| Interleave the two tiles by layer | 52.654 | 52.428 | 128.89 | 281.22 |
+| Interleave by stage within each layer | 50.836 | 50.624 | 133.43 | 291.13 |
+| Interleave stages and share expert gate/up weight reads | 50.502 | 50.257 | 134.06 | 292.49 |
+| Share expert gate/up weight reads and submit the head once | 51.155 | 50.877 | 132.57 | 289.25 |
+
+The estimates include the measured target wall time and the corresponding fifteen-proposal draft wall time. They exclude checkpoint copies, rollback and draft-state updates. Across the 36 positions the recorded drafts emitted 264 tokens including target bonuses. Thirteen positions passed the confidence gate for all fifteen proposals. At the five held-out positions that cleared this gate, the shared expert gate/up layout emitted 67 tokens at an estimated 242.87 tok/s, with a ceiling of 289.99 tok/s under perfect acceptance. The full-width replay ran at all 36 positions to compare layouts.
+
+A paired repeat at the same 36 positions also shared weight decoding for the DeltaNet input projections. The convolution processed the two tiles in sequence, and each tile ran the existing recurrent update. Predictions and saved prefix state again matched byte for byte. The serving responses again matched all 36 control responses and passed 25 checks.
+
+| Target verifier layout | Median target wall ms | Median target GPU ms | Estimated tok/s with recorded proposals | Perfect-acceptance ceiling tok/s |
+|---|---:|---:|---:|---:|
+| Interleave by stage within each layer | 50.833 | 50.613 | 133.29 | 290.81 |
+| Share expert gate/up weight reads | 50.562 | 50.312 | 134.08 | 292.53 |
+| Also share DeltaNet input weight decoding | 49.993 | 49.676 | 135.55 | 295.73 |
+
+With shared DeltaNet input weight decoding, the five held-out full-confidence positions reached an estimated 246.28 tok/s with the recorded proposals and 294.07 tok/s with perfect acceptance. This remains a shadow test. Pi serves the seven-proposal profile, which measured 164.0 decode tok/s on the 36-task suite.
+
 #### Draft fitting and acceptance
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
