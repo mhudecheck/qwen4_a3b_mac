@@ -406,9 +406,50 @@ A paired repeat at the same 36 positions also shared weight decoding for the Del
 
 With shared DeltaNet input weight decoding, the five held-out full-confidence positions reached an estimated 246.28 tok/s with the recorded proposals and 294.07 tok/s with perfect acceptance. This remains a shadow test. Pi serves the seven-proposal profile, which measured 164.0 decode tok/s on the 36-task suite.
 
+Three further paired runs used the same 36 draft positions and kept the shared DeltaNet input and expert gate/up changes as their controls. Every layout matched all sixteen predictions and the saved prefix state byte for byte. Each run's 36 serving responses matched the Pi control in text, decoded length and finish reason, with 25 checks passing.
+
+| Change to the sixteen-row verifier | Median target wall ms | Median target GPU ms | Paired control GPU ms |
+|---|---:|---:|---:|
+| Reuse expert down weight reads and write partial products for ordered reduction | 50.201 | 49.949 | 49.669 |
+| Reuse expert down weights within four-row groups and reduce in registers | 52.231 | 51.928 | 49.669 |
+| Share QSA input weights across both tiles | 50.756 | 50.415 | 49.636 |
+| Also share the QSA and DeltaNet output projection weights | 52.837 | 52.580 | 49.636 |
+| Compute both tiles' mixed activations directly into shared scratch | 49.432 | 49.250 | 49.761 |
+| Also route both tiles in one pass and build one expert union | 49.062 | 48.857 | 49.761 |
+
+The shared scratch removes the two activation copies before both the DeltaNet input projection and the expert gate/up projection. The paired router reuses the original top-k selection order and softmax reduction. Across all 36 anchors this layout raised the perfect-acceptance ceiling to 300.49 tok/s. The estimate with the recorded proposals was 137.73 tok/s. On the five held-out anchors that passed the confidence gate for all fifteen proposals, those estimates were 298.26 and 249.79 tok/s, respectively.
+
+Metal timestamps on the fused control measured one sixteen-row verification at each of the twelve held-out tasks. The instrumented median was 52.031 ms, with shorter times measured in the runs without stage timestamps. Routing, gate/up and down together accounted for a median 45.6% of profiled GPU time per anchor. All twelve serving responses matched the control, with seven checks passing.
+
+| GPU stage | Median ms across twelve held-out anchors |
+|---|---:|
+| Hyperconnections across the layers | 8.799 |
+| DeltaNet input | 5.260 |
+| DeltaNet recurrence and output | 4.029 |
+| QSA and output | 5.218 |
+| MoE routing | 1.991 |
+| MoE gate/up and expert union | 13.478 |
+| MoE down and injection | 8.220 |
+| Engram | 0.387 |
+| Final Hyperconnection and vocabulary head | 4.574 |
+
+The 828 held-out anchors from the paired draft capture also provided a width-policy replay. A sixteen-row verify was charged 48.99 ms, the training split median with shared scratch and routing, plus its own recorded draft time. The shorter path used its measured cycle costs. The replay gives the wider path the benefit of an already populated draft cache and excludes additional rollback and state-update costs.
+
+| Width choice at 828 held-out anchors | Emitted tokens including target bonuses | Estimated decode tok/s |
+|---|---:|---:|
+| Serving seven-proposal policy | 3,230 | 154.55 |
+| Always verify sixteen rows | 3,715 | 84.50 |
+| Verify sixteen rows after a fully accepted seven-proposal step | 3,382 | 140.99 |
+| Run the wide draft first and verify sixteen rows at 0.4 joint confidence | 3,297 | 146.79 |
+| Best width with advance knowledge of accepted tokens | 3,454 | 158.23 |
+
+Only six held-out anchors accepted all fifteen proposals. The last row selects the sixteen-row path at 42 anchors using hindsight and incurs no width-selection cost. The best tested policy on the passing training tasks used the serving width. Pi continues to use that width.
+
 #### Draft fitting and acceptance
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
+
+At the first rejected proposal in that width-fifteen reference replay, 38 of 46 target tokens were in the draft head's candidate list. In a separate native width-seven replay with the confidence cutoff removed, 600 of 893 first rejected proposals had the target token in the shortlist head's top sixteen. The native replay covered 1,053 held-out anchors. These counts separate selector misses from tokens missing in the candidate lists.
 
 A rank-eight correction folded into the draft selector's existing FP16 projection improved the first held-out sample by two accepted tokens. On 33 fully disjoint held-out windows it lost seven. On 192 further anchor positions, including windows with overlapping label ranges, it improved by one. The trials kept the learned weights and scale fixed.
 
