@@ -31,6 +31,8 @@ For new results publish the repository commit, packed hashes, prompt file, actua
 
 ## Single-session coding throughput
 
+The [36-task Pi runner](../tools/coding_suite/README.md) uses 12 Python, 12 JavaScript and 12 SQLite prompts. It can also audit the [published per-task results](reference/experts-17758c6.csv) without a model. Across the selector, mixer and expert release tables, all 36 reply hashes, lengths, finish reasons and verdicts matched. The suite contains 24 training tasks and 12 held-out tasks. Native wall decode includes time spent generating unsuccessful answers. Passing throughput counts only tokens in passing replies over that same time. The smaller CLI workload below has different prompts and settings.
+
 `tools/bench_coding.py` runs the repository's native executable with the same prompts for each configuration. It asks for a Python refactor, a new Python implementation, and a SQLite query. The checks execute the returned code on edge cases including disjoint and touching intervals and tied totals. Generated Python runs inside a restricted child process on macOS. A pass requires both correct behavior on these cases and a completed response.
 
 ```sh
@@ -586,7 +588,7 @@ Two paired rounds ran the 36 fresh coding tasks at temperature zero with reasoni
 | Executable checks in each round | 31/36 | 31/36 |
 | Held-out checks in each round | 9/12 | 9/12 |
 
-All 72 pairs matched in reply text, token usage, finish reason and check outcome. Positions, widths and accepted proposal counts matched across 3,946 paired cycles. Each arm generated 16,830 tokens. Native decode took 97.38 seconds with the general kernel and 96.43 seconds with specialization. GPU time fell from 90.07 to 89.13 seconds. The pooled wall rate rose **0.99%** and the GPU rate rose **1.05%**. Resampling the 36 tasks 10,000 times with both rounds kept together gave 95% intervals of +0.26% to +1.73% for wall rate and +0.54% to +1.59% for GPU rate.
+All 72 pairs matched in reply text, token usage, finish reason and check outcome. Positions, widths and accepted proposal counts matched across 3,946 paired cycles. Each arm generated 16,830 tokens. Native decode took 97.38 seconds with the general kernel and 96.42 seconds with specialization. GPU time fell from 90.07 to 89.13 seconds. The pooled wall rate rose **0.99%** and the GPU rate rose **1.05%**. Resampling the 36 tasks 10,000 times with both rounds kept together gave 95% intervals of +0.26% to +1.73% for wall rate and +0.54% to +1.59% for GPU rate.
 
 The [per-task results](reference/experts-17758c6.csv) include wall decode milliseconds and GPU token rates for both paired rounds and a separate uninstrumented release run. Each row has a shared SHA-256 hash of the UTF-8 reply.
 

@@ -66,6 +66,13 @@ build/test-packer-destination: tests/packer_destination.cpp tools/packer_destina
 test-python:
 	python3 -B -m unittest discover -s tests -p 'test_*.py'
 
+.PHONY: test-coding-suite
+test-coding-suite: build/coding-check-js
+	python3 -B tools/coding_suite/validate.py --self-test
+
+build/coding-check-js: tools/coding_suite/checkjs.cpp Makefile | build
+	$(CXX) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) $< -framework JavaScriptCore -o $@ $(LDLIBS)
+
 test-bounds: build/test-bounds
 	./build/test-bounds
 
@@ -112,6 +119,6 @@ bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include $(OBJECTS:.o=.d)
