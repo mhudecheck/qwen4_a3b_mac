@@ -4319,17 +4319,25 @@ inline void qsa_sparse_attn_short_q4kv(
 }
 
 // Dispatch one four-SIMD group per logical split and pair of consecutive query rows.
-kernel void qsa_query_pair_q4kv_kernel(
-    constant DecodeStepState& step [[buffer(0)]], device const half* query [[buffer(1)]],
-    device const uchar* key_cache [[buffer(2)]], device const uchar* value_cache [[buffer(3)]],
-    device float* partial_o [[buffer(4)]], device float2* partial_ml [[buffer(5)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <uint KeysPerSimd>
+struct QsaQueryPairScratch {
+    float4 q_even[2][4][32], q_odd[2][4][32];
+    float partial_qk[2][4][KeysPerSimd * 4];
+    float4 partial_e_tg[4][32], partial_o_tg[4][32];
+    float4 upper_e[KeysPerSimd == 8 ? 4 : 1][KeysPerSimd == 8 ? 32 : 1];
+    float4 upper_o[KeysPerSimd == 8 ? 4 : 1][KeysPerSimd == 8 ? 32 : 1];
+};
+
+template <uint KeysPerSimd>
+inline void qsa_query_pair_q4kv(
+    threadgroup QsaQueryPairScratch<KeysPerSimd>& scratch, constant DecodeStepState& step,
+    device const half* query, device const uchar* key_cache, device const uchar* value_cache,
+    device float* partial_o, device float2* partial_ml, uint3 group, uint sg, uint lane) {
     constexpr uint heads = 16, head_width = 256, partitions = 8, head_bytes = 144;
+    constexpr uint cache_limit = KeysPerSimd == 4 ? qsa_short_cache_tokens : qsa_query_pair_cache_tokens;
     const uint row0 = group.z * 2u;
     if (row0 >= step.query_tokens || step.head_dim != head_width || group.x >= 4u || group.y >= partitions ||
-        step.pos > qsa_short_cache_tokens || step.query_tokens > qsa_short_cache_tokens - step.pos ||
+        step.pos > cache_limit || step.query_tokens > cache_limit - step.pos ||
         step.pos + step.query_tokens > min(step.kv_capacity, step.token_budget))
         return;
     const uint count = min(step.query_tokens - row0, 2u);
@@ -4341,26 +4349,24 @@ kernel void qsa_query_pair_q4kv_kernel(
     const uint split_begin = part * chunk;
     const uint split_end = split_begin + chunk;
     const uint visible_end = min(split_end, first_kv_len + count - 1u);
-    threadgroup float4 q_even[2][4][32], q_odd[2][4][32];
-    threadgroup float partial_qk[2][4][16];
-    threadgroup float4 partial_e_tg[4][32], partial_o_tg[4][32];
-
     for (uint r = 0; r < count; ++r) {
         const auto q = reinterpret_cast<device const half4*>(
             query + ((ulong(row0 + r) * heads + q_base + sg) * head_width));
         const float4 q0 = float4(q[2u * lane]) * step.softmax_scale;
         const float4 q1 = float4(q[2u * lane + 1u]) * step.softmax_scale;
-        q_even[r][sg][lane] = float4(q0.x, q1.x, q0.z, q1.z);
-        q_odd[r][sg][lane] = float4(q0.y, q1.y, q0.w, q1.w);
+        scratch.q_even[r][sg][lane] = float4(q0.x, q1.x, q0.z, q1.z);
+        scratch.q_odd[r][sg][lane] = float4(q0.y, q1.y, q0.w, q1.w);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint keys[4], values[4];
-    half key_scales[4], value_scales[4];
-    uint positions[4];
+    uint keys[KeysPerSimd], values[KeysPerSimd];
+    half key_scales[KeysPerSimd], value_scales[KeysPerSimd];
+    uint positions[KeysPerSimd];
+    // The second group stays in its original reduction lanes.
+    const auto slot = [&](uint i) { return sg * 4u + (i & 3u) + (i >= 4u ? 16u : 0u); };
     #pragma clang loop unroll(full)
-    for (uint i = 0; i < 4u; ++i) {
-        const uint pos = split_begin + sg * 4u + i;
+    for (uint i = 0; i < KeysPerSimd; ++i) {
+        const uint pos = split_begin + slot(i);
         positions[i] = pos;
         if (pos < visible_end) {
             const ulong offset = (ulong(pos) * 2u + kv_head) * head_bytes;
@@ -4375,7 +4381,7 @@ kernel void qsa_query_pair_q4kv_kernel(
     for (uint row = 0; row < count; ++row) {
         const uint end = min(split_end, first_kv_len + row);
         #pragma clang loop unroll(full)
-        for (uint i = 0; i < 4u; ++i) {
+        for (uint i = 0; i < KeysPerSimd; ++i) {
             if (positions[i] < end) {
                 const uint word = keys[i];
                 const float scale = float(key_scales[i]);
@@ -4383,13 +4389,13 @@ kernel void qsa_query_pair_q4kv_kernel(
                 const float4 ko = float4(qsa_q4_odd_centered_u8(word, word >> 8u));
                 #pragma clang loop unroll(full)
                 for (uint q = 0; q < 4u; ++q) {
-                    const float score = simd_sum((dot(q_even[row][q][lane], ke) + dot(q_odd[row][q][lane], ko)) * scale);
-                    if (lane == 0) partial_qk[row][q][sg * 4u + i] = score;
+                    const float score = simd_sum((dot(scratch.q_even[row][q][lane], ke) + dot(scratch.q_odd[row][q][lane], ko)) * scale);
+                    if (lane == 0) scratch.partial_qk[row][q][slot(i)] = score;
                 }
             } else if (lane == 0) {
                 #pragma clang loop unroll(full)
                 for (uint q = 0; q < 4u; ++q)
-                    partial_qk[row][q][sg * 4u + i] = -INFINITY;
+                    scratch.partial_qk[row][q][slot(i)] = -INFINITY;
             }
         }
     }
@@ -4397,31 +4403,54 @@ kernel void qsa_query_pair_q4kv_kernel(
     for (uint row = 0; row < count; ++row) {
         const uint end = min(split_end, first_kv_len + row);
         for (uint q = 0; q < 4u; ++q) {
-            const float score = lane < 16u ? partial_qk[row][q][lane] : -INFINITY;
+            const float score = lane < KeysPerSimd * 4u ? scratch.partial_qk[row][q][lane] : -INFINITY;
             const float max_score = simd_max(score);
             const float w = score > -INFINITY ? exp(score - max_score):0.0f;
             const float sum = simd_sum(w);
-            float4 even = 0.0f, odd = 0.0f;
+            float4 even = 0.0f, odd = 0.0f, high_e = 0.0f, high_o = 0.0f;
             #pragma clang loop unroll(full)
-            for (uint i = 0; i < 4u; ++i) {
+            for (uint i = 0; i < KeysPerSimd; ++i) {
                 if (positions[i] < end) {
                     const uint word = values[i];
                     const float scale = float(value_scales[i]);
-                    const float ws = simd_shuffle(w, sg * 4u + i) * scale;
-                    even = fma(ws, float4(qsa_q4_even_centered_u8(word, word >> 8u)), even);
-                    odd = fma(ws, float4(qsa_q4_odd_centered_u8(word, word >> 8u)), odd);
+                    const float ws = simd_shuffle(w, slot(i)) * scale;
+                    const float4 ev = float4(qsa_q4_even_centered_u8(word, word >> 8u));
+                    const float4 od = float4(qsa_q4_odd_centered_u8(word, word >> 8u));
+                    if (i < 4u) {
+                        even = fma(ws, ev, even);
+                        odd = fma(ws, od, odd);
+                    } else {
+                        high_e = fma(ws, ev, high_e);
+                        high_o = fma(ws, od, high_o);
+                    }
                 }
             }
-            partial_e_tg[sg][lane] = even;
-            partial_o_tg[sg][lane] = odd;
+            scratch.partial_e_tg[sg][lane] = even;
+            scratch.partial_o_tg[sg][lane] = odd;
+            if constexpr (KeysPerSimd == 8) {
+                scratch.upper_e[sg][lane] = high_e;
+                scratch.upper_o[sg][lane] = high_o;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0) {
                 const ulong output = ((ulong(row0 + row) * heads + q_base + q) * partitions + part);
                 auto dst = reinterpret_cast<device float4*>(partial_o + output * head_width);
-                const float4 even_sum = ((partial_e_tg[0][lane] + partial_e_tg[1][lane]) +
-                                         (partial_e_tg[2][lane] + partial_e_tg[3][lane])) + 0.0f;
-                const float4 odd_sum = ((partial_o_tg[0][lane] + partial_o_tg[1][lane]) +
-                                         (partial_o_tg[2][lane] + partial_o_tg[3][lane])) + 0.0f;
+                float4 even_sum = ((scratch.partial_e_tg[0][lane] + scratch.partial_e_tg[1][lane]) +
+                                         (scratch.partial_e_tg[2][lane] + scratch.partial_e_tg[3][lane]));
+                if constexpr (KeysPerSimd == 8) {
+                    even_sum += (scratch.upper_e[0][lane] + scratch.upper_e[1][lane]) +
+                                  (scratch.upper_e[2][lane] + scratch.upper_e[3][lane]);
+                } else {
+                    even_sum += 0.0f;
+                }
+                float4 odd_sum = ((scratch.partial_o_tg[0][lane] + scratch.partial_o_tg[1][lane]) +
+                                         (scratch.partial_o_tg[2][lane] + scratch.partial_o_tg[3][lane]));
+                if constexpr (KeysPerSimd == 8) {
+                    odd_sum += (scratch.upper_o[0][lane] + scratch.upper_o[1][lane]) +
+                                  (scratch.upper_o[2][lane] + scratch.upper_o[3][lane]);
+                } else {
+                    odd_sum += 0.0f;
+                }
                 dst[2u * lane] = float4(even_sum.x, odd_sum.x, even_sum.z, odd_sum.z);
                 dst[2u * lane + 1u] = float4(even_sum.y, odd_sum.y, even_sum.w, odd_sum.w);
                 if (lane == 0) partial_ml[output] = float2(max_score, sum);
@@ -4429,6 +4458,28 @@ kernel void qsa_query_pair_q4kv_kernel(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+}
+
+kernel void qsa_query_pair_q4kv_kernel(
+    constant DecodeStepState& step [[buffer(0)]], device const half* query [[buffer(1)]],
+    device const uchar* key_cache [[buffer(2)]], device const uchar* value_cache [[buffer(3)]],
+    device float* partial_o [[buffer(4)]], device float2* partial_ml [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup QsaQueryPairScratch<4> scratch;
+    qsa_query_pair_q4kv(scratch, step, query, key_cache, value_cache, partial_o, partial_ml, group, sg, lane);
+}
+
+kernel void qsa_query_pair_wide_q4kv_kernel(
+    constant DecodeStepState& step [[buffer(0)]], device const half* query [[buffer(1)]],
+    device const uchar* key_cache [[buffer(2)]], device const uchar* value_cache [[buffer(3)]],
+    device float* partial_o [[buffer(4)]], device float2* partial_ml [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup QsaQueryPairScratch<8> scratch;
+    qsa_query_pair_q4kv(scratch, step, query, key_cache, value_cache, partial_o, partial_ml, group, sg, lane);
 }
 
 kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(

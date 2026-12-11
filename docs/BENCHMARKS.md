@@ -241,7 +241,7 @@ All 36 responses matched in text, token counts and finish reason. The median pai
 
 After the request-boundary restart, the 23,559-token interval-merging prompt returned the same passing 637-token response at 140.66 decode tok/s. The worker recorded 23,552 Engram rows and 2,886 draft-context rows on the Neural Engine.
 
-#### Sharing short Q4 cache loads across query rows
+#### Sharing Q4 cache loads across query rows
 
 An isolated Metal trial reused packed key and value loads for two adjacent query rows when both used the same split. The 128-thread group kept the existing eight logical partitions and produced bit-identical partial outputs, softmax metadata and merged FP16 outputs on all 50 fixtures. The timed region covered attention and merge. Starting context lengths ranged from zero to 120 tokens, with up to eight verifier rows.
 
@@ -282,7 +282,35 @@ All 36 replies matched exactly. The paired query path was eligible on 233 of 1,9
 
 After the restart, the cold 23,559-token coding prompt returned the same passing 637-token answer at 148.34 tok/s, with 23,552 Engram rows and 2,840 draft-context rows on the Neural Engine. The streamed verbatim-copy fixture also matched its original source.
 
-An isolated extension for 129–256 cached tokens reduced median attention-plus-merge time by 14.25% on 63 eligible fixtures. It preserved the eight-SIMD reduction tree and matched every partial and merged output bit for bit. It improved 51 fixtures and remains a kernel prototype.
+The implemented kernel for 129–256 cached tokens reduced median attention-plus-merge time by 15.12%. It preserved the original eight-SIMD reduction order and matched every partial output, softmax entry and merged FP16 output bit for bit on 63 fixtures. It improved 53 fixtures.
+
+| Verifier rows | Median paired GPU time reduction |
+|---:|---:|
+| 2 | −24.15% |
+| 3 | 2.58% |
+| 4 | 12.84% |
+| 5 | 22.03% |
+| 6 | 20.82% |
+| 7 | 15.45% |
+| 8 | 15.29% |
+| All 63 fixtures | 15.12% |
+
+The native verifier now uses the 129–256-token kernel where adjacent rows share split boundaries. Both context ranges reuse the same kernel source, with separate threadgroup layouts for their working sets. All attention layouts at a fixed width and state bank share the recorded layer-zero DeltaNet commands. The paired comparison changes only the cache range, with both arms sharing these commands.
+
+| Paired 36-task live run | Sharing through 128 tokens | Sharing through 256 tokens |
+|---|---:|---:|
+| Pooled wall decode tok/s | 177.86 | 177.81 |
+| Pooled GPU decode tok/s | 187.22 | 187.34 |
+| Passing tok/s | 141.15 | 141.11 |
+| Held-out wall decode tok/s | 175.56 | 175.60 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+All 36 replies matched in text, token usage and finish reason. The additional path ran on 404 verifier cycles. The pooled wall-clock change was −0.03%, with a task-bootstrap 95% interval from −0.29% to +0.22%. This test resolved no end-to-end throughput difference.
+
+After the request-boundary restart, the cold 23,559-token coding input yielded the identical passing 637-token reply at 144.97 decode tok/s. Engram projection processed 23,552 rows and draft-context projection processed 2,840 rows on the Neural Engine. The Pi endpoint streamed the expected `READY` response.
+
+A separate Metal prototype handles query pairs that would otherwise cross a partition boundary. It processes the first row alone and then pairs the remaining rows. This keeps both rows of each pair on matching splits. The prototype matched all partial and merged outputs on 68 crossing fixtures, and attention plus merge ran faster on 66 of them with a 15.22% median reduction. The paired coding trace recorded 379 crossing cycles eligible for this layout. That layout has only been measured in isolation.
 
 ### Adaptive prompt verification and Pi
 
