@@ -185,6 +185,32 @@ Two exact gate/up scheduling variants shared activation loads or split batches b
 
 A later prototype sorted the expert routes once in the planner and passed that order to the down projection. On actual Kitani layer-zero weights at two rows, an isolated warmed sample went from 29.8 to 26.3 µs with bit-identical outputs. The native request comparison retained all 36 texts, decoded lengths and finish reasons. Pooled decode changed from 159.8 to 160.5 tok/s across one pass through the 36-task suite. The held-out rate was 155.2 versus 155.0 tok/s. The serving build keeps the existing order calculation.
 
+#### Time by native verifier stage
+
+The Kitani profile at `10895d6` recorded Metal 4 GPU timestamps inside the reusable target batches. The run captured 408 verifier cycles across 35 synthetic coding tasks, sampling absolute token offsets with remainder zero or one modulo eleven. Each cycle includes layer zero, layers 1–36, and the final three layers plus the full-vocabulary head. All 36 coding responses matched the uninstrumented worker in text, decoded length and finish reason. The short request without a sampled offset contributed to that response check.
+
+| Target rows | Cycles | Target GPU ms | Hyperconnections and taps | DeltaNet input | QSA | MoE gate/up | MoE down | Full-vocabulary head |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 57 | 15.67 | 2.69 | 2.58 | 1.28 | 2.73 | 1.98 | 1.32 |
+| 4 | 43 | 20.41 | 3.33 | 3.17 | 1.74 | 4.03 | 2.80 | 2.13 |
+| 6 | 46 | 25.08 | 3.75 | 4.09 | 2.12 | 5.59 | 3.74 | 2.23 |
+| 8 | 145 | 28.76 | 4.80 | 3.42 | 2.66 | 7.01 | 4.68 | 2.23 |
+
+All timings are independent medians in milliseconds. The total also includes Engram, MoE routing, DeltaNet recurrence and DeltaNet output. The diagnostic splits indirect command ranges at timestamps, so production timings come from the uninstrumented suite. The eight-row MoE gate/up and down intervals account for about 41% of total target GPU time. The DeltaNet input interval falls from six to eight rows where the serving matrix projection is enabled. [Metal 4 compute timestamps](https://developer.apple.com/documentation/metal/mtl4computecommandencoder/writetimestamp%28granularity%3Acounterheap%3Aindex%3A%29)
+
+| Native A/B on 36 coding tasks | Serving control | Packed HC at 3–5 rows and wider MoE down threadgroups | Matrix DeltaNet at 5–8 rows | GPU-sized MoE gate/up grid |
+|---|---:|---:|---:|---:|
+| Wall decode tok/s | 164.0 | 164.4 | 159.6 | 164.4 |
+| Passing decode tok/s including time spent on failures | 96.2 | 96.4 | 86.4 | 96.4 |
+| Executable checks | 25/36 | 25/36 | 24/36 | 25/36 |
+| Responses that differed from the control | | 0/36 | 27/36 | 0/36 |
+
+For the packed trial, the three- to five-row hyperconnection benchmark used six Kitani layers. Stream squares, low-rank values, injection gates and mixed vectors matched bit for bit. Median GPU time at four rows fell from 128.37 to 117.88 µs across the normalization and two projections. The native trial used 256 threads per group for the routed down projection, up from 64. The full-suite timing gain was 0.24%, with 28 of 36 matched requests running faster.
+
+The matrix trial extended the existing SIMD-group projection and convolution from widths seven and eight to widths five through eight. At six rows with real layer-zero weights and synthetic activations, its isolated GPU time fell from 354.17 to 298.87 µs. Convolution backups matched byte for byte and the maximum raw FP16 QKV difference was 0.00195. All 94 native checks passed, including projection and partial rollback at widths five through eight. Pi uses the matrix projection at widths seven and eight.
+
+The GPU-sized grid used the router's existing count of distinct experts to launch only the selected experts and the shared expert. A Metal 4 indirect grid dispatch replaced the fixed-grid indirect command buffer range for each gate/up call. All texts, decoded lengths and finish reasons matched the serving control. The full-suite timing gain was 0.26%, with 31 of 36 matched requests running faster. Pi resumed the fixed-grid profile after the diagnostic. [Metal 4 indirect grid dispatch](https://developer.apple.com/documentation/metal/mtl4computecommandencoder/dispatchthreadgroups%28indirectbuffer%3Athreadsperthreadgroup%3A%29)
+
 ### Metal prefill timeout recovery
 
 On December 11 a native prefill submission exceeded Metal's execution time limit while a second full-size benchmark instance was running on the 24 GiB laptop. The interactive server recovered after the competing instance stopped. Large prompt chunks are now submitted in groups of four transformer layers while preserving their original token tile size. A timeout before any response tokens are emitted triggers one cold-worker retry with a smaller prompt chunk. A failure after streaming has started is surfaced to the caller. With the fix deployed, the server completed a 20,558-token prompt and generated 233 tokens. A separate 8,211-token handoff-code lookup returned the correct answer. A more demanding 17,974-token Pi lookup among numbered records completed but returned the adjacent record’s value.
