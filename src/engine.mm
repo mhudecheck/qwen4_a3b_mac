@@ -4,6 +4,7 @@
 #include "ane_ple.hpp"
 #include "ane_draft_context.hpp"
 #include "draft_shortlist.hpp"
+#include "dflash_selector.hpp"
 #include "bench/bench_internal.hpp"
 #include "verify/matmul.hpp"
 #include "verify/matmul_names.hpp"
@@ -613,32 +614,6 @@ TokenId sample_from_full_logits(std::span<const float> logits, SamplingTracker& 
     return (sampling.opts.temperature <= 0.0f) ? dist.ids[0] : sample_from_dist(dist, sampling.next_uniform());
 }
 
-// The two selector tables are file-backed. Keep a bounded set of exact rows
-// together in CPU memory so repeated proposals need fewer random file reads.
-class SelectorCodebook {
-    struct Entry {
-        std::uint32_t token = ~0u;
-        std::array<Half, dflash2_selector_rank> values;
-    };
-    const Half* source_ = nullptr;
-    std::vector<Entry> cache_;
-
-public:
-    SelectorCodebook() = default;
-    SelectorCodebook(const Half* source, std::size_t capacity) : source_(source), cache_(capacity) {}
-
-    const Half* row(std::uint32_t token) {
-        const auto* source = source_ + std::size_t{token} * dflash2_selector_rank;
-        if (cache_.empty()) return source;
-        auto& entry = cache_[token % cache_.size()];
-        if (entry.token != token) {
-            std::memcpy(entry.values.data(), source, sizeof(entry.values));
-            entry.token = token;
-        }
-        return entry.values.data();
-    }
-};
-
 void dflash2_cpu_candidate_select_sampled(SelectorCodebook& pred_cb, SelectorCodebook& succ_cb,
                                           const float* proj_h, const float* unary,
                                           const std::uint32_t* cand_ids, std::uint32_t anchor_id,
@@ -660,6 +635,7 @@ void dflash2_cpu_candidate_select_sampled(SelectorCodebook& pred_cb, SelectorCod
         for (std::uint32_t r = 0; r < R; ++r) query[r] = static_cast<float>(p_row[r]) * h_row[r];
 
         std::array<float, Top> scores{};
+        const auto dots = succ_cb.dots(query, cand_ids + pos * Top);
         float best_sc = -std::numeric_limits<float>::infinity();
         std::uint32_t best_k = 0;
         for (std::uint32_t k = 0; k < Top; ++k) {
@@ -676,10 +652,7 @@ void dflash2_cpu_candidate_select_sampled(SelectorCodebook& pred_cb, SelectorCod
                     }
                     u_val = apply_logit_penalty_cpu(u_val, seen, opts.presence_penalty, opts.repeat_penalty);
                 }
-                const Half* s_row = succ_cb.row(cid);
-                float dot = 0.0f;
-                for (std::uint32_t r = 0; r < R; ++r) dot += query[r] * static_cast<float>(s_row[r]);
-                sc = u_val + dot;
+                sc = u_val + dots[k];
             }
             scores[k] = sc;
             if (sc > best_sc) {
@@ -736,16 +709,14 @@ void dflash2_cpu_candidate_select(SelectorCodebook& pred_cb, SelectorCodebook& s
         const Half* p_row = pred_cb.row(pred);
         const float* h_row = proj_h + std::uint64_t{pos} * R;
         for (std::uint32_t r = 0; r < R; ++r) query[r] = static_cast<float>(p_row[r]) * h_row[r];
+        const auto dots = succ_cb.dots(query, cand_ids + pos * Top);
         float best_sc = -std::numeric_limits<float>::infinity();
         std::uint32_t best_k = 0;
         for (std::uint32_t k = 0; k < Top; ++k) {
             const std::uint32_t cid = cand_ids[pos * Top + k];
             float sc = -std::numeric_limits<float>::infinity();
             if (cid < V) {
-                const Half* s_row = succ_cb.row(cid);
-                float dot = 0.0f;
-                for (std::uint32_t r = 0; r < R; ++r) dot += query[r] * static_cast<float>(s_row[r]);
-                sc = unary[pos * Top + k] + dot;
+                sc = unary[pos * Top + k] + dots[k];
             }
             if (out_scores) out_scores[pos * Top + k] = sc;
             if (sc > best_sc) {
@@ -5073,7 +5044,7 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
             df.advise(0, dflash2_layout.gpu_prefix_bytes, MADV_WILLNEED);
             if (df.file_bytes() > dflash2_layout.gpu_prefix_bytes) {
                 df.advise(dflash2_layout.gpu_prefix_bytes,
-                          df.file_bytes() - dflash2_layout.gpu_prefix_bytes, MADV_WILLNEED);
+                          df.file_bytes() - dflash2_layout.gpu_prefix_bytes, MADV_RANDOM);
             }
             const auto df_buf = p.rt.wrap_shared_nocopy(df.address(0), dflash2_layout.gpu_prefix_bytes,
                                                         "dflash2_gpu_prefix", ResidencyGroup::mtp);
@@ -12036,6 +12007,24 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                                                  direct_path.data(), direct_scores.data());
                     check.require(got_path == direct_path && got_scores == direct_scores,
                                   "selector row cache changed scores or draft tokens");
+                    // Force all 16 candidates into one cache slot, plus a
+                    // duplicate and a masked tail, and compare every FP32 bit.
+                    {
+                        std::array<std::uint32_t, 16> ids;
+                        for (unsigned i = 0; i < ids.size(); ++i) ids[i] = i * 4;
+                        ids[12] = ids[2];
+                        ids[15] = UINT32_MAX;
+                        SelectorCodebook collision(succ_cb.data(), 4);
+                        const auto* query = mapped<const float>(rt, plan.proj_h);
+                        const auto got = collision.dots(query, ids.data());
+                        for (unsigned k = 0; k < 15; ++k) {
+                            float dot = 0.0f;
+                            for (unsigned j = 0; j < dflash2_selector_rank; ++j)
+                                dot += query[j] * float(succ_cb[ids[k] * dflash2_selector_rank + j]);
+                            check.require(std::bit_cast<std::uint32_t>(dot) == std::bit_cast<std::uint32_t>(got[k]),
+                                          "vector selector changed scalar score after eviction");
+                        }
+                    }
                     std::vector<float> ref_scores(7u * 16u);
                     std::uint32_t pred = anchor;
                     const float* ph = mapped<const float>(rt, plan.proj_h);
