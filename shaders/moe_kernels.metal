@@ -4941,3 +4941,136 @@ kernel void moe_prefill_scatter_add_kernel(constant MoEParams& p [[buffer(0)]],
         }
     }
 }
+
+// A compact pair-local union of the planner's sorted expert IDs.
+// Slot codes keep the original slot in bits 0–2 and the stable expert-order
+// parity in bit 3. A negative slot denotes absence in that row.
+struct Q3DownPairRoutes {
+    ushort experts[16];
+    char slots_a[16];
+    char slots_b[16];
+    float weight_a[16];
+    float weight_b[16];
+    uint count;
+    uint count_a, count_b;
+};
+
+inline uint pair_route_code(uint bit, uint slot, uint rank) {
+    return bit ? (slot | ((rank & 1u) << 3u)) : 255u;
+}
+
+inline void build_down_pair_routes(constant MoEParams& p,
+                                  device const uint* unique_count,
+                                  device const uint* expert_ids, device const uint* masks,
+                                  device const int* slots, device const float* weights,
+                                  threadgroup Q3DownPairRoutes& routes,
+                                  uint row, uint lane) {
+    const uint count = min(unique_count[0], 64u);
+    const uint u0 = lane, u1 = lane + 32u;
+    const uint mask0 = u0 < count ? masks[u0] >> row : 0u;
+    const uint mask1 = u1 < count ? masks[u1] >> row : 0u;
+    const uint a0 = mask0 & 1u, b0 = (mask0 >> 1u) & 1u;
+    const uint a1 = mask1 & 1u, b1 = (mask1 >> 1u) & 1u;
+    const uint pair0 = a0 | b0, pair1 = a1 | b1;
+    const uint total0 = simd_sum(pair0);
+    const uint rank0 = simd_prefix_exclusive_sum(pair0);
+    const uint rank1 = total0 + simd_prefix_exclusive_sum(pair1);
+    const uint ar0 = simd_prefix_exclusive_sum(a0), br0 = simd_prefix_exclusive_sum(b0);
+    const uint ar1 = simd_sum(a0) + simd_prefix_exclusive_sum(a1);
+    const uint br1 = simd_sum(b0) + simd_prefix_exclusive_sum(b1);
+    const auto store = [&](uint u, uint r, uint a, uint b, uint ra, uint rb) {
+        const auto base = u * p.rows + row;
+        const auto sa = a ? uint(slots[base]) : 0u;
+        const auto sb = b ? uint(slots[base + 1u]) : 0u;
+        routes.experts[r] = ushort(expert_ids[u]);
+        routes.slots_a[r] = char(pair_route_code(a, sa, ra));
+        routes.slots_b[r] = char(pair_route_code(b, sb, rb));
+        routes.weight_a[r] = a ? weights[row * 8u + sa] : 0.0f;
+        routes.weight_b[r] = b ? weights[(row + 1u) * 8u + sb] : 0.0f;
+    };
+    if (pair0) store(u0, rank0, a0, b0, ar0, br0);
+    if (pair1) store(u1, rank1, a1, b1, ar1, br1);
+    const auto total = total0 + simd_sum(pair1);
+    const auto count_a = simd_sum(a0 + a1);
+    const auto count_b = simd_sum(b0 + b1);
+    if (lane == 0u) {
+        routes.count = total;
+        routes.count_a = count_a;
+        routes.count_b = count_b;
+    }
+}
+
+inline void accumulate_down_pair_row(thread float2& acc, bool full_row, uint slot, float weight,
+                                     device const half* input, uint vec_base, uint4 f, uint3 g) {
+    if (full_row) {
+        const auto x = AlignedHalfIn{reinterpret_cast<device const half4*>(input)};
+        const float y = q3_dot_block64_preloaded(x, vec_base, f, g);
+        if (slot & 8u) acc.y = fma(weight, y, acc.y);
+        else acc.x = fma(weight, y, acc.x);
+    } else {
+        // The original down projection uses half-block dots when a row has
+        // missing routes. Reproduce the independent accumulators for each half.
+        const auto sb = float2(as_type<half2>(f.x));
+        acc.x = fma(weight, q3_dot_uint3_preloaded(input, vec_base, f.yzw, sb), acc.x);
+        acc.y = fma(weight, q3_dot_uint3_preloaded(input, vec_base + 8u, g, sb), acc.y);
+    }
+}
+
+kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
+    device const half* inter [[buffer(1)]], device const uint* count [[buffer(2)]],
+    device const uint* unique_ids [[buffer(3)]], device const uint* masks [[buffer(4)]],
+    device const int* slots [[buffer(5)]], device const float* weights [[buffer(6)]],
+    device const float* shared_weight [[buffer(7)]], device const uint* routed_down [[buffer(8)]],
+    device const uchar* shared_down [[buffer(9)]], device float* output [[buffer(10)]],
+    device const float* inject [[buffer(11)]], uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]]) {
+    constexpr uint h = 2048u, mid = 512u, top = 8u, words = 56u, shared_bytes = 288u;
+    const uint row = group.y * 2u;
+    const bool two = row + 1u < p.rows;
+    threadgroup Q3DownPairRoutes routes;
+    if (sg == 0u) build_down_pair_routes(p, count, unique_ids, masks, slots, weights, routes, row, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint block = lane & 7u;
+    const uint col = (group.x * simds + sg) * 4u + lane / 8u;
+    const uint vec_base = block * 16u;
+    const bool full_a = routes.count_a == top, full_b = routes.count_b == top;
+    const auto x_slot = [&](uint r, uint slot) { return inter + ulong(r * (top + 1u) + slot) * mid; };
+
+    const auto down = routed_down + ulong(col) * words + block * 7u;
+    float2 a(0.0f), b(0.0f);
+    for (uint i = 0; i < routes.count; ++i) {
+        const uint sa = uchar(routes.slots_a[i]), sb = uchar(routes.slots_b[i]);
+        const auto w = down + ulong(routes.experts[i]) * (h * words);
+        const uint4 f = uint4(*reinterpret_cast<device const packed_uint4*>(w));
+        const uint3 g = uint3(*reinterpret_cast<device const packed_uint3*>(w + 4u));
+        if (sa < 16u)
+            accumulate_down_pair_row(a, full_a, sa, routes.weight_a[i], x_slot(row, sa & 7u), vec_base, f, g);
+        if (sb < 16u)
+            accumulate_down_pair_row(b, full_b, sb, routes.weight_b[i], x_slot(row + 1u, sb & 7u), vec_base, f, g);
+    }
+
+    const auto w = shared_down + ulong(col) * shared_bytes;
+    const auto finish = [&](float2 acc, uint r, bool full_row) {
+        const auto x = AlignedHalfIn{reinterpret_cast<device const half4*>(x_slot(r, top))};
+        const uint i0 = full_row ? block : block * 2u;
+        const uint i1 = full_row ? block + 8u : i0 + 1u;
+        const auto shared_dot = [&](uint i) {
+            const uint4 q = reinterpret_cast<device const uint4*>(w)[i];
+            const float2 sb = float2(reinterpret_cast<device const half2*>(w + 256u)[i >> 1u]);
+            return q4_dot_uint4_preloaded(x, i * 8u, q, sb);
+        };
+        acc.x = fma(shared_weight[r], shared_dot(i0), acc.x);
+        acc.y = fma(shared_weight[r], shared_dot(i1), acc.y);
+        // For four experts per parity, XOR 8 combines the parity streams first.
+        // The half-block fallback combines halves at the last XOR instead.
+        return full_row ? q4_sum<8>(acc.x + acc.y) : q4_sum<8>(acc.x) + q4_sum<8>(acc.y);
+    };
+    const float a_out = finish(a, row, full_a);
+    const float b_out = two ? finish(b, row + 1u, full_b) : 0.0f;
+    const uint stream = row * 4u + block;
+    if (block < 4u) {
+        output[stream * h + col] = fma(inject[stream], a_out, output[stream * h + col]);
+        if (two) output[(stream + 4u) * h + col] = fma(inject[stream + 4u], b_out, output[(stream + 4u) * h + col]);
+    }
+}

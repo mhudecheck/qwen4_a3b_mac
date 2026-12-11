@@ -159,6 +159,7 @@ constexpr auto qsa_verify_sparse_fallback = "qsa_verify_sparse_fallback_kernel"s
 constexpr auto moe_q3_gu_v2 = "moe_q3_gate_up_swiglu_v2_kernel"sv;
 constexpr auto moe_q3_dr_v2 = "moe_q3_down_reduce_v2_kernel"sv;
 constexpr auto moe_q3_gu_dedup = "moe_q3_gate_up_dedup_kernel"sv;
+constexpr auto moe_q3_dr_paired = "moe_q3_down_paired_kernel"sv;
 constexpr auto moe_q3_dr_dedup = "moe_q3_down_dedup_kernel"sv;
 constexpr auto q4_dequant_half = "q4_g64_dequant_to_half_kernel"sv;
 constexpr auto cast_f32_to_f16 = "cast_float_to_half_kernel"sv;
@@ -223,7 +224,7 @@ constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2_screen
     qsa_norm_cache_q4kv, qsa_norm_rope_fused_q4kv, qsa_norm_rope_batch_q4kv,
     qsa_sparse_prefill_q4kv, qsa_sparse_flash_q4kv, qsa_sparse_flash_batch_q4kv,
     qsa_verify_union, qsa_verify_sparse_fallback,
-    moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_dedup, moe_q3_dr_dedup,
+    moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_dedup, moe_q3_dr_dedup, moe_q3_dr_paired,
     q4_dequant_half, cast_f32_to_f16, moe_prefill_plan, moe_prefill_gather, moe_prefill_scatter,
     dn_prefill_conv_prep, dn_prefill_out_norm, qsa_sparse_prefill_q4kv_gqa,
     df2_rmsnorm, df2_lin_f16, df2_mlp_f16, df2_dynconv, df2_q_rope, df2_kv_rope,
@@ -3609,6 +3610,14 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
             w.shared_coeff.slice, plan.moe_inter, plan.moe_shared});
     auto mp_dr = mp;
     mp_dr.reserved = moe_flag_fuse_hc_inject;
+    if (w.q3 && w.shared_down.type == DType::Q4_G64 && M >= 4u && M % 2u == 0u) {
+        static_assert(H == 2048u && I == 512u && SI == 512u && TopK == 8u);
+        launch(rt, pipes.get<moe_q3_dr_paired>(), mp_dr, {H / 16u, M / 2u}, tg128, groups,
+               {plan.moe_inter, plan.moe_unique_count, plan.moe_unique_ids, plan.moe_unique_mask,
+                plan.moe_unique_slot_map, plan.moe_topk_w, plan.moe_shared, w.down.slice, w.shared_down.slice,
+                plan.streams, plan.inject}, barrier_after_down);
+        return;
+    }
     if (w.q3) {
         moe_down_q3_v2(rt, pipes, mp_dr, plan.moe_inter, plan.moe_topk_idx, plan.moe_topk_w,
                        plan.moe_shared, w.fused, plan.streams, plan.inject,
@@ -10079,6 +10088,73 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                         sq_ref[m * S + s] += s_ref[(m * S + s) * H + j] * s_ref[(m * S + s) * H + j];
             check.compare(s_ref, mapped<float>(rt, streams), 3);
             check.compare(sq_ref, mapped<float>(rt, sq_out), 3);
+        }
+    });
+
+    vr.test("Paired Q3 expert down projection preserves routed FP32 sums", [&](Comparison& check) {
+        Arena mem(rt);
+        auto fixture_rng = rng;
+        constexpr std::uint32_t experts = 25;
+        const auto routed = small_q3(mem, fixture_rng, experts * H, I);
+        const auto shared = affine_q4(mem, fixture_rng, H, SI, 64, 0.02f);
+        const auto inter = half_random(mem, fixture_rng, max_spec_m * (TopK + 1) * I, 0.4f);
+        const auto shared_weights = upload(mem, floats(fixture_rng, max_spec_m, 0.2f));
+        const auto injection = upload(mem, floats(fixture_rng, max_spec_m * S, 0.4f));
+        const auto initial = floats(fixture_rng, max_spec_m * SH, 0.5f);
+        const auto reference = mem.elements(max_spec_m * SH);
+        const auto paired = mem.elements(max_spec_m * SH);
+        const auto unused_squares = mem.elements(max_spec_m * S, true);
+        const std::array<BufferSlice, 6> packed{{{}, routed.buffer, {}, {}, shared.buffer, {}}};
+        for (const std::uint32_t rows : {4u, 6u, 8u}) {
+            for (const bool missing : {false, true}) {
+                std::vector<std::int32_t> ids(rows * TopK, -1);
+                std::vector<float> weights(rows * TopK);
+                for (std::uint32_t row = 0; row < rows; ++row) {
+                    for (std::uint32_t slot = 0; slot < TopK; ++slot) {
+                        if (missing && (row == 1u || (row % 3u == 2u && slot % 3u == 0u))) continue;
+                        ids[row * TopK + slot] = static_cast<std::int32_t>((3u * slot + 5u * row) % experts);
+                        weights[row * TopK + slot] = 0.07f + 0.012f * float(slot);
+                    }
+                }
+                std::vector<std::uint32_t> unique, masks;
+                std::vector<std::int32_t> slots;
+                for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                    std::uint32_t mask = 0u;
+                    std::array<std::int32_t, max_spec_m> row_slots;
+                    row_slots.fill(-1);
+                    for (std::uint32_t row = 0; row < rows; ++row) {
+                        const auto row_ids = std::span(ids).subspan(row * TopK, TopK);
+                        const auto it = std::ranges::find(row_ids, static_cast<std::int32_t>(expert));
+                        if (it == row_ids.end()) continue;
+                        mask |= 1u << row;
+                        row_slots[row] = static_cast<std::int32_t>(it - row_ids.begin());
+                    }
+                    if (!mask) continue;
+                    unique.push_back(expert);
+                    masks.push_back(mask);
+                    slots.insert(slots.end(), row_slots.begin(), row_slots.begin() + rows);
+                }
+                const auto top_ids = mem.put(std::span<const std::int32_t>(ids));
+                const auto top_weights = upload(mem, weights);
+                const auto count = mem.elements<std::uint32_t>(1);
+                *mapped<std::uint32_t>(rt, count) = static_cast<std::uint32_t>(unique.size());
+                const auto experts_buf = mem.put(std::span<const std::uint32_t>(unique));
+                const auto masks_buf = mem.put(std::span<const std::uint32_t>(masks));
+                const auto slots_buf = mem.put(std::span<const std::int32_t>(slots));
+                std::ranges::copy(initial, mapped<float>(rt, reference));
+                std::ranges::copy(initial, mapped<float>(rt, paired));
+                const MoEParams mp{rows, H, experts, TopK, I, SI, 1u, moe_flag_fuse_hc_inject};
+                Batch batch(rt, "Paired Q3 expert parity");
+                moe_down_q3_v2(rt, pipes, mp, inter.buffer, top_ids, top_weights, shared_weights,
+                               packed, reference, injection, unused_squares, false);
+                launch(rt, pipes.get<moe_q3_dr_paired>(), mp, {H / 16u, rows / 2u}, tg128, groups,
+                       {inter.buffer, count, experts_buf, masks_buf, slots_buf, top_weights, shared_weights,
+                        routed.buffer, shared.buffer, paired, injection}, false);
+                (void)batch.finish();
+                check.require(std::memcmp(mapped<const float>(rt, reference), mapped<const float>(rt, paired),
+                                          rows * SH * sizeof(float)) == 0,
+                              "paired expert injection changed the FP32 stream");
+            }
         }
     });
 

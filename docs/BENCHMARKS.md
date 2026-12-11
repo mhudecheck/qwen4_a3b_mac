@@ -257,6 +257,24 @@ Two exact gate/up scheduling variants shared activation loads or split batches b
 
 A later prototype sorted the expert routes once in the planner and passed that order to the down projection. On actual Kitani layer-zero weights at two rows, an isolated warmed sample went from 29.8 to 26.3 µs with bit-identical outputs. The native request comparison retained all 36 texts, decoded lengths and finish reasons. Pooled decode changed from 159.8 to 160.5 tok/s across one pass through the 36-task suite. The held-out rate was 155.2 versus 155.0 tok/s. The serving build keeps the existing order calculation.
 
+#### Sharing routed weights across verifier row pairs
+
+The fused Q3 down projection now shares packed expert weights between two adjacent verifier rows at batch widths four, six, and eight. Each threadgroup filters the existing sorted expert list to the current pair. The kernel preserves each row's ordered FP32 sums and fuses the hyperconnection injection. The regression also falls through the half-block arithmetic used when a row has missing routes and checks the resulting streams bit for bit.
+
+On 36 isolated fixtures using real Kitani weights and recorded route selections from layers 0, 9, and 21, the paired kernel was faster in every fixture. The median paired GPU time reduction was 6.7%, with byte-identical stream outputs. The replay used synthetic intermediate activations. In the original capture eligible rows shared a mean 3.19 of their eight routed experts with their paired row.
+
+| Native coding comparison | Existing Q3 down projection | Paired weight reads |
+|---|---:|---:|
+| All 36 tasks, pooled wall decode tok/s | 169.12 | 170.83 |
+| Passing tok/s | 134.21 | 135.57 |
+| Pooled GPU decode tok/s | 179.36 | 179.30 |
+| Held-out wall decode tok/s | 170.85 | 172.17 |
+| Executable checks passed | 31/36 | 31/36 |
+
+All 36 responses matched in text, token counts, and finish reason. The median paired wall-clock increase was 1.03%, with a 95% task-bootstrap interval of 0.66% to 1.33% across one run per arm. The native verification suite passed all 96 checks.
+
+After deployment, the cold 23,559-token interval-merging request returned the same passing 637-token response as the previous build. It decoded at 143.40 tok/s, with 23,552 Engram rows and 2,886 draft-context rows processed on the Neural Engine.
+
 #### Time by native verifier stage
 
 The Kitani profile at `10895d6` recorded Metal 4 GPU timestamps inside the reusable target batches. The run captured 408 verifier cycles across 35 synthetic coding tasks, sampling absolute token offsets with remainder zero or one modulo eleven. Each cycle includes layer zero, layers 1–36, and the final three layers plus the full-vocabulary head. All 36 coding responses matched the uninstrumented worker in text, decoded length and finish reason. The short request without a sampled offset contributed to that response check.
