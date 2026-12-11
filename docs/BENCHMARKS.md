@@ -213,6 +213,16 @@ All six cold requests passed in both configurations. Five responses changed. Tot
 
 The serving build passed 94 native checks and 40 Python tests. It measured 164.0 decode tok/s across 36 short-context coding tasks. All 36 responses matched the preceding release in text, token count and finish reason, with 25 passing their executable checks.
 
+The scalar Q4 verifier also ran with one, four, eight, and sixteen split-KV partitions on the M5 Pro. The isolated GPU test used the existing attention and merge kernels. It covered query batches of two, four, and eight rows, with synthetic dense inputs and fifteen selection lists recorded from long native requests. The table reports the median paired time change against eight partitions across each group of fixtures.
+
+| Context and input | Fixtures | One partition | Four partitions | Sixteen partitions |
+|---|---:|---:|---:|---:|
+| 64–256 cached tokens, synthetic | 9 | −7.2% | −16.4% | +69.3% |
+| 512–2,040 cached tokens, synthetic | 9 | +42.2% | −2.2% | +19.5% |
+| Long context, recorded sparse selection lists | 15 | +4.2% | −2.1% | +10.6% |
+
+The four-partition variant changed 79 FP16 output values across the nine short fixtures. The largest absolute output difference across all variants was 0.000061. The production verifier keeps eight partitions.
+
 ### Adaptive prompt verification and Pi
 
 At a new matching passage the target verifies at most 32 rows. When every proposal matches and the next passage continues at the same source and output positions, the verifier expands to the configured width. The M5 GPU matrix units compute the output projection on wide batches, with a full-vocabulary argmax for every row. The tokenizer edit returned the same 564 decoded token IDs in a two-run matrix-head comparison with the prior projection.
@@ -649,6 +659,19 @@ The native shadow worker reproduced all 36 production responses and all 31 execu
 | Learned masks after position seven, 23 proposals | 2,852 | 2,601 | 5 | 4.651 | 66.84 |
 
 None of the drafts matched all 23 tokens. The suffix-only masks left the first seven proposals identical at every compared window. Among the 168 held-out windows where those seven were correct, they matched 451 suffix tokens compared with 466 for the original masks. The wide decode estimates charge 48.993 ms for sixteen target rows or 72.057 ms for twenty-four and credit each matching token before the confidence cutoff. Pi kept the production draft.
+
+#### Direct block prediction from target activations
+
+A smaller draft used the most recent target activations from layers 28 and 36 plus the current token embedding. A width-384 network predicted all 23 positions in one pass through learned position embeddings and a 3,349-token head. Training used 7,940 windows from passing coding tasks, with 1,419 windows from separate families for checkpoint selection. The held-out replay used the same 691 anchors and target token IDs as the native DFlash2 comparison. Exact native decode activations were available at the preceding position on 370 of those anchors. The other inputs came from the batched label capture.
+
+| Replay | Held-out anchors | Matching prefix tokens | First proposal matched | Four or more matched |
+|---|---:|---:|---:|---:|
+| Native DFlash2, 23 proposals | 691 | 2,867 | 585 | 322 |
+| Direct block with normalized hidden states | 691 | 139 | 108 | 0 |
+| Native DFlash2 suffix after seven correct proposals | 168 | 466 | 137 | 60 |
+| Direct suffix given the same seven correct proposals | 168 | 28 | 28 | 0 |
+
+The direct block got the first token right on eight of the 106 anchors where DFlash2 missed it. The native Core ML benchmark replayed all 691 inputs with FP16 weights. The package returned indices for 32 padded positions and took a median 0.161 ms including input packing and output handling. In the first 23 positions it matched 15,389 of 15,893 token IDs from the FP32 MLX replay. The CPU-plus-Neural Engine compute plan placed the convolution and argmax operations on the CPU. Aligning the vocabulary to 3,392 channels left the six convolutions on the CPU, and individual input and output projections also preferred the CPU when exported separately. Pi continues to use the original draft and Neural Engine context projection.
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
 
