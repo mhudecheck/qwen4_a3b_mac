@@ -2778,8 +2778,8 @@ inline float q3_dot_uint3_preloaded(X x, uint vec_base, uint3 p3, float2 sb) {
 }
 
 // Preloaded complete 64-weight Q3Block64 dot: f = {affine, p0, p1, p2}, g = {p3, p4, p5}.
-template <typename X>
-inline float q3_dot_block64_preloaded(X x, uint vec_base64, uint4 f, uint3 g) {
+template <bool CachedSum = false, typename X>
+inline float q3_dot_block64_preloaded(X x, uint vec_base64, uint4 f, uint3 g, float xs = 0.0f) {
     const float2 sb = float2(as_type<half2>(f.x));
     const uint4 ua = q3_split32(uint3(f.y, f.z, f.w));
     const uint4 ub = q3_split32(g);
@@ -2788,17 +2788,17 @@ inline float q3_dot_block64_preloaded(X x, uint vec_base64, uint4 f, uint3 g) {
     for (uint word = 0u; word < 4u; ++word) {
         const float4 x0 = q4_input4(x, vec_base64 + 2u * word);
         const float4 x1 = q4_input4(x, vec_base64 + 2u * word + 1u);
-        xsum += x0 + x1;
+        if constexpr (!CachedSum) xsum += x0 + x1;
         q3_24b_accum1(ua[word], x0, x1, q);
     }
     #pragma clang loop unroll(full)
     for (uint word = 0u; word < 4u; ++word) {
         const float4 x0 = q4_input4(x, vec_base64 + 8u + 2u * word);
         const float4 x1 = q4_input4(x, vec_base64 + 8u + 2u * word + 1u);
-        xsum += x0 + x1;
+        if constexpr (!CachedSum) xsum += x0 + x1;
         q3_24b_accum1(ub[word], x0, x1, q);
     }
-    const float xs = (xsum.x + xsum.y) + (xsum.z + xsum.w);
+    if constexpr (!CachedSum) xs = (xsum.x + xsum.y) + (xsum.z + xsum.w);
     const float qs = (q.x + q.y) + (q.z + q.w);
     return fma(qs, sb.x, xs * fma(4.0f, sb.x, sb.y));
 }
@@ -4978,6 +4978,23 @@ kernel void moe_prefill_scatter_add_kernel(constant MoEParams& p [[buffer(0)]],
     }
 }
 
+// A routed input's affine correction uses the same FP32 sum in every
+// output channel. Preserve q3_dot_block64_preloaded's addition order.
+// One group per row covers eight routed slots, skipping the shared slot.
+kernel void moe_q3_down_sums_kernel(constant MoEParams& p [[buffer(0)]],
+                                   device const half4* inter [[buffer(1)]],
+                                   device float* sums [[buffer(2)]],
+                                   uint row [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint blocks = 8u, slots = 8u;
+    const uint vec = (row * (slots + 1u) * blocks + tid) * 16u;
+    float4 sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 16u; j += 2u)
+        sum += float4(inter[vec + j]) + float4(inter[vec + j + 1u]);
+    sums[row * slots * blocks + tid] = (sum.x + sum.y) + (sum.z + sum.w);
+}
+
 // A compact pair-local union of the planner's sorted expert IDs.
 // Slot codes keep the original slot in bits 0–2 and the stable expert-order
 // parity in bit 3. A negative slot denotes absence in that row.
@@ -5036,11 +5053,11 @@ inline void build_down_pair_routes(constant MoEParams& p,
     }
 }
 
-inline void accumulate_down_pair_row(thread float2& acc, bool full_row, uint slot, float weight,
+inline void accumulate_down_pair_row(thread float2& acc, bool full_row, uint slot, float weight, float xs,
                                      device const half* input, uint vec_base, uint4 f, uint3 g) {
     if (full_row) {
         const auto x = AlignedHalfIn{reinterpret_cast<device const half4*>(input)};
-        const float y = q3_dot_block64_preloaded(x, vec_base, f, g);
+        const float y = q3_dot_block64_preloaded<true>(x, vec_base, f, g, xs);
         if (slot & 8u) acc.y = fma(weight, y, acc.y);
         else acc.x = fma(weight, y, acc.x);
     } else {
@@ -5058,7 +5075,8 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
     device const int* slots [[buffer(5)]], device const float* weights [[buffer(6)]],
     device const float* shared_weight [[buffer(7)]], device const uint* routed_down [[buffer(8)]],
     device const uchar* shared_down [[buffer(9)]], device float* output [[buffer(10)]],
-    device const float* inject [[buffer(11)]], uint2 group [[threadgroup_position_in_grid]],
+    device const float* inject [[buffer(11)]], device const float* sums [[buffer(12)]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]]) {
     constexpr uint h = 2048u, mid = 512u, top = 8u, words = 56u, shared_bytes = 288u;
@@ -5073,6 +5091,9 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
     const bool full_a = routes.count_a == top, full_b = routes.count_b == top;
     const auto x_slot = [&](uint r, uint slot) { return inter + ulong(r * (top + 1u) + slot) * mid; };
 
+    const auto block_sum = [&](uint r, uint slot) {
+        return sums[(r * top + (slot & 7u)) * 8u + block];
+    };
     const auto down = routed_down + ulong(col) * words + block * 7u;
     float2 a(0.0f), b(0.0f);
     for (uint i = 0; i < routes.count; ++i) {
@@ -5081,9 +5102,11 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
         const uint4 f = uint4(*reinterpret_cast<device const packed_uint4*>(w));
         const uint3 g = uint3(*reinterpret_cast<device const packed_uint3*>(w + 4u));
         if (sa < 16u)
-            accumulate_down_pair_row(a, full_a, sa, routes.weight_a[i], x_slot(row, sa & 7u), vec_base, f, g);
-        if (sb < 16u)
-            accumulate_down_pair_row(b, full_b, sb, routes.weight_b[i], x_slot(row + 1u, sb & 7u), vec_base, f, g);
+            accumulate_down_pair_row(a, full_a, sa, routes.weight_a[i], block_sum(row, sa),
+                                     x_slot(row, sa & 7u), vec_base, f, g);
+        if (two && sb < 16u)
+            accumulate_down_pair_row(b, full_b, sb, routes.weight_b[i], block_sum(row + 1u, sb),
+                                     x_slot(row + 1u, sb & 7u), vec_base, f, g);
     }
 
     const auto w = shared_down + ulong(col) * shared_bytes;
