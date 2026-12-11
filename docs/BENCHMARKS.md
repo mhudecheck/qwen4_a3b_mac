@@ -323,6 +323,33 @@ When the original query pairs would cross a partition boundary, the verifier now
 
 All 36 replies matched in text, token usage and finish reason. The new layout ran on 379 of 1,973 verifier cycles. Pooled wall throughput rose by 0.11%, with a task-bootstrap 95% interval of −0.16% to +0.36%. The cold 23,559-token input after the request-boundary restart produced the same passing 637-token reply at 146.88 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows.
 
+#### Specializing dense Q4 attention for the native head shape
+
+The dense verifier now specializes the existing scalar kernel for 256-dimensional heads, the native eight-way split and up to 2,048 aligned Q4 cache rows. For contiguous causal attention, it uses the query row and key positions directly. The same FP32 score reductions, online softmax rescaling and final accumulation serve the specialized and general layouts.
+
+| Starting context | Fixtures | Median paired GPU time reduction for attention and merge |
+|---|---:|---:|
+| 256–383 | 42 | 18.56% |
+| 384–511 | 35 | 18.17% |
+| 512–1,023 | 21 | 17.44% |
+| 1,024–2,040 | 28 | 17.01% |
+| All fixtures | 126 | 17.64% |
+
+All 126 fixtures preserved the partial weighted values, softmax statistics and merged FP16 outputs bit for bit. A separate online prototype shared one packed tile across two query rows. It had the same exact outputs on 77 fixtures at starting lengths 256–504. With four heads per group it took 20.81% longer by median. With two heads per group it took 4.01% longer.
+
+| Paired 36-task live run | General dense path | Specialized dense path |
+|---|---:|---:|
+| Pooled wall decode tok/s | 177.62 | 178.07 |
+| Pooled GPU decode tok/s | 187.63 | 187.92 |
+| Passing tok/s | 140.95 | 141.31 |
+| Held-out wall decode tok/s | 175.33 | 176.03 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+All 36 replies matched in text, token usage and finish reason. The specialization was eligible on 896 of 1,973 verifier cycles. The paired wall-throughput change was +0.26%, with a task-bootstrap 95% interval of -0.15% to +0.63%.
+
+The request-boundary restart passed the cold 23,559-token check. The identical 637-token reply decoded at 146.39 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows.
+
 ### Adaptive prompt verification and Pi
 
 A new match in consistent-verifier mode now checks its first eight target rows through the regular native verifier. When the entire segment agrees, the next matching segment can use the wide prompt-copy path. In the ratio-normalization task, the previous flow committed a short prompt copy using prefill arithmetic. The relative RMS difference in the next target input to the language head was 11.06% across the two draft profiles. The first selected token differed 141 positions later.
@@ -450,6 +477,12 @@ The benchmark used native route lists and Kitani weights from layers 0, 9 and 21
 | Pack the existing planner slots | 57/84 | 0.29% |
 
 The atomic variant also passed all 97 native checks. Pi retains the existing route format. The split-boundary release decoded 8,415 tokens in 47.30 seconds across the coding suite. At those output lengths, 300 tok/s would require 28.05 seconds, a 40.69% reduction in decode time.
+
+#### Expert dispatch and preloading trials
+
+On 36 captured routing plans with real Kitani weights, decoding each shared Q3 down block once for both rows was bit-identical and took 2.49% longer by median. Preloading one expert ahead took 3.26% longer. Issuing two loads before their dot products took 16.10% longer. Combining preloading with shared decode took 5.58% longer.
+
+Five Q3 gate/up layouts reproduced all routed FP16 values and shared coefficients on 84 captured routing plans. Flattening the grid with adjacent experts per output tile reduced median GPU time by 0.09%. The layouts that packed multiple experts into one threadgroup or folded the expert grid into a loop took 0.64–5.38% longer. Pi continues to use the existing expert layouts.
 
 #### Reducing the number of routed experts during verification
 

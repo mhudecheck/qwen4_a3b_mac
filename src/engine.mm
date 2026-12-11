@@ -10643,9 +10643,9 @@ void verify_sparse_qsa_mpp(Metal4Runtime& rt, const PipelineCache& pipes, Compar
 }
 
 void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr, Random& rng) {
-    vr.test("Q4 batched QSA pairs short and medium splits with identical partials", [&](Comparison& check) {
+    vr.test("Q4 batched QSA dense and paired paths with identical partials", [&](Comparison& check) {
         Arena mem(rt);
-        constexpr std::uint32_t cap = 264, partitions = SpecVerifyPlan::qsa_partitions;
+        constexpr std::uint32_t cap = 2056, partitions = SpecVerifyPlan::qsa_partitions;
         auto fixture_rng = rng;
         const auto state = qsa_state(mem, cap, true);
         fill_qsa_q4_fixture(rt, state, cap, fixture_rng);
@@ -10665,7 +10665,8 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
 
         for (const std::uint32_t rows : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
             for (const std::uint32_t pos : {0u, 1u, 7u, 8u, 16u, 63u, 128u - rows, 129u - rows,
-                                            127u, 128u, 136u, 191u, 255u - rows, 256u - rows, 257u - rows}) {
+                                            127u, 128u, 136u, 191u, 255u - rows, 256u - rows, 257u - rows,
+                                            281u, 504u, 1024u, 2048u - rows, 2049u - rows}) {
                 const auto step = make_decode_step_state(pos, cap, rows);
                 Batch batch(rt, "Q4 paired attention parity");
                 // A zero union count selects the full scalar implementation.

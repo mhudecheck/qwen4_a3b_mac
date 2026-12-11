@@ -3951,13 +3951,14 @@ struct QsaFlashScratch {
     float scores[2][4][32];
 };
 
+template <bool FixedDense = false>
 inline void qsa_sparse_attn_flash_batch_q4kv(
     threadgroup QsaFlashScratch& scratch,
     constant DecodeStepState& step, device const half* query, device const uchar* key_cache,
     device const uchar* value_cache, device const int* selected, device float* partial_o,
     device float2* partial_ml, uint3 group, uint3 num_groups, uint tid, uint sg, uint lane) {
     constexpr uint q_heads = 16, kv_heads = 2, q_per_tg = 4;
-    const uint d = step.head_dim;
+    const uint d = FixedDense ? 256u : step.head_dim;
     const uint M = step.query_tokens;
     const uint gqa_grp = group.x, part = group.y, row = group.z;
     const uint num_parts = num_groups.y;
@@ -3966,8 +3967,8 @@ inline void qsa_sparse_attn_flash_batch_q4kv(
         (d & 31u) != 0u)
         return;
 
-    const uint batch = row / M;
-    const uint m = row % M;
+    const uint batch = FixedDense ? 0u : row / M;
+    const uint m = FixedDense ? row : row % M;
     const uint kv_len_m = step.pos + m + 1u;
     if (kv_len_m > step.kv_capacity) return;
 
@@ -3975,7 +3976,7 @@ inline void qsa_sparse_attn_flash_batch_q4kv(
     const uint gs = step.group_size;
     const uint group_budget = gs != 0 ? step.token_budget / gs : 0u;
     const uint complete_m = gs != 0 ? (kv_len_m / gs) : 0u;
-    const bool use_identity = (gs == 0) || (group_budget == 0) || (complete_m <= group_budget);
+    const bool use_identity = FixedDense || (gs == 0) || (group_budget == 0) || (complete_m <= group_budget);
     const uint sel_width = step.token_budget + (gs > 0 ? gs - 1u : 0u);
     const uint total_items = use_identity ? kv_len_m : sel_width;
 
@@ -3999,9 +4000,9 @@ inline void qsa_sparse_attn_flash_batch_q4kv(
     device const uchar* k_base = key_cache + (ulong(batch) * step.kv_capacity * kv_heads + kv_head) * head_bytes;
     device const uchar* v_base = value_cache + (ulong(batch) * step.kv_capacity * kv_heads + kv_head) * head_bytes;
     device const int* indices = selected + ulong(row) * sel_width;
-    const bool k_aligned4 = ((head_bytes & 3u) == 0u) && ((reinterpret_cast<ulong>(k_base) & 3ul) == 0ul);
-    const bool v_aligned4 = ((head_bytes & 3u) == 0u) && ((reinterpret_cast<ulong>(v_base) & 3ul) == 0ul);
-    const bool full_d256 = (d == 256u) && k_aligned4 && v_aligned4;
+    const bool k_aligned4 = FixedDense || ((head_bytes & 3u) == 0u) && ((reinterpret_cast<ulong>(k_base) & 3ul) == 0ul);
+    const bool v_aligned4 = FixedDense || ((head_bytes & 3u) == 0u) && ((reinterpret_cast<ulong>(v_base) & 3ul) == 0ul);
+    const bool full_d256 = FixedDense || ((d == 256u) && k_aligned4 && v_aligned4);
 
     // Reuse the query cache for even-nibble partials after the last score barrier.
     auto q_even = scratch.query;
@@ -4505,14 +4506,18 @@ kernel void qsa_sparse_attn_flash_batch_q4kv_kernel(
     };
     threadgroup Scratch scratch;
     const uint kv_len = step.pos + step.query_tokens;
-    if (step.head_dim == 256u && num_groups.y == 8u && num_groups.z == step.query_tokens &&
-        kv_len <= min(step.kv_capacity, uint(qsa_short_cache_tokens)) && kv_len <= step.token_budget &&
-        ((reinterpret_cast<ulong>(key_cache) | reinterpret_cast<ulong>(value_cache)) & 3ul) == 0ul) {
+    const bool fixed_dense = step.head_dim == 256u && num_groups.y == qsa_verify_partitions &&
+        num_groups.z == step.query_tokens && kv_len <= min(step.kv_capacity, step.token_budget) &&
+        ((reinterpret_cast<ulong>(key_cache) | reinterpret_cast<ulong>(value_cache)) & 3ul) == 0ul;
+    if (fixed_dense && kv_len <= qsa_short_cache_tokens) {
         // Four groups write eight unchanged logical partitions. The remaining
         // groups are empty, so short and long contexts can share a verifier ICB.
         if (group.y < 4u)
             qsa_sparse_attn_short_q4kv(scratch.short_tile, step, query, key_cache, value_cache,
                                         partial_o, partial_ml, group, tid, sg, lane);
+    } else if (fixed_dense) {
+        qsa_sparse_attn_flash_batch_q4kv<true>(scratch.full, step, query, key_cache, value_cache, selected,
+                                              partial_o, partial_ml, group, num_groups, tid, sg, lane);
     } else {
         qsa_sparse_attn_flash_batch_q4kv(scratch.full, step, query, key_cache, value_cache, selected,
                                          partial_o, partial_ml, group, num_groups, tid, sg, lane);
