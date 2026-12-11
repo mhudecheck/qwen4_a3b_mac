@@ -211,6 +211,22 @@ The matrix trial extended the existing SIMD-group projection and convolution fro
 
 The GPU-sized grid used the router's existing count of distinct experts to launch only the selected experts and the shared expert. A Metal 4 indirect grid dispatch replaced the fixed-grid indirect command buffer range for each gate/up call. All texts, decoded lengths and finish reasons matched the serving control. The full-suite timing gain was 0.26%, with 31 of 36 matched requests running faster. Pi resumed the fixed-grid profile after the diagnostic. [Metal 4 indirect grid dispatch](https://developer.apple.com/documentation/metal/mtl4computecommandencoder/dispatchthreadgroups%28indirectbuffer%3Athreadsperthreadgroup%3A%29)
 
+#### Q3 expert gate/up projection layouts
+
+An isolated Metal benchmark used real Kitani weights from layers 0, 9 and 21 and eight activations captured from the synthetic coding suite. It tested 45 combinations of layer, verifier width and routing pool. The route fixture chose eight distinct experts per token from pools of 12, 24 or 64. The timings are medians of warmed measurements. Each cell pairs a candidate with the control measured in the same run.
+
+| Eight verifier rows | 12-expert pool, control / trial µs | 24-expert pool, control / trial µs | 64-expert pool, control / trial µs |
+|---|---:|---:|---:|
+| FP32 SIMD matrix | 131.0 / 132.2 | 146.1 / 196.9 | 168.6 / 291.5 |
+| Grouped MPP with FP16 activation input | 132.4 / 141.1 | 147.0 / 258.1 | 170.3 / 404.9 |
+| Original Q3 codes with separated affine values and payload word planes | 135.2 / 132.4 | 147.5 / 144.5 | 174.0 / 167.8 |
+
+The FP32 matrix changes the summation order while retaining the same half-precision decoded weights. It agreed on 99.54% of the 995,328 FP16 routed outputs. The grouped MPP trial reused the prefill kernel's matrix path at every routed row count. It was slower on all 45 fixtures, with worst relative RMS difference of 0.00042. It excludes the cost of gathering and scattering rows. The two custom MPP tiles that staged FP32 activations as one or two FP16 fragments failed the numerical check. [Metal Performance Primitives programming guide](https://developer.apple.com/download/files/Metal-Performance-Primitives-Programming-Guide.pdf)
+
+Both lossless layouts matched all 995,328 values and used the original byte count per expert. The layout with separate payload word planes improved 43 of 45 fixtures, with a 2.27% median paired kernel speedup. Testing 128 or 512 threads per group, or processing two output tiles per group, yielded no consistent improvement. A separate FP32 two-accumulator prototype was 1.1% slower by median and changed 767 routed outputs.
+
+A read-only test traversed every packed Q3 word for the routed experts and reduced a checksum on the GPU. At eight rows with the 24-expert pool it took a median 47.3 µs, compared with 145.0 µs for gated projection. With the 64-expert pool those times were 120.6 and 172.2 µs respectively. The repeated single-layer reads can benefit from cache residency. Native generation uses the original layout and gate/up kernel.
+
 ### Metal prefill timeout recovery
 
 On December 11 a native prefill submission exceeded Metal's execution time limit while a second full-size benchmark instance was running on the 24 GiB laptop. The interactive server recovered after the competing instance stopped. Large prompt chunks are now submitted in groups of four transformer layers while preserving their original token tile size. A timeout before any response tokens are emitted triggers one cold-worker retry with a smaller prompt chunk. A failure after streaming has started is surfaced to the caller. With the fix deployed, the server completed a 20,558-token prompt and generated 233 tokens. A separate 8,211-token handoff-code lookup returned the correct answer. A more demanding 17,974-token Pi lookup among numbered records completed but returned the adjacent record’s value.
