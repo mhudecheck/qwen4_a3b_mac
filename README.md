@@ -4,7 +4,7 @@ A custom bare-metal C++20 / Objective-C++ / Metal 4 inference engine for **Qwen4
 
 ---
 
-By default, draft acceptance uses the canonical single-token target (`verifier=greedy`) to preserve greedy token IDs. Pass `--parallel-verify` to enable the faster batched verifier. Floating-point rounding can change near-tie token selections across verification widths. [Benchmark methodology](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+By default, draft acceptance uses the canonical single-token target (`verifier=greedy`) to preserve greedy token IDs. Pass `--parallel-verify` to enable the faster batched verifier. Floating-point rounding can change near-tie token selections across verification widths. [Technical review](wiki.md) · [Benchmark methodology](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Benchmarks on Apple M5 Pro (307 GB/s)
 
@@ -12,12 +12,13 @@ By default, draft acceptance uses the canonical single-token target (`verifier=g
 
 Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4 KV and a configured capacity of 262,144 tokens. Decode rates exclude prefill and include drafting, verification and rollback. [Pi coding profile](#kitani-qwen4-35b-a3b-uncensored)
 
-| Workload | Before sparse attention update | Current profile | Executable checks |
+| Workload | Previous verifier | Packed DeltaNet verifier | Executable checks |
 |---|---:|---:|---:|
-| 36 short coding tasks in Python, JavaScript and SQLite | 163.8 tok/s | **164.0 tok/s** | 25/36 passed in both runs |
-| Six cold coding prompts from 3,431 to 23,559 tokens | 142.3 tok/s | **145.9 tok/s** | 6/6 passed in both runs |
+| 36 fresh-coding tasks in Python, JavaScript and SQLite | 180.50 tok/s | **182.41 tok/s** | 31/36 passed in both runs |
+| Passing output across all 36 tasks, including time spent on failed checks | 143.25 tok/s | **144.75 tok/s** | 31/36 passed in both runs |
+| 12 held-out tasks in the same suite | 178.01 tok/s | **180.34 tok/s** | 9/12 passed in both runs |
 
-Each task ran once per profile. All 36 short responses matched in text, decoded length and finish reason. Both Neural Engine paths ran on the longest prompt. The serving build passed 94 native checks and 40 Python tests. An earlier tokenizer edit with prompt copying reached 344.0 tok/s. [Sparse attention results](docs/BENCHMARKS.md#m5-attention-during-verification) · [Prompt-copy results](docs/BENCHMARKS.md#overlapping-draft-context-with-target-verification)
+Each task ran once per profile. All 36 responses matched in text, token usage and finish reason. After the request-boundary restart, the cold 23,559-token request returned the same passing 637-token reply at 149.34 decode tok/s, with both Neural Engine projections active. The native suite passed 97 checks each on seeds 0 and 1. [Paired benchmark and cold check](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
 
 ### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 
