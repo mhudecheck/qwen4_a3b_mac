@@ -445,11 +445,53 @@ The 828 held-out anchors from the paired draft capture also provided a width-pol
 
 Only six held-out anchors accepted all fifteen proposals. The last row selects the sixteen-row path at 42 anchors using hindsight and incurs no width-selection cost. The best tested policy on the passing training tasks used the serving width. Pi continues to use that width.
 
+#### Vocabulary coverage and longer native drafts
+
+A native shadow run captured the fifteen-proposal draft's last MLP activations, scores and candidate IDs at 2,128 positions across the 36 coding tasks. It provided 2,043 windows with fifteen known target labels. Its drafting scores and paths matched the previous capture. All serving responses matched in text, decoded length and finish reason, with 25 checks passing.
+
+| Candidate availability on 828 held-out anchors | Accepted proposals before the first miss | Anchors matching all 15 | Estimated tok/s with sixteen-row verification |
+|---|---:|---:|---:|
+| Native selector, confidence cutoff removed | 2,887 | 6 | 84.49 |
+| Perfect ranking within the original top sixteen candidates | 5,063 | 51 | 133.98 |
+| Target token anywhere in the 32,768-token shortlist | 8,667 | 417 | 215.95 |
+| Target token available at every position | 12,420 | 828 | 301.30 |
+
+The estimates add one target bonus token per anchor and charge the measured fifteen-proposal draft time and 48.99 ms for each verifier call. An adaptive replay with advance knowledge of the accepted prefix and a choice of seven or fifteen proposals reached 185.35 tok/s for the top-sixteen oracle and 255.45 tok/s for the full-shortlist oracle. This assumes the oracle incurs zero extra selection, scoring and rollback costs.
+
+A second native shadow run compared the same draft at fifteen and twenty-three proposals with the serving shortlist and the full vocabulary. The table uses the 806 held-out positions with 23 known target labels. Both widths used the same populated KV ring and proposal selection. All twelve serving responses matched the control, including the seven that passed their checks.
+
+| Proposals | Draft vocabulary | Median draft wall ms | Accepted with 0.4 cutoff | Accepted without cutoff | Anchors accepting at least 15 |
+|---|---|---:|---:|---:|---:|
+| 15 | 32,768 tokens | 4.072 | 2,580 | 2,768 | 6 |
+| 15 | Full vocabulary | 8.266 | 3,102 | 3,334 | 15 |
+| 23 | 32,768 tokens | 5.108 | 2,583 | 2,775 | 6 |
+| 23 | Full vocabulary | 11.481 | 3,106 | 3,347 | 15 |
+
+Neither twenty-three-proposal arm matched all 23 labels at any anchor, even with advance knowledge of the target token within each row's top sixteen candidates. Full-vocabulary scoring improved the first fifteen predictions and roughly doubled the median cost of the fifteen-proposal draft.
+
+A separate target shadow run verified three eight-row tiles at one position from each held-out task. It used recorded shortlist proposals, prioritizing positions where the confidence cutoff retained at least fifteen proposals, then positions with longer accepted prefixes. All three layouts matched all 24 predictions and the saved prefix state byte for byte. All twelve serving responses matched the control, with seven checks passing.
+
+| Twenty-four-row native verifier | Median target wall ms | Median target GPU ms | Estimated tok/s with recorded proposals | Perfect-acceptance ceiling tok/s |
+|---|---:|---:|---:|---:|
+| Three successive eight-row passes | 78.940 | 78.750 | 150.75 | 285.63 |
+| Interleaved tiles with shared activation scratch and expert routing | 73.096 | 72.902 | 161.99 | 306.92 |
+| Also share DeltaNet input weight decoding | 72.057 | 71.870 | 164.01 | 310.76 |
+
+The estimates include the measured draft wall time and exclude checkpoint copies, rollback and draft-state updates. The recorded drafts emitted 152 tokens including target bonuses at the twelve selected positions. The complete 806-position replay in the preceding table reflects the acceptance distribution more broadly. Pi serves the seven-proposal policy.
+
 #### Draft fitting and acceptance
 
 Draft-only experiments used held-out Kitani traces. Fitting the draft's final-normalization gains improved training loss, while mean accepted prefix length on 48 anchors from four held-out tasks shifted from 5.583 to 5.563 at width fifteen. A lookahead search over the selector's top sixteen tokens chose its horizon, discount and margin from 84 anchors on separate training tasks. On the 48 held-out anchors, stock accepted 268 total prefix tokens at width fifteen and lookahead accepted 260. An oracle restricted to the same stock candidate lists could accept 386. These offline comparisons used the same emitted target token IDs.
 
 At the first rejected proposal in that width-fifteen reference replay, 38 of 46 target tokens were in the draft head's candidate list. In a separate native width-seven replay with the confidence cutoff removed, 600 of 893 first rejected proposals had the target token in the shortlist head's top sixteen. The native replay covered 1,053 held-out anchors. These counts separate selector misses from tokens missing in the candidate lists.
+
+A rank-32 correction to the last draft MLP down projection was fitted on captured native fifteen-proposal activations. Four passing training tasks selected the training step and scale. The fit used the target's previous token and included the positive target token, the native candidates and hard negatives from an adjacent position. The replay folded input scaling into FP16 correction weights, applied both causal convolution taps, and recomputed the full serving shortlist for each row before running the selector. The recomputed control reproduced 14,863 of 14,880 native proposals across validation and held-out positions. Pi continues to use the original draft.
+
+| Fifteen-proposal replay on 828 held-out anchors | Accepted without confidence cutoff | Accepted at the 0.4 cutoff | Target rows at the cutoff | Anchors accepting all 15 without cutoff |
+|---|---:|---:|---:|---:|
+| Recorded native control | 2,887 | 2,693 | 5,270 | 6 |
+| Recomputed shortlist control | 2,888 | 2,693 | 5,269 | 6 |
+| Rank-32 correction | 2,898 | 2,693 | 5,273 | 6 |
 
 A rank-eight correction folded into the draft selector's existing FP16 projection improved the first held-out sample by two accepted tokens. On 33 fully disjoint held-out windows it lost seven. On 192 further anchor positions, including windows with overlapping label ranges, it improved by one. The trials kept the learned weights and scale fixed.
 
