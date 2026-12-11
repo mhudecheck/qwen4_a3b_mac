@@ -571,6 +571,33 @@ A paired native capture with draft-context overlap recorded both draft widths at
 
 The seven- and fifteen-proposal calls took median wall times of 2.46 and 4.08 ms on the held-out positions. The wider call used an already populated draft KV cache. The replay holds generation positions fixed and uses median target costs from the training split for alternate verifier widths, with zero additional charge to bridge the two verifier calls. The hypothetical single-pass verifier would need to average at most 10.07 ms per cycle after drafting to reach 300 tok/s on these confidence-gated proposals. Pi serves the seven-proposal policy.
 
+#### Packing DeltaNet verifier matrix operands
+
+The native verifier packs each eight-channel Q4 projection tile in SIMD lane order and stores its centered FP16 biases. It packs the live FP32 input rows into the same fragment order. The existing matrix multiply, causal convolution and prefix rollback retain their operation order. The cached weight copy occupies 407.11 MiB and is enabled when the estimated target and draft allocations fit together in the Metal working set.
+
+| Isolated projection and convolution | Fixtures with lower GPU time | Median paired GPU time reduction |
+|---|---:|---:|
+| Pack inputs | 20/21 | 2.63% |
+| Pack weights | 20/21 | 4.81% |
+| Pack both operands | 21/21 | 5.84% |
+
+The benchmark used Kitani weights from three DeltaNet layers and widths two through eight. It included the input transpose and compared QKV, Z, A, B, the convolution output, and both convolution-state buffers bit for bit. The native regression also compared the state after partial rollback.
+
+The same activation transpose was slower on the routed expert gate/up projection. On the 84 previously recorded route fixtures, median projection time increased by 2.20% including the transpose, or 1.20% with the inputs packed before timing. The outputs and shared-expert coefficients matched bit for bit. Pi uses the existing expert layout.
+
+| Paired 36-task live run | Serving DeltaNet projection | Packed DeltaNet projection |
+|---|---:|---:|
+| Pooled wall decode tok/s | 180.50 | 182.41 |
+| Pooled GPU decode tok/s | 190.95 | 193.20 |
+| Passing tok/s | 143.25 | 144.75 |
+| Held-out wall decode tok/s | 178.01 | 180.34 |
+| Executable coding checks passed | 31/36 | 31/36 |
+| Held-out checks passed | 9/12 | 9/12 |
+
+All 36 replies matched in text, token usage and finish reason. Both test arms held the packed weights resident. The candidate used them on all 1,973 recorded verifier cycles. The paired wall-throughput change was +1.05%, with a task-bootstrap 95% interval of +0.56% to +1.50%.
+
+The request-boundary restart passed the cold 23,559-token check. The identical 637-token reply decoded at 149.34 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows.
+
 #### Single-pass verification of longer drafts
 
 On M5 Pro with the `10895d6` serving weights and configuration, a diagnostic ran both versions of the full-vocabulary target head on 144 positions from the 36-task Kitani coding suite. Each task contributed one position per width. The probe used recorded fifteen-proposal DFlash2 drafts, prioritizing positions where the confidence policy retained enough proposals for the measured width. The engine restored the native state after each shadow pass. All 36 serving responses matched the control in text, decoded length and finish reason, with 25 executable checks passing.

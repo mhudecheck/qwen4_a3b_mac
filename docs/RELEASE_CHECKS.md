@@ -23,6 +23,8 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 | Dense specialization after restart | The cold 23,559-token request returned the identical passing reply at 146.39 tok/s with both Neural Engine projections. |
 | Packed full-vocabulary verification | All 87 recorded activation rows preserved the winning token and nonfinite status. The paired coding rates were 177.68 and 180.84 tok/s, with identical replies and the same 31 executable passes. |
 | Packed vocabulary head after restart | The cold 23,559-token request returned the identical passing reply at 146.39 tok/s with both Neural Engine projections. |
+| Packed DeltaNet verifier | All 21 isolated fixtures matched bit for bit, with a 5.84% median GPU time reduction. The paired coding rates were 180.50 and 182.41 tok/s, with identical replies and the same 31 executable passes. |
+| Packed DeltaNet verifier after restart | The cold 23,559-token request returned the identical passing reply at 149.34 tok/s with both Neural Engine projections. |
 
 The [updated benchmark tables](BENCHMARKS.md#integrated-server-validation) report the per-task timing, reasoning retry and draft experiments.
 

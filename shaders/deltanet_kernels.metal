@@ -1010,7 +1010,7 @@ inline void dn_in_proj_conv1d_batch_chunk(constant DeltaNetParams& p,
 
 // Each SIMD computes eight output channels for up to eight verifier positions.
 // Metal's SIMD matrix layout distributes two neighboring columns per lane.
-template <uint M>
+template <uint M, bool Packed = false>
 inline void dn_project_verify_matrix(constant DeltaNetParams& p,
         device const float* mixed, device const uchar* first_weight, uint first_row, uint batch,
         uint qkv_dim, uint z_dim, uint ab_dim, uint lane,
@@ -1027,11 +1027,16 @@ inline void dn_project_verify_matrix(constant DeltaNetParams& p,
     device const float* x_odd = x + min(col + 1u, M - 1u) * k;
     auto acc = make_filled_simdgroup_matrix<float, 8, 8>(0);
     for (uint b = 0; b < k / 64; ++b) {
-        const half2 affine = reinterpret_cast<device const half2*>(weight + k / 2)[b];
-        const half bias = half(fma(8.0f, float(affine.x), float(affine.y)));
+        const half2 affine = Packed ? reinterpret_cast<device const half2*>(first_weight + 8192u)[b * 8u + row]
+                                           : reinterpret_cast<device const half2*>(weight + k / 2)[b];
+        const half bias = Packed ? affine.y : half(fma(8.0f, float(affine.x), float(affine.y)));
+        const auto packed = reinterpret_cast<device const uint*>(first_weight + b * 256u);
+        const uint lo = Packed ? packed[lane] : 0u;
+        const uint hi = Packed ? packed[lane + 32u] : 0u;
         #pragma clang loop unroll(full)
         for (uint step = 0; step < 8; ++step) {
-            const uint pair = weight[b * 32 + step * 4 + col / 2];
+            const uint pair = Packed ? ((step < 4u ? lo : hi) >> (8u * (step & 3u))) & 255u
+                                            : weight[b * 32 + step * 4 + col / 2];
             const uint codes = (pair & 15u) | ((pair & 240u) << 12);
             const half2 q = as_type<half2>(codes | 0x64006400u) - half2(1032.0h);
             const half2 value = fma(q, half2(affine.x), half2(bias));
@@ -1039,8 +1044,14 @@ inline void dn_project_verify_matrix(constant DeltaNetParams& p,
             w_frag.thread_elements()[0] = float(value.x);
             w_frag.thread_elements()[1] = float(value.y);
             const uint j = b * 64 + step * 8 + row;
-            x_frag.thread_elements()[0] = x_even[j];
-            x_frag.thread_elements()[1] = x_odd[j];
+            if constexpr (Packed) {
+                const float2 inputs = reinterpret_cast<device const float2*>(mixed)[(b * 8u + step) * 32u + lane];
+                x_frag.thread_elements()[0] = inputs.x;
+                x_frag.thread_elements()[1] = inputs.y;
+            } else {
+                x_frag.thread_elements()[0] = x_even[j];
+                x_frag.thread_elements()[1] = x_odd[j];
+            }
             simdgroup_multiply_accumulate(acc, w_frag, x_frag, acc);
         }
     }
@@ -1084,6 +1095,44 @@ inline void dn_project_verify_matrix(constant DeltaNetParams& p,
 //  11: device float* a_out                [B, M, ab_dim]  FP32 out
 //  12: device float* b_out                [B, M, ab_dim]  FP32 out
 //  13: device half* qkv_raw_out           [B, M, qkv_dim] FP16 out (pre-conv raw QKV for rollback)
+template <bool Packed>
+inline void dn_project_verify_matrix_rows(constant DeltaNetParams& p, device const float* mixed_in,
+    device const uchar* weight, uint first, uint batch, uint qkv_dim, uint z_dim, uint ab_dim, uint lane,
+    device half* conv_state, device half* conv_state_backup, device const half* conv_w,
+    device float* convolved_out, device float* z_out, device float* a_out, device float* b_out,
+    device half* qkv_raw_out) {
+    switch (p.seq_len) {
+    case 2u:
+        dn_project_verify_matrix<2, Packed>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                     conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        break;
+    case 3u:
+        dn_project_verify_matrix<3, Packed>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                     conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        break;
+    case 4u:
+        dn_project_verify_matrix<4, Packed>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                     conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        break;
+    case 5u:
+        dn_project_verify_matrix<5, Packed>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                     conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        break;
+    case 6u:
+        dn_project_verify_matrix<6, Packed>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                     conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        break;
+    case 7u:
+        dn_project_verify_matrix<7, Packed>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                     conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        break;
+    case 8u:
+        dn_project_verify_matrix<8, Packed>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+                     conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+        break;
+    }
+}
+
 kernel void deltanet_in_proj_conv1d_q4_g64_batch_kernel(
     constant DeltaNetParams& p [[buffer(0)]],
     device const float* mixed_in [[buffer(1)]],
@@ -1121,36 +1170,8 @@ kernel void deltanet_in_proj_conv1d_q4_g64_batch_kernel(
         if (first >= total_rows) return;
         device const uchar* weight = dn_proj_weight_row(first, qkv_dim, z_dim, ab_dim, 1152u,
                                             w_qkv_q4_g64, w_z_q4_g64, w_a_q4_g64, w_b_q4_g64);
-        switch (p.seq_len) {
-        case 2u:
-            dn_project_verify_matrix<2>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
-                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
-            break;
-        case 3u:
-            dn_project_verify_matrix<3>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
-                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
-            break;
-        case 4u:
-            dn_project_verify_matrix<4>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
-                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
-            break;
-        case 5u:
-            dn_project_verify_matrix<5>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
-                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
-            break;
-        case 6u:
-            dn_project_verify_matrix<6>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
-                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
-            break;
-        case 7u:
-            dn_project_verify_matrix<7>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
-                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
-            break;
-        case 8u:
-            dn_project_verify_matrix<8>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
-                         conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
-            break;
-        }
+        dn_project_verify_matrix_rows<false>(p, mixed_in, weight, first, batch, qkv_dim, z_dim, ab_dim, lane,
+            conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
         return;
     }
 
@@ -1196,6 +1217,49 @@ kernel void deltanet_in_proj_conv1d_q4_g64_batch_kernel(
         }
     }
 }
+
+kernel void deltanet_in_proj_conv1d_q4_g64_packed_kernel(
+    constant DeltaNetParams& p [[buffer(0)]],
+    device const float* mixed_in [[buffer(1)]],
+    device const uchar* w_qkv_q4_g64 [[buffer(2)]],
+    device const uchar* w_z_q4_g64 [[buffer(3)]],
+    device const uchar* w_a_q4_g64 [[buffer(4)]],
+    device const uchar* w_b_q4_g64 [[buffer(5)]],
+    device half* conv_state [[buffer(6)]],
+    device half* conv_state_backup [[buffer(7)]],
+    device const half* conv_w [[buffer(8)]],
+    device float* convolved_out [[buffer(9)]],
+    device float* z_out [[buffer(10)]],
+    device float* a_out [[buffer(11)]],
+    device float* b_out [[buffer(12)]],
+    device half* qkv_raw_out [[buffer(13)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]) {
+    if (group.y != 0 || p.batch_size != 1u || p.hidden_size != 2048u || p.seq_len < 2u || p.seq_len > 8u) return;
+    const uint value_dim = p.num_value_heads * p.value_head_dim;
+    const uint qkv_dim = 2u * p.num_key_heads * p.key_head_dim + value_dim;
+    const uint ab_dim = p.num_value_heads;
+    const uint first = (group.x * simd_count + sg) * 8u;
+    if (first >= qkv_dim + value_dim + 2u * ab_dim) return;
+    device const uchar* weight = dn_proj_weight_row(first, qkv_dim, value_dim, ab_dim, 1152u,
+                                    w_qkv_q4_g64, w_z_q4_g64, w_a_q4_g64, w_b_q4_g64);
+    dn_project_verify_matrix_rows<true>(p, mixed_in, weight, first, 0u, qkv_dim, value_dim, ab_dim, lane,
+        conv_state, conv_state_backup, conv_w, convolved_out, z_out, a_out, b_out, qkv_raw_out);
+}
+
+kernel void deltanet_pack_verify_fragments_kernel(
+    constant DeltaNetParams& p [[buffer(0)]], device const float* mixed [[buffer(1)]],
+    device float2* packed [[buffer(2)]], uint2 t [[thread_position_in_grid]]) {
+    const uint lane = t.x, block = t.y;
+    const uint row = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+    const uint col = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+    const auto j = block * 8u + row;
+    packed[block * 32u + lane] = float2(mixed[min(col, p.seq_len - 1u) * 2048u + j],
+                                         mixed[min(col + 1u, p.seq_len - 1u) * 2048u + j]);
+}
+
 
 // Part C: Tiny conv1d state rollback kernel (called ONLY on partial speculative rejection: 0 <= accepted < M).
 // Restores conv_state bit-exactly from conv_state_backup + first `p.seq_len` (= accepted) raw FP16 QKV tokens.

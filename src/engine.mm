@@ -134,6 +134,8 @@ constexpr auto moe_router_proj_batch = "moe_router_proj_batch_kernel"sv;
 constexpr auto moe_dedup_plan = "moe_dedup_plan_kernel"sv;
 constexpr auto moe_q4_gu_dedup = "moe_q4_gate_up_dedup_kernel"sv;
 constexpr auto moe_q4_dr_dedup = "moe_q4_down_dedup_kernel"sv;
+constexpr auto dn_pack_verify_fragments = "deltanet_pack_verify_fragments_kernel"sv;
+constexpr auto dn_in_proj_conv_packed = "deltanet_in_proj_conv1d_q4_g64_packed_kernel"sv;
 constexpr auto dn_in_proj_conv_batch = "deltanet_in_proj_conv1d_q4_g64_batch_kernel"sv;
 constexpr auto dn_conv_rollback = "deltanet_conv1d_rollback_kernel"sv;
 constexpr auto dn_regtiled_verify = "deltanet_decode_regtiled_verify_kernel"sv;
@@ -222,7 +224,7 @@ constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2_screen
     hc_pack_streams, hc_q4_down_fused_batch, hc_q4_up_repacked_batch, lm_q4_g64_argmax_batch, lm_head_pack_input, lm_q4_g64_argmax_packed, argmax2_safe_batch, logits_argmax_stripes,
     lm_q4_g64_shortlist_argmax, mtp_pre_fc_norm, mtp_fc_proj_sq,
     moe_router_proj_batch, moe_dedup_plan, moe_q4_gu_dedup, moe_q4_dr_dedup,
-    dn_in_proj_conv_batch, dn_conv_rollback, dn_regtiled_verify, dn_regtiled_commit, dn_verify_rows, dn_commit_rows,
+    dn_in_proj_conv_batch, dn_pack_verify_fragments, dn_in_proj_conv_packed, dn_conv_rollback, dn_regtiled_verify, dn_regtiled_commit, dn_verify_rows, dn_commit_rows,
     qsa_qkv_idx_proj_batch, qsa_norm_rope_batch, qsa_ring_rollback,
     qsa_idx_score_batch, qsa_idx_topk_batch, qsa_sparse_flash_batch, qsa_sparse_combine_batch,
     ple_fp32_batch, ple_history_rollback,
@@ -2273,9 +2275,41 @@ void repack_hc_mix_up(const std::byte* src, std::byte* dst) {
     }
 }
 
+constexpr std::uint64_t packed_delta_row_bytes = format::q4_g64_row_bytes(H);
+constexpr std::uint64_t packed_delta_layer_bytes = (DQKV + DV + 2u * DH) * packed_delta_row_bytes;
+constexpr std::uint64_t packed_delta_bytes =
+    (num_hidden_layers - num_hidden_layers / full_attention_interval) * packed_delta_layer_bytes;
+static_assert(H == 2048u && packed_delta_row_bytes == 1152u && packed_delta_layer_bytes % 256u == 0u);
+static_assert((DQKV | DV | DH) % 8u == 0u);
+
+// Arrange eight output rows in the same order as the verifier matrix fragments.
+void pack_delta_projection(const std::byte* src, std::byte* dst, std::uint32_t outputs) {
+    constexpr std::uint32_t tile_rows = 8, tile_payload = tile_rows * H / 2u;
+    for (std::uint32_t first = 0; first < outputs; first += tile_rows) {
+        auto* tile = dst + first * packed_delta_row_bytes;
+        for (std::uint32_t b = 0; b < H / 64u; ++b) {
+            for (std::uint32_t row = 0; row < tile_rows; ++row) {
+                const auto* w = src + (first + row) * packed_delta_row_bytes;
+                const auto* affine = reinterpret_cast<const Half*>(w + H / 2u) + 2u * b;
+                auto* packed_affine = reinterpret_cast<Half*>(tile + tile_payload) + 2u * (b * tile_rows + row);
+                packed_affine[0] = affine[0];
+                packed_affine[1] = static_cast<Half>(std::fma(8.0f, float(affine[0]), float(affine[1])));
+            }
+            for (std::uint32_t lane = 0; lane < 32u; ++lane) {
+                const std::uint32_t row = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+                const std::uint32_t pair = (lane & 1u) | ((lane >> 2u) & 2u);
+                const auto* w = src + (first + row) * packed_delta_row_bytes + b * 32u;
+                for (std::uint32_t i = 0; i < 8u; ++i)
+                    tile[b * 256u + (i / 4u) * 128u + lane * 4u + i % 4u] = w[i * 4u + pair];
+            }
+        }
+    }
+}
+
 struct DeltaWeights {
     // QKV, Z, A, B, in dispatch order.
     std::array<LinearWeight, 4> proj;
+    std::array<BufferSlice, 4> packed_proj{};
     LinearWeight out;
     WeightSlice conv, norm, a_log, dt_bias;
     BufferSlice log_float, bias_float;
@@ -2316,6 +2350,25 @@ struct ModelCache {
     engram::Multipliers multipliers;
     bool all_q4 = false;
     bool routed_q3 = false;
+
+    void pack_delta_verifier_weights(Arena& weights) {
+        if (!all_q4) return;
+        constexpr std::array widths{DQKV, DV, DH, DH};
+        const auto packed = weights.take(packed_delta_bytes, "Packed DeltaNet verifier weights");
+        auto& rt = weights.rt;
+        std::uint64_t offset = 0;
+        for (std::uint32_t l = 0; l < num_hidden_layers; ++l) {
+            if (layer_types[l] != LayerType::linear_attention) continue;
+            auto& delta = layers[l].delta;
+            for (std::size_t j = 0; j < widths.size(); ++j) {
+                const auto size = widths[j] * packed_delta_row_bytes;
+                delta.packed_proj[j] = sub_slice(packed, offset, size);
+                pack_delta_projection(rt.map_shared(delta.proj[j].slice).data(),
+                                      rt.map_shared(delta.packed_proj[j]).data(), widths[j]);
+                offset += size;
+            }
+        }
+    }
 
     template<class Lookup, class HostHcUp = std::nullptr_t>
     void resolve(Arena& weights, Lookup lookup, const std::byte* mapped_embed,
@@ -3539,11 +3592,21 @@ void encode_spec_deltanet(Metal4Runtime& rt, const PipelineCache& pipes, const S
     constexpr std::uint32_t total_proj_rows = DQKV + DV + 2 * DH;
     const bool matrix = plan.consistent_verify || (plan.matrix_delta_verify && (M == 7 || M == 8));
     dp.reserved_tail = std::uint32_t(matrix);
-    launch(rt, pipes.get<dn_in_proj_conv_batch>(), dp,
-           {ceil_div(total_proj_rows, matrix ? 32u : 8u), 1}, tg128, groups,
-           {plan.mixed, w.proj[0].slice, w.proj[1].slice, w.proj[2].slice, w.proj[3].slice,
-            state.conv, state.conv_backup, w.conv.slice,
-            state.verify_convolved, plan.dn_z, state.verify_a, state.verify_b, state.verify_qkv_raw});
+    if (matrix && w.packed_proj[0].buffer.id) {
+        // HC and QSA no longer read this scratch. One fragment holds eight positions.
+        const auto fragments = sub_slice(plan.qsa_partial_o, 0, std::uint64_t{max_spec_m} * H * sizeof(float));
+        launch(rt, pipes.get<dn_pack_verify_fragments>(), dp, {1, H / 8u}, {32}, groups, {plan.mixed, fragments});
+        launch(rt, pipes.get<dn_in_proj_conv_packed>(), dp, {ceil_div(total_proj_rows, 32u)}, tg128, groups,
+               {fragments, w.packed_proj[0], w.packed_proj[1], w.packed_proj[2], w.packed_proj[3],
+                state.conv, state.conv_backup, w.conv.slice,
+                state.verify_convolved, plan.dn_z, state.verify_a, state.verify_b, state.verify_qkv_raw});
+    } else {
+        launch(rt, pipes.get<dn_in_proj_conv_batch>(), dp,
+               {ceil_div(total_proj_rows, matrix ? 32u : 8u), 1}, tg128, groups,
+               {plan.mixed, w.proj[0].slice, w.proj[1].slice, w.proj[2].slice, w.proj[3].slice,
+                state.conv, state.conv_backup, w.conv.slice,
+                state.verify_convolved, plan.dn_z, state.verify_a, state.verify_b, state.verify_qkv_raw});
+    }
     const auto s_in = state_bank == 0 ? state.recurrent : state.recurrent_alt;
     const auto s_out = state_bank == 0 ? state.recurrent_alt : state.recurrent;
     const auto& recurrence = M >= 3u && M <= 8u ? pipes.get<dn_verify_rows>() : pipes.get<dn_regtiled_verify>();
@@ -4804,13 +4867,20 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
     }
 
     // Account for P2.1 load-time repacked HC mix_up weights (81 base + 3 MTP).
-    const std::uint64_t base_extra =
+    const std::uint64_t hc_extra =
         types.at(std::string(hf_keys::lm_head)) == DType::Q4_G64 ? (2 * num_hidden_layers + 1) * hc_repacked_up_bytes : 0;
     const std::uint64_t mtp_extra = has_mtp ? 3 * hc_repacked_up_bytes : 0;
     const auto engram_stride = peek_engram_row_stride(files.engram);
     const auto screen_bytes = p.options.draft_screen.empty() ? 0u
         : DraftScreenWeights::payload_bytes + DraftScreenWeights::scratch_bytes;
     const auto draft_bytes = dflash2_layout.gpu_prefix_bytes + screen_bytes;
+    // Retain a second layout only when it fits the unified target and draft working set.
+    const auto& gpu = p.rt.device_info();
+    const bool pack_delta = has_dflash2 && (p.options.consistent_verify || p.options.matrix_delta_verify) &&
+        gpu.supports_mpp_matmul && packed_delta_bytes <= gpu.max_buffer_bytes &&
+        can_use_unified_residency(p.rt, base_bytes, p.options, engram_stride, hc_extra + packed_delta_bytes,
+                                  has_mtp, mtp_bytes, mtp_extra, has_dflash2, draft_bytes);
+    const auto base_extra = hc_extra + (pack_delta ? packed_delta_bytes : 0u);
     check_weight_budget(p.rt, base_bytes, p.options, engram_stride,
                         base_extra, has_mtp, (has_mtp || has_dflash2) ? (mtp_bytes + lm_head_bytes) : 0, mtp_extra,
                         has_dflash2, draft_bytes);
@@ -4863,6 +4933,7 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
         };
         p.model_cache.resolve(p.weights, lookup, file.address(file.lookup(*embed).offset),
                               p.streamer.get(), 0, host_hc_up);
+        if (pack_delta) p.model_cache.pack_delta_verifier_weights(p.weights);
         if (!p.options.ane_ple_model.empty()) {
             if (p.options.ane_min_rows == 0) throw std::invalid_argument("ane_min_rows must be positive");
             p.model_cache.ane_min_rows = p.options.ane_min_rows;
@@ -10922,7 +10993,7 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
-    vr.test("Part E DeltaNet matrix verifier widths 2 to 8 and rollback", [&](Comparison& check) {
+    vr.test("Part E DeltaNet matrix and packed verifier widths 2 to 8 and rollback", [&](Comparison& check) {
         Arena mem(rt);
         Random matrix_rng{20261211};
         constexpr std::size_t history_size = std::size_t{DQKV} * C;
@@ -10947,6 +11018,15 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         };
         const auto scalar = allocate_outputs();
         const auto matrix = allocate_outputs();
+        const auto packed = allocate_outputs();
+        const std::array weights{qkv_w, z_w, a_w, b_w};
+        constexpr std::array widths{DQKV, DV, DH, DH};
+        std::array<BufferSlice, 4> packed_weights{};
+        for (std::size_t i = 0; i < widths.size(); ++i) {
+            packed_weights[i] = mem.take(weights[i].size_bytes, "Packed DeltaNet fixture weights");
+            pack_delta_projection(rt.map_shared(weights[i]).data(), rt.map_shared(packed_weights[i]).data(), widths[i]);
+        }
+        const auto fragments = mem.elements(8u * H);
         std::array<std::vector<std::byte>, 5> matrix_reference;
         for (const auto width : {8u, 2u, 3u, 4u, 5u, 6u, 7u}) {
             auto project = [&](const Outputs& out, bool use_matrix) {
@@ -10965,8 +11045,30 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             };
             project(scalar, false);
             project(matrix, true);
+            std::memcpy(mapped<Half>(rt, packed.history), mapped<Half>(rt, history), history_size * sizeof(Half));
+            for (const auto buf : {packed.backup, packed.convolved, packed.z, packed.a, packed.b, packed.raw})
+                std::memset(rt.map_shared(buf).data(), 0xff, buf.size_bytes);
+            {
+                Batch batch(rt, "Packed DeltaNet projection parity");
+                const auto dp = delta_params(width);
+                launch(rt, pipes.get<dn_pack_verify_fragments>(), dp, {1, H / 8u}, {32}, groups, {x, fragments});
+                launch(rt, pipes.get<dn_in_proj_conv_packed>(), dp, {ceil_div(rows, 32u)}, tg128, groups,
+                       {fragments, packed_weights[0], packed_weights[1], packed_weights[2], packed_weights[3],
+                        packed.history, packed.backup, conv_w, packed.convolved, packed.z, packed.a, packed.b, packed.raw},
+                       false);
+                (void)batch.finish();
+            }
+            const auto exact = [&](BufferSlice expected, BufferSlice actual, std::uint64_t bytes) {
+                return std::memcmp(rt.map_shared(expected).data(), rt.map_shared(actual).data(), bytes) == 0;
+            };
+            check.require(exact(matrix.history, packed.history, matrix.history.size_bytes) &&
+                          exact(matrix.backup, packed.backup, matrix.backup.size_bytes),
+                          "packing changed the DeltaNet convolution state");
             const std::array matrix_outputs{matrix.convolved, matrix.z, matrix.a, matrix.b, matrix.raw};
+            const std::array packed_outputs{packed.convolved, packed.z, packed.a, packed.b, packed.raw};
             for (std::size_t i = 0; i < matrix_outputs.size(); ++i) {
+                check.require(exact(matrix_outputs[i], packed_outputs[i], matrix_outputs[i].size_bytes / 8u * width),
+                              "packing changed a DeltaNet projection or convolution output");
                 const auto bytes = rt.map_shared(matrix_outputs[i]).first(matrix_outputs[i].size_bytes / 8u * width);
                 if (width == 8u) matrix_reference[i].assign(bytes.begin(), bytes.end());
                 check.require(std::equal(bytes.begin(), bytes.end(), matrix_reference[i].begin()),
@@ -11017,6 +11119,10 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 };
                 rollback(scalar);
                 rollback(matrix);
+                rollback(packed);
+                check.require(exact(matrix.history, packed.history, matrix.history.size_bytes) &&
+                              exact(matrix.recurrent, packed.recurrent, matrix.recurrent.size_bytes),
+                              "packing changed the DeltaNet rollback state");
                 check.require(unchanged_backup(scalar) && unchanged_backup(matrix), "rollback changed convolution backup");
                 compare("rolled-back history", mapped<Half>(rt, scalar.history), mapped<Half>(rt, matrix.history),
                         history_size, 1e-3, 1e-4);
