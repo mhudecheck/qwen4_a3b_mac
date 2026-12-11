@@ -350,6 +350,12 @@ All 36 replies matched in text, token usage and finish reason. The specializatio
 
 The request-boundary restart passed the cold 23,559-token check. The identical 637-token reply decoded at 146.39 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows.
 
+#### Packing QSA projection activations
+
+An isolated QSA prototype transposed the FP32 activations into contiguous SIMD lanes before projecting the query, key, value and indexer channels. With two output channels per SIMD, all 21 width-and-layer fixtures ran faster, with a 22.00% median GPU time reduction including the transpose. All four output buffers matched bit for bit at widths two through eight on three Kitani layers. At eight rows the median was 109.13 µs, compared with 147.50 µs for the serving projection.
+
+The four-output packed variant reduced median time by 11.33% across the same fixtures, but at eight rows it took 376.71 µs. These measurements cover the projection stage in isolation.
+
 ### Adaptive prompt verification and Pi
 
 A new match in consistent-verifier mode now checks its first eight target rows through the regular native verifier. When the entire segment agrees, the next matching segment can use the wide prompt-copy path. In the ratio-normalization task, the previous flow committed a short prompt copy using prefill arithmetic. The relative RMS difference in the next target input to the language head was 11.06% across the two draft profiles. The first selected token differed 141 positions later.
