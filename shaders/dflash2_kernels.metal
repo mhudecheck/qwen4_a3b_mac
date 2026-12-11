@@ -1986,6 +1986,7 @@ kernel void screen_pick_buckets(constant DraftScreenParams& p [[buffer(0)]],
                                 device uint* candidates [[buffer(5)]],
                                 uint2 g [[threadgroup_position_in_grid]],
                                 uint lane [[thread_index_in_simdgroup]]) {
+    if (g.x >= p.partitions || g.y >= p.rows || p.kept == 0u || p.kept > 4u) return;
     const uint first = uint(ulong(g.x) * p.vocab / p.partitions);
     const uint last = uint(ulong(g.x + 1u) * p.vocab / p.partitions);
     float scores[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};

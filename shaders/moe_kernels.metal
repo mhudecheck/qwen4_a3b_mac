@@ -5062,6 +5062,9 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]]) {
     constexpr uint h = 2048u, mid = 512u, top = 8u, words = 56u, shared_bytes = 288u;
+    // All threads must reach the route barrier, even on a partial column tile.
+    if (group.y >= (p.rows + 1u) / 2u || p.rows > 8u || p.hidden_size != h ||
+        p.top_k != top || p.intermediate_size != mid || p.shared_intermediate_size != mid) return;
     const uint row = group.y * 2u;
     const bool two = row + 1u < p.rows;
     threadgroup Q3DownPairRoutes routes;
@@ -5069,6 +5072,7 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint block = lane & 7u;
     const uint col = (group.x * simds + sg) * 4u + lane / 8u;
+    if (col >= h) return;
     const uint vec_base = block * 16u;
     const bool full_a = routes.count_a == top, full_b = routes.count_b == top;
     const auto x_slot = [&](uint r, uint slot) { return inter + ulong(r * (top + 1u) + slot) * mid; };

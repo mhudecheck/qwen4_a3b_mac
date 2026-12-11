@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import select
 import signal
 import socket
 import struct
@@ -36,7 +37,8 @@ RECOVERY_INSTRUCTION = ("Give the final answer to my original request now, exact
                         "If clarification is essential, ask one concise question. Use the appropriate tool when required.")
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 XML_FN_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
-XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.DOTALL)
+XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.DOTALL)
+MAX_BODY_BYTES = 32 << 20
 _PREFILL_TIMEOUT = re.compile(r"Metal 4: submission [0-9]+ \('Qwen4 prefill chunk'\): .* \[MTL4CommandQueueErrorDomain 1\]")
 
 
@@ -281,16 +283,19 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
 
 
 def _coerce_param_value(raw_val, prop_schema=None):
-    val = raw_val.strip()
+    # The chat template adds one LF on either side of the argument. Any other
+    # whitespace belongs to the value (including blank lines in source patches).
+    value = raw_val.removeprefix("\n").removesuffix("\n")
     expected = (prop_schema or {}).get("type") if isinstance(prop_schema, dict) else None
-    if expected == "string":
-        return val
+    if expected == "string" or (isinstance(expected, list) and "string" in expected):
+        return value
+    val = value.strip()
     if expected in ("integer", "number", "boolean", "array", "object") or val in ("true", "false", "null") or (val and val[0] in "[{"):
         try:
             return json.loads(val)
         except json.JSONDecodeError:
-            return val
-    return val
+            return value
+    return value
 
 
 def parse_tool_calls(text, tools=None):
@@ -603,6 +608,7 @@ class EngineBackend:
             if not prompt_ids or n < 1:
                 raise ValueError("prompt and token limit must fit the model context")
             generation = f"{n} {','.join(map(str, prompt_ids))}\n"
+            retry_chunk = None
             sample = ""
             if sampling is not None:
                 sample = (f"SAMPLE {sampling['temp']} {sampling['top_k']} {sampling['top_p']} "
@@ -620,6 +626,8 @@ class EngineBackend:
                 sent_tokens = False
                 try:
                     tag = f"REQUEST {control.number} " if control is not None else ""
+                    if retry_chunk is not None:
+                        tag += f"PREFILL {retry_chunk} "
                     self.proc.stdin.write(sample + tag + generation)
                     self.proc.stdin.flush()
                     while True:
@@ -648,7 +656,7 @@ class EngineBackend:
                                 chunk = max(1, min(64, self.prefill_chunk // 2, len(prompt_ids) // 2))
                                 print(f"[serve_openai] native prefill timeout; retrying on a fresh worker "
                                       f"for {len(prompt_ids)} prompt tokens with chunk={chunk} (was {self.prefill_chunk})", file=sys.stderr, flush=True)
-                                self.prefill_chunk = chunk
+                                retry_chunk = chunk
                                 break
                             raise ValueError(message)
                         else:
@@ -703,6 +711,7 @@ class Completion:
         if match is not None:
             text = text[:match]
             self.hit_text_stop = True
+            self.cancellation.disconnect()
         elif not final and self.stops:
             # Hold only suffixes that could become a complete stop string in the next token.
             cut = len(text)
@@ -757,7 +766,7 @@ class Completion:
                     if kind == "tok":
                         yield from self.consume(payload)
                         if self.hit_text_stop:
-                            # The native worker drains through STATS while the client finishes immediately.
+                            # The producer still owns the pipe until CANCELLED or DONE/STATS.
                             break
                     elif kind == "stats":
                         stats = payload
@@ -869,6 +878,72 @@ def with_keepalives(generate, prompt, max_tokens, sampling, allow_prefill_retry,
         listening.clear()
 
 
+class BodyTooLarge(ValueError):
+    pass
+
+
+def read_body(headers, stream):
+    """Reject ambiguous framing and bound both decoded data and chunk metadata."""
+    lengths = headers.get_all("Content-Length", [])
+    encodings = headers.get_all("Transfer-Encoding", [])
+
+    def read_exact(n):
+        data = stream.read(n)
+        if len(data) != n:
+            raise ValueError("incomplete request body")
+        return data
+
+    if not encodings:
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0].strip()):
+            raise ValueError("a single positive Content-Length is required")
+        length = int(lengths[0])
+        if not length:
+            raise ValueError("empty request body")
+        if length > MAX_BODY_BYTES:
+            raise BodyTooLarge("request body too large")
+        return read_exact(length)
+    if lengths or len(encodings) != 1 or encodings[0].strip().lower() != "chunked":
+        raise ValueError("unsupported or ambiguous request framing")
+
+    remaining_headers = 1 << 20
+
+    def line():
+        nonlocal remaining_headers
+        value = stream.readline(8193)
+        remaining_headers -= len(value)
+        if remaining_headers < 0 or len(value) > 8192 or not value.endswith(b"\r\n"):
+            raise ValueError("invalid chunk framing")
+        return value[:-2]
+
+    body = bytearray()
+    while True:
+        size = line().partition(b";")[0]
+        if not re.fullmatch(rb"[0-9a-fA-F]+", size):
+            raise ValueError("invalid chunk size")
+        n = int(size, 16)
+        if n > MAX_BODY_BYTES - len(body):
+            raise BodyTooLarge("request body too large")
+        if not n:
+            while line():  # Ignore bounded trailers.
+                pass
+            return body
+        body.extend(read_exact(n))
+        if read_exact(2) != b"\r\n":
+            raise ValueError("invalid chunk terminator")
+
+
+def peer_closed(connection):
+    """Probe for FIN or reset without consuming a pipelined request."""
+    if not select.select([connection], [], [], 0)[0]:
+        return False
+    try:
+        return connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except ConnectionError:
+        return True
+
+
 def make_handler(backend):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -931,13 +1006,11 @@ def make_handler(backend):
 
         def _read_request(self):
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                body = read_body(self.headers, self.rfile)
             except ValueError:
-                length = -1
-            if length < 1:
                 self.close_connection = True
-                raise ValueError("a positive Content-Length is required")
-            req = json.loads(self.rfile.read(length))
+                raise
+            req = json.loads(body)
             if not isinstance(req, dict):
                 raise ValueError("expected a JSON request object")
             if req.get("model") is not None and req["model"] != backend.model_id:
@@ -1013,7 +1086,8 @@ def make_handler(backend):
                 (prompt, max_tokens, sampling, completion, prefix, disable_thinking,
                  model, stream, include_usage) = self._read_request()
             except (ValueError, TypeError, AttributeError, OverflowError) as exc:
-                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                status = 413 if isinstance(exc, BodyTooLarge) else 400
+                self._send_json(status, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                 return
 
             header = {"id": f"chatcmpl-{uuid.uuid4().hex[:16]}", "created": int(time.time()), "model": model}
@@ -1022,11 +1096,14 @@ def make_handler(backend):
                     self._handle_stream(header, prompt, max_tokens, sampling, completion, include_usage,
                                         prefix, disable_thinking)
                 else:
+                    next_probe = time.monotonic() + 0.25
                     for kind, _ in completion.generate(prompt, max_tokens, sampling):
-                        # A reset is definitive. A peer may half-close its upload and
-                        # still receive a JSON response, so a read EOF alone is insufficient.
-                        if kind == "keepalive" and self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
-                            raise ConnectionResetError("HTTP peer reset the connection")
+                        if kind == "keepalive" or time.monotonic() >= next_probe:
+                            if peer_closed(self.connection):
+                                self.close_connection = True
+                                completion.cancellation.disconnect()
+                                return
+                            next_probe = time.monotonic() + 0.25
                     content = "".join(completion.content)
                     message = {"role": "assistant", "content": content or (None if completion.calls else "")}
                     if completion.reasoning:
@@ -1113,8 +1190,12 @@ def default_serve_dflash2():
     return None
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv=None):
+    preset = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    preset.add_argument("--profile", choices=("standard", "fast"), default="standard",
+                        help="fast selects the fitted Kitani coding profile with both Neural Engine packages")
+    profile, _ = preset.parse_known_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__, parents=[preset], allow_abbrev=False)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model-id", default=None)
@@ -1156,7 +1237,28 @@ def main():
     parser.add_argument("--max-think-tokens", type=int, default=3072)
     parser.add_argument("--think-loop-guard", action="store_true", default=True)
     parser.add_argument("--no-think-loop-guard", dest="think_loop_guard", action="store_false")
-    args = parser.parse_args()
+    if profile.profile == "fast":
+        models = ROOT / "models"
+        parser.set_defaults(
+            weights=models / "qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5",
+            dflash2=models / "qwen4_a3b_dflash2_q4_coding_affine.q4m5",
+            draft_screen=models / "qwen4_a3b_kitani_draft_screen_coding_affine.q4ds",
+            draft_shortlist_prior=models / "qwen4_a3b_coding_syntax_2048.ids",
+            ane_ple=models / "qwen4_a3b_kitani_ple.mlpackage", ane_min_rows=128,
+            ane_draft_context=models / "qwen4_a3b_dflash2_context.mlpackage",
+            draft_k=7, parallel_verify=True, matrix_delta_verify=True, consistent_verify=True,
+            min_draft_confidence=0.45, prompt_lookup_width=128,
+            temp=0.0, presence_penalty=0.0, repeat_penalty=1.0,
+        )
+    args = parser.parse_args(argv)
+    if args.profile == "fast":
+        if args.spec != "dflash2":
+            parser.error("--profile fast requires --spec dflash2")
+        missing = [path for path in (args.weights, args.dflash2, args.draft_screen, args.draft_shortlist_prior)
+                   if not path.is_file()]
+        missing.extend(path for path in (args.ane_ple, args.ane_draft_context) if not path.exists())
+        if missing:
+            parser.error("missing fast profile artifacts: " + ", ".join(map(str, missing)))
 
     if args.model_id is None:
         if args.weights.name == "qwen4_a3b_kitani_uncensored_hybrid_q3e.q4m5":
@@ -1176,6 +1278,11 @@ def main():
     if args.draft_k is None:
         args.draft_k = 3 if args.spec == "dflash2" else 2
 
+    return args
+
+
+def main():
+    args = parse_args()
     backend = EngineBackend(args)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))
 

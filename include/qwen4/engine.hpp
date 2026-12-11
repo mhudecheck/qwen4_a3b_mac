@@ -170,10 +170,13 @@ public:
     // resetting sequence state. decode_step consumes one supplied token.
     // after_chunk receives the absolute sequence length between completed chunks. If it throws,
     // start a new prompt or restore a saved prefix before using the sequence.
+    // A nonzero chunk_limit caps only this call, including its Engram lookahead.
     [[nodiscard]] DecodeResult prefill(std::span<const TokenId> tokens,
-                                       const std::function<void(std::size_t)>& after_chunk = {});
+                                       const std::function<void(std::size_t)>& after_chunk = {},
+                                       std::uint32_t chunk_limit = 0);
     [[nodiscard]] DecodeResult prefill_continue(std::span<const TokenId> tokens,
-                                              const std::function<void(std::size_t)>& after_chunk = {});
+                                              const std::function<void(std::size_t)>& after_chunk = {},
+                                              std::uint32_t chunk_limit = 0);
     // Snapshot/restore active DeltaNet/QSA-ring/PLE state in plain host RAM (~65 MB,
     // zero extra GPU residency) for instant prefix reuse across multi-turn chats.
     // Supply the current prefill result's logits to allow exact-prompt retries.

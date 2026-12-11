@@ -3,6 +3,7 @@
 #include <array>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 void require(bool passes, const char* detail) {
@@ -72,7 +73,15 @@ int main() {
         auto recovery = before_recovery;
         recovery[20] = 3;
         engine.set_sampling(deterministic);
-        const auto cold_recovery = engine.prefill(recovery);
+        std::vector<std::size_t> boundaries;
+        const auto track = [&](std::size_t pos) { boundaries.push_back(pos); };
+        (void)engine.prefill(recovery, track, 4);
+        require(boundaries == std::vector<std::size_t>{4, 8, 12, 16, 20}, "retry ignored chunk cap");
+        boundaries.clear();
+        engine.set_sampling(deterministic);
+        const auto cold_recovery = engine.prefill(recovery, track);
+        require(boundaries == std::vector<std::size_t>{8, 16}, "retry leaked chunk cap to next prompt");
+        boundaries.clear();
         engine.set_sampling(deterministic);
         const auto first = engine.prefill(before_recovery, [&](std::size_t position) {
             if (position == 16) engine.save_prefix_checkpoint(2);
@@ -81,7 +90,8 @@ int main() {
         (void)engine.decode_step(first.greedy_token);
         require(engine.restore_prefix_checkpoint(recovery, 2) == 16, "guard checkpoint was not restored");
         engine.set_sampling(deterministic);
-        const auto cached_recovery = engine.prefill_continue(std::span(recovery).subspan(16));
+        const auto cached_recovery = engine.prefill_continue(std::span(recovery).subspan(16), track, 2);
+        require(boundaries == std::vector<std::size_t>{18, 20}, "cached retry ignored chunk cap");
         require(cached_recovery.greedy_token == cold_recovery.greedy_token &&
                 cached_recovery.logits == cold_recovery.logits, "cached guard recovery differs from cold prefill");
         TokenId old_token = 0;

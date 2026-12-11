@@ -142,6 +142,7 @@ GenerationOptions parse_generation_options(std::span<char*> args, bool serving) 
     GenerationOptions cmd;
     auto& files = cmd.files;
     std::optional<std::uint32_t> max_context, prefill_chunk, draft_k, shortlist, prompt_lookup_width;
+    bool seen_ane_min_rows = false, seen_ane_draft_min_rows = false;
     std::optional<bool> q4_kv_cache;
     std::optional<qwen4::SpeculativeMode> spec_mode;
     std::optional<float> temp, top_p, presence_penalty, repeat_penalty, min_draft_confidence;
@@ -167,7 +168,8 @@ GenerationOptions parse_generation_options(std::span<char*> args, bool serving) 
         if (args.size() < 2 || std::string_view(args[1]).starts_with("--"))
             throw std::invalid_argument("missing value for " + std::string(key));
         if (key == "--weights" && files.q4m5.empty()) files.q4m5 = args[1];
-        else if (key == "--ane-min-rows") {
+        else if (key == "--ane-min-rows" && !seen_ane_min_rows) {
+            seen_ane_min_rows = true;
             cmd.engine.ane_min_rows = uint_arg(args[1], "ane-min-rows");
             if (!cmd.engine.ane_min_rows) throw std::invalid_argument("--ane-min-rows must be positive");
         }
@@ -177,7 +179,8 @@ GenerationOptions parse_generation_options(std::span<char*> args, bool serving) 
             cmd.engine.draft_shortlist_prior = args[1];
         else if (key == "--ane-draft-context" && cmd.engine.ane_draft_context_model.empty())
             cmd.engine.ane_draft_context_model = args[1];
-        else if (key == "--ane-draft-min-rows") {
+        else if (key == "--ane-draft-min-rows" && !seen_ane_draft_min_rows) {
+            seen_ane_draft_min_rows = true;
             cmd.engine.ane_draft_min_rows = uint_arg(args[1], "ane-draft-min-rows");
             if (!cmd.engine.ane_draft_min_rows) throw std::invalid_argument("--ane-draft-min-rows must be positive");
         }
@@ -512,6 +515,18 @@ int serve(std::span<char*> args) {
                 sv.remove_prefix(end + 1);
                 cancel.check();  // A disconnect can precede native admission.
             }
+            // A retry can lower the prefill limit without resizing this worker
+            // or carrying the override into the following request.
+            auto chunk_size = cmd.engine.prefill_chunk_tokens;
+            if (sv.starts_with("PREFILL ")) {
+                sv.remove_prefix(8);
+                const auto end = sv.find(' ');
+                if (end == sv.npos) throw std::invalid_argument("missing prefill request");
+                const auto limit = uint_arg(sv.substr(0, end), "request prefill chunk");
+                if (!limit || limit > chunk_size) throw std::invalid_argument("invalid request prefill chunk");
+                chunk_size = limit;
+                sv.remove_prefix(end + 1);
+            }
             const auto sp = sv.find(' ');
             if (sp != sv.npos) {
                 n = uint_arg(sv.substr(0, sp), "max tokens");
@@ -547,7 +562,7 @@ int serve(std::span<char*> args) {
                 // Use an existing boundary before the assistant header. The retry
                 // changes that header but shares the preceding conversation.
                 if (assistant_start && position && position <= assistant_start &&
-                    assistant_start - position < cmd.engine.prefill_chunk_tokens) {
+                    assistant_start - position < chunk_size) {
                     recovery_source_length = 0;
                     try {
                         engine.save_prefix_checkpoint(recovery_slot);
@@ -565,9 +580,9 @@ int serve(std::span<char*> args) {
                 std::equal(cached_tokens.begin(), cached_tokens.end(), tokens.begin())) {
                 const auto delta = std::span(tokens).subspan(cached_tokens.size());
                 prefill_new = delta.size();
-                if (delta.size() <= cmd.engine.prefill_chunk_tokens && assistant_start)
+                if (delta.size() <= chunk_size && assistant_start)
                     after_chunk(cached_tokens.size());
-                result = engine.prefill_continue(delta, after_chunk);
+                result = engine.prefill_continue(delta, after_chunk, chunk_size);
                 cached_tokens.insert(cached_tokens.end(), delta.begin(), delta.end());
                 if (!parked && tokens.size() >= 256) engine.save_prefix_checkpoint(1, result.logits);
             } else {
@@ -585,10 +600,10 @@ int serve(std::span<char*> args) {
                     prefill_new = delta.size();
                     cached_tokens = tokens;
                     if (!delta.empty()) {
-                        if (delta.size() <= cmd.engine.prefill_chunk_tokens && assistant_start)
+                        if (delta.size() <= chunk_size && assistant_start)
                             after_chunk(restored);
-                        result = engine.prefill_continue(delta, after_chunk);
-                        engine.save_prefix_checkpoint(1, result.logits);
+                        result = engine.prefill_continue(delta, after_chunk, chunk_size);
+                        if (!parked && tokens.size() >= 256) engine.save_prefix_checkpoint(1, result.logits);
                     }
                 } else {
                     cached_tokens.clear();
@@ -601,19 +616,19 @@ int serve(std::span<char*> args) {
                         }
                     }
                     if (sys_end >= 256 && sys_end < tokens.size()) {
-                        auto r0 = engine.prefill(std::span(tokens).first(sys_end), after_chunk);
+                        auto r0 = engine.prefill(std::span(tokens).first(sys_end), after_chunk, chunk_size);
                         if (!parked) engine.save_prefix_checkpoint(0);
                         cancel.check();
                         // Only the prediction at the end of the entire prompt belongs to this request.
                         if (request_sampling.seed) engine.set_sampling(request_sampling);
-                        if (tokens.size() - sys_end <= cmd.engine.prefill_chunk_tokens && assistant_start)
+                        if (tokens.size() - sys_end <= chunk_size && assistant_start)
                             after_chunk(sys_end);
-                        result = engine.prefill_continue(std::span(tokens).subspan(sys_end), after_chunk);
+                        result = engine.prefill_continue(std::span(tokens).subspan(sys_end), after_chunk, chunk_size);
                         result.wall_ms += r0.wall_ms;
                         if (r0.gpu_ms && result.gpu_ms) *result.gpu_ms += *r0.gpu_ms;
                         else result.gpu_ms.reset();
                     } else {
-                        result = engine.prefill(tokens, after_chunk);
+                        result = engine.prefill(tokens, after_chunk, chunk_size);
                     }
                     cached_tokens = tokens;
                     if (!parked && tokens.size() >= 256) engine.save_prefix_checkpoint(1, result.logits);

@@ -1253,6 +1253,7 @@ kernel void deltanet_pack_verify_fragments_kernel(
     constant DeltaNetParams& p [[buffer(0)]], device const float* mixed [[buffer(1)]],
     device float2* packed [[buffer(2)]], uint2 t [[thread_position_in_grid]]) {
     const uint lane = t.x, block = t.y;
+    if (lane >= 32u || block >= 256u || p.seq_len == 0u || p.hidden_size != 2048u) return;
     const uint row = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
     const uint col = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
     const auto j = block * 8u + row;

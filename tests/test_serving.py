@@ -1,7 +1,9 @@
 import io
 import json
 import os
+import socket
 import struct
+from http.client import HTTPMessage
 from pathlib import Path
 import sys
 import threading
@@ -126,15 +128,16 @@ class PrefillRecoveryTests(unittest.TestCase):
                              [("tok", [81, 82]), ("stats", "STATS ok")])
         self.assertIn("200 prompt tokens with chunk=64", log.getvalue())
         self.assertNotIn("0,1,2,3", log.getvalue())
-        self.assertEqual(first.stdin.write.call_args, second.stdin.write.call_args)
         command = f"SAMPLE 0.7 20 0.95 0 1 17\n10 {','.join(map(str, prompt))}\n"
-        second.stdin.write.assert_called_once_with(command)
-        self.assertEqual(backend.prefill_chunk, 64)
+        first.stdin.write.assert_called_once_with(command)
+        second.stdin.write.assert_called_once_with(command.replace("\n10 ", "\nPREFILL 64 10 "))
+        self.assertEqual(backend.prefill_chunk, 512)
         self.assertEqual(list(backend.generate_stream([42], 1)), [("tok", [99]), ("stats", "STATS next")])
+        self.assertEqual(second.stdin.write.call_args.args, ("1 42\n",))
         backend._start_engine.assert_called_once_with()
         second.kill.assert_not_called()
 
-    def test_fresh_native_launch_uses_reduced_chunk_and_preserves_config(self):
+    def test_fresh_native_launch_limits_only_the_retried_prompt(self):
         first = self.worker(self.timeout)
         second = self.worker("READY\nTOK 81\nDONE\nSTATS ok\n")
         backend = self.backend(first, second)
@@ -145,7 +148,8 @@ class PrefillRecoveryTests(unittest.TestCase):
             self.assertEqual(list(backend.generate_stream(list(range(128)), 10))[0], ("tok", [81]))
         self.addCleanup(second.cancel_writer.close)
         command = launch.call_args.args[0]
-        self.assertEqual(command[command.index("--prefill-chunk") + 1], "64")
+        self.assertEqual(command[command.index("--prefill-chunk") + 1], "512")
+        self.assertTrue(second.stdin.write.call_args.args[0].startswith("PREFILL 64 10 "))
         self.assertEqual(command[command.index("--weights") + 1], "weights")
         self.assertEqual(command[command.index("--draft-shortlist-prior") + 1], str(Path("prior.ids").resolve()))
         self.assertEqual(command[command.index("--draft-screen") + 1], str(Path("draft.q4ds").resolve()))
@@ -159,7 +163,8 @@ class PrefillRecoveryTests(unittest.TestCase):
         backend = self.backend(first, second)
         with self.assertRaisesRegex(ValueError, "MTL4CommandQueueErrorDomain"), patch.object(sys, "stderr", io.StringIO()):
             list(backend.generate_stream(list(range(20)), 10))
-        self.assertEqual(backend.prefill_chunk, 10)
+        self.assertTrue(second.stdin.write.call_args.args[0].startswith("PREFILL 10 10 "))
+        self.assertEqual(backend.prefill_chunk, 512)
         backend._start_engine.assert_called_once_with()
         second.wait.assert_called_once_with()
         self.assertTrue(second.stdout.closed)
@@ -277,22 +282,50 @@ class CancellationTests(unittest.TestCase):
         data.kill.assert_not_called()
         backend._start_engine.assert_not_called()
 
-    def test_text_stop_drains_without_cancelling(self):
+    def test_text_stop_cancels_active_generation_before_returning(self):
         backend = Backend()
-        finish_native = threading.Event()
-        drained = threading.Event()
+        cancelled = threading.Event()
         def native(prompt, count, *, sampling, allow_prefill_retry, cancellation):
-            yield "tok", list(b"answer STOP ignored")
-            if finish_native.wait(1):
-                self.assertFalse(cancellation.event.is_set())
-                drained.set()
-                yield "stats", "STATS complete"
+            yield "tok", list(b"answer ST")
+            yield "tok", list(b"OP ignored")
+            if cancellation.event.wait(1):
+                cancelled.set()
         backend.generate_stream = native
         completion = server.Completion(backend, [], ["STOP"])
         parts = [value for kind, value in completion.generate([1], 32, {}) if kind == "content"]
         self.assertEqual("".join(parts), "answer ")
-        finish_native.set()
-        self.assertTrue(drained.wait(1))
+        self.assertTrue(completion.cancellation.event.is_set())
+        self.assertTrue(cancelled.wait(1))
+
+    def test_clean_nonstreaming_disconnect_cancels_without_an_http_write(self):
+        backend = Backend()
+        cancelled = threading.Event()
+        def native(prompt, count, *, sampling, allow_prefill_retry, cancellation):
+            yield "keepalive", None
+            if cancellation.event.wait(1):
+                cancelled.set()
+        backend.generate_stream = native
+        handler_type = server.make_handler(backend)
+        handler = handler_type.__new__(handler_type)
+        data = json.dumps(chat()).encode()
+        handler.rfile = io.BytesIO(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: "
+                                   + str(len(data)).encode() + b"\r\n\r\n" + data)
+        handler.wfile = io.BytesIO()
+        handler.connection, client = socket.socketpair()
+        self.addCleanup(handler.connection.close)
+        client.close()
+        handler.handle_one_request()
+        self.assertTrue(cancelled.wait(1))
+        self.assertEqual(handler.wfile.getvalue(), b"")
+        self.assertTrue(handler.close_connection)
+
+    def test_probe_preserves_pipelined_data_and_does_not_block(self):
+        conn, client = socket.socketpair()
+        with conn, client:
+            self.assertFalse(server.peer_closed(conn))
+            client.sendall(b"POST")
+            self.assertFalse(server.peer_closed(conn))
+            self.assertEqual(conn.recv(4), b"POST")
 
     def test_failed_sse_write_cancels_just_this_generation(self):
         backend = Backend()
@@ -318,6 +351,69 @@ class CancellationTests(unittest.TestCase):
 
 
 class ServingTests(unittest.TestCase):
+    def test_xml_parameters_keep_indentation_and_blank_lines(self):
+        schema = {"type": "function", "function": {"name": "edit", "parameters": {"properties": {
+            "old": {"type": "string"}, "new": {"type": "string"}, "count": {"type": "integer"},
+        }}}}
+        old = "    if a:\n        b()  \n"
+        new = "\n\tif a:\n\t    c()\n\n"
+        xml = (f"<tool_call><function=edit><parameter=old>\n{old}\n</parameter>"
+               f"<parameter=new>\n{new}\n</parameter><parameter=count> 2 </parameter>"
+               "<parameter=inline>   space  </parameter></function></tool_call>")
+        calls, extra = server.parse_tool_calls(xml, [schema])
+        self.assertEqual(extra, "")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]),
+                         {"old": old, "new": new, "count": 2, "inline": "   space  "})
+        for value in ("", "    ", "true", "null", "[]", " 42\n"):
+            self.assertEqual(server._coerce_param_value("\n" + value + "\n", {"type": "string"}), value)
+
+    def test_body_limits_and_chunked_framing(self):
+        headers = HTTPMessage()
+        headers["Transfer-Encoding"] = "chunked"
+        data = io.BytesIO(b"2;ext=x\r\nab\r\n1\r\nc\r\n0\r\nX-Trailer: ok\r\n\r\nPOST")
+        self.assertEqual(server.read_body(headers, data), b"abc")
+        self.assertEqual(data.read(), b"POST")
+        for invalid in (b"1\r\nX", b"z\r\n", b"-1\r\n", b"0\n\n", b"1\r\nxzz"):
+            with self.assertRaises(ValueError):
+                server.read_body(headers, io.BytesIO(invalid))
+        with patch.object(server, "MAX_BODY_BYTES", 2), self.assertRaises(server.BodyTooLarge):
+            server.read_body(headers, io.BytesIO(b"2\r\nab\r\n1\r\n"))
+        headers["Content-Length"] = "1"
+        with self.assertRaises(ValueError):
+            server.read_body(headers, io.BytesIO(b"x"))
+        del headers["Transfer-Encoding"]
+        headers["Content-Length"] = "1"
+        with self.assertRaises(ValueError):
+            server.read_body(headers, io.BytesIO(b"x"))
+
+    def test_large_request_rejected_before_body_read(self):
+        cls = server.make_handler(Backend())
+        handler = cls.__new__(cls)
+        head = f"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {server.MAX_BODY_BYTES + 1}\r\n\r\n"
+        handler.rfile = io.BytesIO(head.encode() + b"unread")
+        handler.wfile = io.BytesIO()
+        handler.handle_one_request()
+        self.assertIn(b" 413 ", handler.wfile.getvalue().splitlines()[0])
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(handler.rfile.read(), b"unread")
+
+    def test_fast_profile_uses_fitted_pair_and_respects_explicit_values(self):
+        with patch.object(Path, "is_file", return_value=True), patch.object(Path, "exists", return_value=True):
+            args = server.parse_args(["--profile", "fast"])
+            self.assertEqual((args.temp, args.presence_penalty, args.repeat_penalty), (0, 0, 1))
+            self.assertEqual((args.draft_k, args.prompt_lookup_width, args.min_draft_confidence), (7, 128, 0.45))
+            self.assertTrue(args.parallel_verify and args.consistent_verify and args.matrix_delta_verify)
+            self.assertTrue(args.ane_ple and args.ane_draft_context)
+            self.assertEqual(args.dflash2.name, "qwen4_a3b_dflash2_q4_coding_affine.q4m5")
+            self.assertEqual(args.draft_screen.name, "qwen4_a3b_kitani_draft_screen_coding_affine.q4ds")
+            custom = server.parse_args(["--temp", "0.25", "--profile", "fast", "--draft-k", "4"])
+            self.assertEqual((custom.temp, custom.draft_k), (0.25, 4))
+            standard = server.parse_args([])
+            self.assertEqual((standard.temp, standard.draft_k, standard.parallel_verify), (0.6, 3, False))
+        with patch.object(Path, "is_file", return_value=False), patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                server.parse_args(["--profile", "fast"])
+
     def test_request_must_match_loaded_checkpoint(self):
         status, result = request(Backend(), chat(model="different-checkpoint"))
         self.assertEqual(status, 400)

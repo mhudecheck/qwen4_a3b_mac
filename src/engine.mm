@@ -4801,7 +4801,7 @@ struct Qwen4Engine::Impl {
                          std::span<const TokenId> next_chunk_tokens = {},
                          std::uint32_t dflash2_keep_from = ~0u, std::vector<TokenId>* row_predictions = nullptr);
     DecodeResult append_tokens(std::span<const TokenId> tokens, std::vector<TokenId>* row_predictions,
-                               const std::function<void(std::size_t)>& after_chunk = {});
+                               const std::function<void(std::size_t)>& after_chunk = {}, std::uint32_t chunk_limit = 0);
     void save_state(PrefixCheckpoint& cp, std::span<const float> next_logits);
     void restore_state(const PrefixCheckpoint& cp);
     std::optional<SpeculativeStepResult> verify_prompt_copy(TokenId current, const SpeculativeOptions& spec);
@@ -5181,7 +5181,8 @@ SpeculativeStepResult Qwen4Engine::decode_speculative_step(TokenId current_token
 }
 
 DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens,
-                                        const std::function<void(std::size_t)>& after_chunk) {
+                                  const std::function<void(std::size_t)>& after_chunk,
+                                  std::uint32_t chunk_limit) {
     auto& p = *impl_;
     if (!p.loaded) throw std::logic_error("no weights loaded");
     if (tokens.empty() || tokens.size() > p.options.max_context_tokens ||
@@ -5198,15 +5199,17 @@ DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens,
     {
         Arena prefill_work(p.rt);
         TicketLease next_lease{p.streamer.get()};
+        const auto chunk_size = chunk_limit ? std::min(chunk_limit, p.options.prefill_chunk_tokens)
+                                            : p.options.prefill_chunk_tokens;
         std::size_t chunk_start = 0;
         while (chunk_start < tokens.size()) {
-            const auto n = std::min<std::size_t>(tokens.size() - chunk_start, p.options.prefill_chunk_tokens);
+            const auto n = std::min<std::size_t>(tokens.size() - chunk_start, chunk_size);
             const auto sync_n = (p.mtp_cache.loaded && chunk_start + 1 < tokens.size())
                 ? std::min<std::size_t>(n, tokens.size() - 1 - chunk_start) : 0;
             const auto mtp_next = sync_n > 0 ? tokens.subspan(chunk_start + 1, sync_n) : std::span<const TokenId>{};
             const auto next_start = chunk_start + n;
             const auto next_n = next_start < tokens.size()
-                ? std::min<std::size_t>(tokens.size() - next_start, p.options.prefill_chunk_tokens) : 0;
+                ? std::min<std::size_t>(tokens.size() - next_start, chunk_size) : 0;
             const auto next_chunk = next_n > 0 ? tokens.subspan(next_start, next_n) : std::span<const TokenId>{};
             result = p.forward(tokens.subspan(chunk_start, n), next_start == tokens.size(), mtp_next,
                                &prefill_work, &next_lease.ticket, next_chunk, df2_keep_from);
@@ -5227,15 +5230,17 @@ DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens,
 }
 
 DecodeResult Qwen4Engine::prefill_continue(std::span<const TokenId> tokens,
-                                        const std::function<void(std::size_t)>& after_chunk) {
-    auto result = impl_->append_tokens(tokens, nullptr, after_chunk);
+                                           const std::function<void(std::size_t)>& after_chunk,
+                                           std::uint32_t chunk_limit) {
+    auto result = impl_->append_tokens(tokens, nullptr, after_chunk, chunk_limit);
     impl_->sequence->prompt_length = impl_->sequence->tokens.size();
     impl_->sequence->next_copy_position = 0;
     return result;
 }
 
 DecodeResult Qwen4Engine::Impl::append_tokens(std::span<const TokenId> tokens, std::vector<TokenId>* row_predictions,
-                                                  const std::function<void(std::size_t)>& after_chunk) {
+                                                  const std::function<void(std::size_t)>& after_chunk,
+                                        std::uint32_t chunk_limit) {
     auto& p = *this;
     if (!p.loaded || !p.sequence || !p.sequence->valid)
         throw std::logic_error("no active sequence for prefill_continue");
@@ -5281,15 +5286,17 @@ DecodeResult Qwen4Engine::Impl::append_tokens(std::span<const TokenId> tokens, s
     {
         Arena prefill_work(p.rt);
         TicketLease next_lease{p.streamer.get()};
+        const auto chunk_size = chunk_limit ? std::min(chunk_limit, p.options.prefill_chunk_tokens)
+                                            : p.options.prefill_chunk_tokens;
         std::size_t chunk_start = 0;
         while (chunk_start < tokens.size()) {
-            const auto n = std::min<std::size_t>(tokens.size() - chunk_start, p.options.prefill_chunk_tokens);
+            const auto n = std::min<std::size_t>(tokens.size() - chunk_start, chunk_size);
             const auto sync_n = (p.mtp_cache.loaded && chunk_start + 1 < tokens.size())
                 ? std::min<std::size_t>(n, tokens.size() - 1 - chunk_start) : 0;
             const auto mtp_next = sync_n > 0 ? tokens.subspan(chunk_start + 1, sync_n) : std::span<const TokenId>{};
             const auto next_start = chunk_start + n;
             const auto next_n = next_start < tokens.size()
-                ? std::min<std::size_t>(tokens.size() - next_start, p.options.prefill_chunk_tokens) : 0;
+                ? std::min<std::size_t>(tokens.size() - next_start, chunk_size) : 0;
             const auto next_chunk = next_n > 0 ? tokens.subspan(next_start, next_n) : std::span<const TokenId>{};
             result = p.forward(tokens.subspan(chunk_start, n), next_start == tokens.size(), mtp_next,
                                &prefill_work, &next_lease.ticket, next_chunk, df2_keep_from, row_predictions);
@@ -10467,6 +10474,47 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
+    vr.test("Padded verifier grids leave output guards intact", [&](Comparison& check) {
+        Arena mem(rt);
+        constexpr auto padded = 10u * H;
+        const auto input = mem.elements(padded);
+        const auto head = mem.elements(padded);
+        const auto fragments = mem.elements(padded);
+        for (std::uint32_t i = 0; i < padded; ++i) mapped<float>(rt, input)[i] = float(i + 1u);
+        for (const auto dst : {head, fragments}) std::fill_n(mapped<float>(rt, dst), padded, -1.0f);
+
+        struct ScreenParams { std::uint32_t rows, vocab, partitions, picks; };
+        const auto bias = mem.elements(128, true);
+        const auto vocab = mem.elements<std::uint32_t>(128);
+        const auto picks = mem.elements<std::uint32_t>(32);
+        const auto invalid = mem.elements<std::uint32_t>(32);
+        for (std::uint32_t i = 0; i < 128; ++i) mapped<std::uint32_t>(rt, vocab)[i] = i;
+        for (const auto dst : {picks, invalid}) std::fill_n(mapped<std::uint32_t>(rt, dst), 32, UINT32_MAX);
+        Batch batch(rt, "Padded verifier grids");
+        launch(rt, pipes.get<lm_head_pack_input>(), LmHeadParams{2, H, 0, 0},
+               {H / 4u + 32u, 3u}, tg256, threads, {input, head});
+        launch(rt, pipes.get<dn_pack_verify_fragments>(), delta_params(2u),
+               {2, H / 8u + 1u}, {32}, groups, {input, fragments});
+        for (const auto kept : {4u, 5u})
+            launch(rt, pipes.get<df2_screen_pick>(), ScreenParams{1, 64, 2, kept}, {3, 2}, {32}, groups,
+                   {input, bias, input, vocab, kept == 4u ? picks : invalid});
+        (void)batch.finish();
+        const auto check_pack = [&](BufferSlice buf, std::size_t size) {
+            const auto out = std::span(mapped<const float>(rt, buf), padded);
+            check.require(std::ranges::all_of(out.first(size), [](float v) { return v > 0; }) &&
+                          std::ranges::all_of(out.subspan(size), [](float v) { return v == -1; }),
+                          "padded packing dispatch wrote outside its output or left a hole");
+        };
+        check_pack(head, 2u * H);
+        check_pack(fragments, 8u * H);
+        for (std::uint32_t i = 0; i < 32; ++i) {
+            const auto expected = i < 8 ? 32u * (i / 4u + 1u) - i % 4u - 1u : UINT32_MAX;
+            check.require(mapped<const std::uint32_t>(rt, picks)[i] == expected &&
+                          mapped<const std::uint32_t>(rt, invalid)[i] == UINT32_MAX,
+                          "padded or invalid screen dispatch changed candidate storage");
+        }
+    });
+
     vr.test("Paired Q3 expert down projection preserves routed FP32 sums", [&](Comparison& check) {
         Arena mem(rt);
         auto fixture_rng = rng;
@@ -10523,12 +10571,12 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 Batch batch(rt, "Paired Q3 expert parity");
                 moe_down_q3_v2(rt, pipes, mp, inter.buffer, top_ids, top_weights, shared_weights,
                                packed, reference, injection, unused_squares, false);
-                launch(rt, pipes.get<moe_q3_dr_paired>(), mp, {H / 16u, rows / 2u}, tg128, groups,
+                launch(rt, pipes.get<moe_q3_dr_paired>(), mp, {H / 16u + 1u, rows / 2u + 1u}, tg128, groups,
                        {inter.buffer, count, experts_buf, masks_buf, slots_buf, top_weights, shared_weights,
                         routed.buffer, shared.buffer, paired, injection}, false);
                 (void)batch.finish();
                 check.require(std::memcmp(mapped<const float>(rt, reference), mapped<const float>(rt, paired),
-                                          rows * SH * sizeof(float)) == 0,
+                                          initial.size() * sizeof(float)) == 0,
                               "paired expert injection changed the FP32 stream");
             }
         }

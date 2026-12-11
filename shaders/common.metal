@@ -2863,6 +2863,7 @@ kernel void lm_head_pack_input_kernel(constant LmHeadParams& p [[buffer(0)]],
     device const float4* source [[buffer(1)]], device float4* packed [[buffer(2)]],
     uint2 t [[thread_position_in_grid]]) {
     const uint j = t.x, r = t.y;
+    if (j >= 512u || r >= p.rows || p.hidden_size != 2048u) return;
     packed[packed_projection_index(r, p.rows, j)] = source[r * 512u + j];
 }
 
