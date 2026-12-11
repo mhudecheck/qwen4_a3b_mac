@@ -697,6 +697,16 @@ The Metal 4 DeltaNet recurrence prototype processes an already-convolved trunk o
 
 Timings use one batch and 32 heads with synthetic activations, three runs of 80 measured Metal 4 submissions per arm and width, and the median ratio of the runs' median GPU times. The independent arm ran both paths in one submission, each with one fewer physical row. Timings cover the recurrence stage only.
 
+| Live Pi check after the restart | Result |
+|---|---:|
+| Pooled wall decode tok/s | 170.01 |
+| Passing tok/s | 134.92 |
+| Responses matching the archived text, usage and finish reason | 36/36 |
+| Executable checks passed | 31/36 |
+| Held-out executable checks passed | 9/12 |
+
+The live worker used the linear draft. The streaming smoke request returned `READY`.
+
 #### Learning embeddings for longer drafts
 
 The M5 Pro generated answers to 48 new Python and JavaScript problems in 12 task families. Forty answers passed their executable checks, including 21 of 24 Python responses and 19 of 24 JavaScript responses. The native capture labeled 8,977 prompt and continuation rows from those answers at 611.82 rows/s. It agreed with 6,152 of 6,247 continuation tokens. Three new families were reserved for validation, and the earlier twelve held-out tasks remained outside training and validation.
