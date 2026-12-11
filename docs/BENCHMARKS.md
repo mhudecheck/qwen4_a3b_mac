@@ -118,6 +118,33 @@ The Core ML timings include input packing and output unpacking. They end at the 
 
 On the 108 captured positions, an offline replay kept each native top-16 candidate list fixed and applied the scaled graph's output to the native selector. Both arms accepted 427 proposals in total. They agreed on acceptance length at 91 positions, confidence width at 72 and all seven proposals at 66. The replay holds generation positions fixed. Pi uses the Neural Engine context projection and the Metal draft blocks.
 
+#### Predicting the next draft while the target verifies
+
+An overlap candidate has to predict both the length of the prefix the target will commit and the target's next token. A replay used the native DFlash2 top-16 distributions to rank those pairs. At a proposed rejection, it ranked alternatives to the current draft token. After a fully accepted prefix, it ranked the candidates at the next draft position when available. The held-out split supplied 816 cycles with a recorded successor cycle and enough target labels to check both predictions.
+
+| ANE draft hypotheses per verifier cycle | Correct predictions of the next state | Optimistic decode tok/s |
+|---|---:|---:|
+| 0 | | 153.36 |
+| 1 | 132/816 | 155.84 |
+| 2 | 230/816 | 157.74 |
+| 4 | 318/816 | 159.49 |
+| 8 | 405/816 | 161.27 |
+| Next state known in advance | 816/816 | 170.28 |
+
+The replay charges the recorded verifier time. For a hit it removes the full recorded wall time of the next draft. It assumes the ANE result is ready, accepts the same proposals and introduces zero extra latency or resource contention. One and four hypotheses can absorb mean additional wall costs of 0.40 and 0.97 ms per verifier cycle respectively before they lose their estimated benefit. Generating fifteen proposals on every cycle to make an extra full-prefix guess reached only 147.14 tok/s in a separate replay after charging the larger draft.
+
+The native worker also ran the scaled Core ML graph alongside the real Metal verifier, using captured inputs to isolate hardware contention. The result was discarded. The paired timing table uses 105 positions with up to 128 cached tokens and excludes the first request, which loaded the graph. The early launch started after submitting the verifier. The late launch started after the existing Neural Engine context projection.
+
+| Concurrent graph calls | Median ANE work, ms | Ready when the native verifier finished | Mean added elapsed ms, including any wait for the ANE |
+|---|---:|---:|---:|
+| One early | 3.86 | 105/105 | 0.62 |
+| Four early | 14.43 | 105/105 | 2.64 |
+| One late | 3.58 | 41/105 | 0.34 |
+
+All 36 responses matched the control in each arm. Invoking one or four early graph calls exceeded the corresponding replay break-even cost on these measurements. The narrow late-launch margin excludes the work to assemble the hypothesized next state and score the returned shortlist.
+
+An early launch would need a draft before the latest context projections are ready. A separate replay masked the four or eight most recent context rows while keeping the actual next anchor and its absolute RoPE position. On the 108 captures, the scaled Neural Engine graph accepted 427 proposals with the full context, 228 with four rows masked and 131 with eight rows masked. This replay kept the native top-16 candidate lists fixed and measured proposal acceptance before target verification.
+
 ### Overlapping draft context with target verification
 
 During greedy DFlash2 verification, the GPU releases the five target taps after layer 36. The Neural Engine projects context keys and values from the full candidate batch while Metal finishes the last three layers and the full-vocabulary output projection. The verifier keeps only the committed context rows. The projection produced bit-identical prefixes across three captured inputs, using every verified width from two through eight.
@@ -243,6 +270,18 @@ The FP32 matrix changes the summation order while retaining the same half-precis
 Both lossless layouts matched all 995,328 values and used the original byte count per expert. The layout with separate payload word planes improved 43 of 45 fixtures, with a 2.27% median paired kernel speedup. Testing 128 or 512 threads per group, or processing two output tiles per group, yielded no consistent improvement. A separate FP32 two-accumulator prototype was 1.1% slower by median and changed 767 routed outputs.
 
 A read-only test traversed every packed Q3 word for the routed experts and reduced a checksum on the GPU. At eight rows with the 24-expert pool it took a median 47.3 µs, compared with 145.0 µs for gated projection. With the 64-expert pool those times were 120.6 and 172.2 µs respectively. The repeated single-layer reads can benefit from cache residency. Native generation uses the original layout and gate/up kernel.
+
+#### Reducing the number of routed experts during verification
+
+A native trial kept at least four of the eight routed experts per verifier row and added experts in descending score order until it retained 87.5% of the normalized routing mass. It normalized the retained weights again and used the existing Q3 expert arithmetic. The prefill and draft used the serving profile.
+
+| Native 36-task coding suite | Eight experts | Routing mass threshold |
+|---|---:|---:|
+| Wall decode tok/s | 164.0 | 157.9 |
+| Passing decode tok/s including time spent on failures | 96.2 | 83.1 |
+| Executable checks | 25/36 | 24/36 |
+
+Thirty-two responses changed. The held-out rate rose from 158.5 to 162.1 tok/s, with seven of twelve executable checks passing in both arms and different tasks passing. The standard eight-expert worker resumed service after the trial.
 
 ### Metal prefill timeout recovery
 
