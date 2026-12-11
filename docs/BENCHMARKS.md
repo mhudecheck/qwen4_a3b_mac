@@ -101,6 +101,23 @@ The serving flags are `--ane-ple models/qwen4_a3b_kitani_ple.mlpackage` and `--a
 
 A Core ML graph also ran one complete eight-row DFlash2 feed-forward block from the serving Q4 draft. The compute plan placed its gate, up and down projections, SiLU and multiplication on the Neural Engine. Over 30 warmed calls, median prediction took 668 µs and the full call including input packing and output unpacking took 690 µs. Metal took 407 µs of GPU time and 613 µs from submission through completion. With layer-zero inputs reconstructed from three coding requests, relative RMS differences from Metal ranged from 0.58% to 0.73%. The serving engine keeps the feed-forward block on Metal.
 
+#### A contiguous five-layer draft on the Neural Engine
+
+A Core ML prototype combined all five DFlash2 layers and the selector projection in one prediction. It used eight draft rows, the original Q4 checkpoint weights expanded to FP16, and up to 128 cached context positions. The test replayed 108 native captures from 36 synthetic coding tasks, using the actual embeddings and FP32 Metal KV cache cast to FP16 at the input. All 36 responses from the capture worker matched the serving baseline. Core ML's CPU-plus-Neural Engine compute plan preferred the Neural Engine for all 46 convolutions, ten attention matrix multiplications, five masked softmax operations and the other arithmetic in the FP16 graph. [Inspecting a Core ML compute plan](https://developer.apple.com/documentation/coreml/analyzing-a-core-ml-model-s-performance-in-xcode)
+
+| Draft replay path | Median wall ms | Median final hidden relative RMS difference from Metal |
+|---|---:|---:|
+| Native Metal draft, including shortlist and KV updates | 2.37 | Reference |
+| Five-layer Core ML graph | 3.65 | 0.681 |
+| Core ML with power-of-two activation scaling | 3.58 | 0.211 |
+| Scaled Core ML with dynamic RMS normalization | 3.61 | 0.213 |
+| Compact four-bit lookup-table weights, CPU plan | 5.36 | 1.000 |
+| Compact four-bit affine weights, CPU plan | 5.31 | 1.000 |
+
+The Core ML timings include input packing and output unpacking. They end at the selector projection, before the vocabulary shortlist computation. In an FP32 reference replay of the first capture, one intermediate reached an absolute value of 173,253, outside FP16's finite range. Its normalized output was within 0.09% relative RMS of Metal on each row. Scaling the residual stream, attention output and MLP computation reduced the graph's numerical error. The two compact exports moved the graph to the CPU and returned zero output in the replay.
+
+On the 108 captured positions, an offline replay kept each native top-16 candidate list fixed and applied the scaled graph's output to the native selector. Both arms accepted 427 proposals in total. They agreed on acceptance length at 91 positions, confidence width at 72 and all seven proposals at 66. The replay holds generation positions fixed. Pi uses the Neural Engine context projection and the Metal draft blocks.
+
 ### Overlapping draft context with target verification
 
 During greedy DFlash2 verification, the GPU releases the five target taps after layer 36. The Neural Engine projects context keys and values from the full candidate batch while Metal finishes the last three layers and the full-vocabulary output projection. The verifier keeps only the committed context rows. The projection produced bit-identical prefixes across three captured inputs, using every verified width from two through eight.
