@@ -54,12 +54,22 @@ struct SyntheticOptions {
     std::optional<std::filesystem::path> engram_file;
 };
 
+// Owned by the result so concurrent engines and later steps cannot
+// overwrite a caller's timing. Prefill includes all chunks in the call.
+struct StepStats {
+    double engram_stall_ms = 0.0;
+    bool used_reusable_batches = false;
+    std::optional<double> batch_a_gpu_ms;
+    std::optional<double> batch_b_gpu_ms;
+};
+
 struct DecodeResult {
     std::vector<float> logits; // Exactly vocab_size, for the next token after the last committed token.
     TokenId greedy_token;
     std::uint32_t context_tokens;
     double wall_ms;
     std::optional<double> gpu_ms;
+    StepStats stats{};
 };
 
 struct MtpStepResult {
@@ -132,6 +142,8 @@ struct VerifyReport {
 // DeltaNet conv/recurrent caches, full-attention KV and QSA compression caches,
 // PLE convolution/token history and a separate draft cache when MTP is available.
 // Failures are reported as exceptions. No Objective-C objects in the API.
+namespace bench_detail { struct EngineDiagnostics; }
+
 class Qwen4Engine {
 public:
     explicit Qwen4Engine(const EngineOptions& options = {});
@@ -202,6 +214,7 @@ public:
     [[nodiscard]] VerifyReport verify_all(const VerifyOptions& options = {});
 
 private:
+    friend struct bench_detail::EngineDiagnostics;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

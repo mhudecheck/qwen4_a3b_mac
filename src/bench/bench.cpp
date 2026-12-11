@@ -52,10 +52,10 @@ void run_benchmarks(bool full_footprint, bool engram_nocache) {
     Qwen4Engine engine(opts);
     std::cout << "Loading " << weight_bytes << " synthetic weight bytes\n" << std::flush;
     engine.load_synthetic({mode, 0, temp.file});
-    bench_detail::print_memory("full stack loaded");
+    bench_detail::print_memory("full stack loaded", engine);
     const auto report = [](std::string_view label, const DecodeResult &r, std::uint32_t count) {
         std::cout << label << " new_tokens=" << count << " wall_ms=" << r.wall_ms
-                  << " tokens/s=" << 1000 * count / r.wall_ms << " engram_encode_stall_ms=" << last_engram_stall_ms();
+                  << " tokens/s=" << 1000 * count / r.wall_ms << " engram_encode_stall_ms=" << r.stats.engram_stall_ms;
         if (r.gpu_ms)
             std::cout << " gpu_ms=" << *r.gpu_ms;
         std::cout << '\n' << std::flush;
@@ -65,7 +65,7 @@ void run_benchmarks(bool full_footprint, bool engram_nocache) {
     report("40-layer decode M=1", engine.decode_step(ids[5]), 1);
     std::cout << "SKIP MTP speculative verification: draft forward contract unavailable\n";
     report("40-layer prefill M=8", engine.prefill(std::span(ids).subspan(38, 8)), 8);
-    bench_detail::print_memory("full stack benchmark");
+    bench_detail::print_memory("full stack benchmark", engine);
 }
 
 } // namespace qwen4

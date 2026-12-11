@@ -90,7 +90,7 @@ void bench_detail::run_microbench(const EngineOptions &opts, std::uint64_t weigh
     }
     bench_expert_splits(rt);
     bench_overlap(rt, half, file, rows, opts.engram);
-    print_memory("microbench");
+    print_memory("microbench", rt);
 }
 
 } // namespace qwen4

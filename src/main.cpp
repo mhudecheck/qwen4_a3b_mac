@@ -18,9 +18,8 @@
 namespace qwen4 {
 void run_ane_probe();
 void run_benchmarks(bool full_footprint, bool engram_nocache);
-void print_run_memory_stats(std::ostream& out);
+void print_run_memory_stats(const Qwen4Engine& engine, std::ostream& out);
 double current_metal_allocated_mb();
-double last_engram_stall_ms() noexcept;
 DecodeResult decode_greedy(Qwen4Engine& engine, TokenId token);
 void run_profile(Qwen4Engine& engine, TokenId token, const DecodeResult& single_batch, std::ostream& out);
 }
@@ -318,7 +317,7 @@ int run(std::span<char*> args) {
     engine.set_sampling(cmd.sampling);
     const auto load_ms = std::chrono::duration<double, std::milli>(Clock::now() - load_start).count();
     std::cerr << std::fixed << std::setprecision(3) << "Load checkpoint: " << load_ms << " ms,";
-    qwen4::print_run_memory_stats(std::cerr);
+    qwen4::print_run_memory_stats(engine, std::cerr);
     std::cerr << '\n';
 
     const auto tps = [](std::size_t count, double ms) { return ms > 0.0 ? 1000.0 * count / ms : 0.0; };
@@ -351,7 +350,7 @@ int run(std::span<char*> args) {
             decode_wall += result.wall_ms;
             if (result.gpu_ms) decode_gpu += *result.gpu_ms;
             else gpu_timed = false;
-            engram_stall += qwen4::last_engram_stall_ms();
+            engram_stall += result.stats.engram_stall_ms;
             if (cmd.profile && decoded == 1) {
                 // Replay the same token at the same context, without charging the
                 // deliberately split submissions to the measured decode rate.
@@ -447,7 +446,7 @@ int serve(std::span<char*> args) {
     engine.set_sampling(cmd.sampling);
     const auto load_ms = std::chrono::duration<double, std::milli>(Clock::now() - load_start).count();
     std::cerr << std::fixed << std::setprecision(3) << "Load checkpoint: " << load_ms << " ms,";
-    qwen4::print_run_memory_stats(std::cerr);
+    qwen4::print_run_memory_stats(engine, std::cerr);
     std::cerr << '\n' << std::flush;
 
     // Pre-warm shaders & reusable batches with a tiny 2-token warmup so first prompt has 0 jitter.
@@ -659,7 +658,7 @@ int serve(std::span<char*> args) {
                     decode_wall += result.wall_ms;
                     if (result.gpu_ms) decode_gpu += *result.gpu_ms;
                     else gpu_timed = false;
-                    engram_stall += qwen4::last_engram_stall_ms();
+                    engram_stall += result.stats.engram_stall_ms;
                 }
             } else if (n > 0) {
                 out_ids.push_back(result.greedy_token);

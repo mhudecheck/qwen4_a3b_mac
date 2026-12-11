@@ -1951,18 +1951,6 @@ PLEParams ple_params(std::uint32_t t, std::uint32_t staged_stride = format::engr
             {row_format == DType::Q4_G64 ? 7u : 0u}};
 }
 
-thread_local double eng_wait_ms = 0;
-thread_local bool last_unified_residency = true;
-thread_local std::uint64_t last_residency_base_bytes = 0;
-thread_local std::uint64_t last_residency_mtp_bytes = 0;
-thread_local std::uint64_t last_residency_shared_bytes = 0;
-struct LastReusableTiming {
-    bool used = false;
-    std::optional<double> batch_a_gpu_ms;
-    std::optional<double> batch_b_gpu_ms;
-};
-thread_local LastReusableTiming last_reusable_timing{};
-
 constexpr std::uint32_t max_spec_m = 8;
 constexpr std::uint32_t max_spec_unique_experts = TopK * max_spec_m; // 64
 
@@ -4181,10 +4169,6 @@ struct Qwen4Engine::Impl {
             wrapped_weights.pop_back();
         }
         rt.commit_residency(false); // Retire removed allocations before a replacement checkpoint is allocated.
-        last_unified_residency = rt.unified_residency();
-        last_residency_base_bytes = rt.residency_bytes(ResidencyGroup::base);
-        last_residency_mtp_bytes = rt.residency_bytes(ResidencyGroup::mtp);
-        last_residency_shared_bytes = rt.residency_bytes(ResidencyGroup::shared);
         dflash2_checkpoint.reset();
         mtp_checkpoint.reset();
         checkpoint.reset();
@@ -4655,10 +4639,6 @@ struct Qwen4Engine::Impl {
             spec_plan = std::move(plan);
         }
         rt.commit_residency(false);
-        last_unified_residency = rt.unified_residency();
-        last_residency_base_bytes = rt.residency_bytes(ResidencyGroup::base);
-        last_residency_mtp_bytes = rt.residency_bytes(ResidencyGroup::mtp);
-        last_residency_shared_bytes = rt.residency_bytes(ResidencyGroup::shared);
     }
 
     SpecVerifyPlan::BatchSlot& ensure_spec_batch_slot(std::uint32_t M, std::uint32_t bank,
@@ -4792,10 +4772,6 @@ struct Qwen4Engine::Impl {
         sequence = std::move(s);
         if (model_cache.all_q4 && !mtp_cache.loaded && !dflash2_cache.loaded) build_fused_plan();
         rt.commit_residency(false);
-        last_unified_residency = rt.unified_residency();
-        last_residency_base_bytes = rt.residency_bytes(ResidencyGroup::base);
-        last_residency_mtp_bytes = rt.residency_bytes(ResidencyGroup::mtp);
-        last_residency_shared_bytes = rt.residency_bytes(ResidencyGroup::shared);
     }
 
     DecodeResult forward_fused_q4_m1(TokenId token, bool greedy_only, StageProfile* profile);
@@ -5176,6 +5152,7 @@ MtpStepResult Qwen4Engine::decode_mtp_step(TokenId token) {
     out.base.context_tokens = static_cast<std::uint32_t>(p.sequence->tokens.size());
     out.base.wall_ms = spec_res.wall_ms;
     out.base.gpu_ms = spec_res.gpu_ms;
+    out.base.stats.engram_stall_ms = spec_res.engram_stall_ms;
     return out;
 }
 
@@ -5194,6 +5171,7 @@ DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens,
     const auto start = Clock::now();
     p.reset();
     DecodeResult result{};
+    double total_stall_ms = 0.0;
     std::optional<double> total_gpu = 0.0;
     const std::uint32_t prompt_len = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t df2_keep_from = p.dflash2_cache.loaded
@@ -5216,6 +5194,7 @@ DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens,
             const auto next_chunk = next_n > 0 ? tokens.subspan(next_start, next_n) : std::span<const TokenId>{};
             result = p.forward(tokens.subspan(chunk_start, n), next_start == tokens.size(), mtp_next,
                                &prefill_work, &next_lease.ticket, next_chunk, df2_keep_from);
+            total_stall_ms += result.stats.engram_stall_ms;
             if (total_gpu && result.gpu_ms) *total_gpu += *result.gpu_ms;
             else total_gpu.reset();
             chunk_start = next_start;
@@ -5229,6 +5208,7 @@ DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens,
     p.sequence->prompt_length = p.sequence->tokens.size();
     result.wall_ms = ms_since(start);
     result.gpu_ms = total_gpu;
+    result.stats.engram_stall_ms = total_stall_ms;
     return result;
 }
 
@@ -5253,6 +5233,7 @@ DecodeResult Qwen4Engine::Impl::append_tokens(std::span<const TokenId> tokens, s
     const auto start = Clock::now();
     if (!row_predictions) p.sampling.reset_history(p.rt, false);
     DecodeResult result{};
+    double total_stall_ms = 0.0;
     std::optional<double> total_gpu = 0.0;
     const std::uint32_t old_len = static_cast<std::uint32_t>(p.sequence->tokens.size());
     const std::uint32_t final_len = old_len + static_cast<std::uint32_t>(tokens.size());
@@ -5304,6 +5285,7 @@ DecodeResult Qwen4Engine::Impl::append_tokens(std::span<const TokenId> tokens, s
             const auto next_chunk = next_n > 0 ? tokens.subspan(next_start, next_n) : std::span<const TokenId>{};
             result = p.forward(tokens.subspan(chunk_start, n), next_start == tokens.size(), mtp_next,
                                &prefill_work, &next_lease.ticket, next_chunk, df2_keep_from, row_predictions);
+            total_stall_ms += result.stats.engram_stall_ms;
             if (total_gpu && result.gpu_ms) *total_gpu += *result.gpu_ms;
             else total_gpu.reset();
             chunk_start = next_start;
@@ -5315,6 +5297,7 @@ DecodeResult Qwen4Engine::Impl::append_tokens(std::span<const TokenId> tokens, s
     p.rt.commit_residency(false);
     result.wall_ms = ms_since(start);
     result.gpu_ms = total_gpu;
+    result.stats.engram_stall_ms = total_stall_ms;
     return result;
 }
 
@@ -5494,8 +5477,8 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
     const bool need_qsa_topk = step_st.use_identity_mask == 0;
 
     TicketLease lease{streamer.get()};
-    eng_wait_ms = 0;
     DecodeResult result{};
+    auto& eng_wait_ms = result.stats.engram_stall_ms;
     const bool do_sample = sampling.opts.active();
 
     if (greedy_only && !profile) {
@@ -5650,7 +5633,9 @@ DecodeResult Qwen4Engine::Impl::forward_fused_q4_m1(TokenId token, bool greedy_o
             if (out[0] >= V) throw std::runtime_error("GPU argmax returned no valid token");
             result.greedy_token = out[0];
         }
-        last_reusable_timing = {true, timing_a.gpu_ms, timing_b.gpu_ms};
+        result.stats.used_reusable_batches = true;
+        result.stats.batch_a_gpu_ms = timing_a.gpu_ms;
+        result.stats.batch_b_gpu_ms = timing_b.gpu_ms;
         if (timing_a.gpu_ms && timing_b.gpu_ms) result.gpu_ms = *timing_a.gpu_ms + *timing_b.gpu_ms;
     } else {
         // Profiled fused replay (greedy_only && profile) or public API full-logits decode (!greedy_only).
@@ -5806,7 +5791,7 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
     work.rewind();
     BufferSlice staged{};
     bool copy_staged = false;
-    eng_wait_ms = 0;
+    double eng_wait_ms = 0.0;
     if (streamer) {
         if (pipelined_ticket && pipelined_ticket->id) {
             lease.ticket = *pipelined_ticket;
@@ -6307,6 +6292,7 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
     const auto timing = batch.finish();
     if (profile) profile->record(Stage::lm, timing);
     DecodeResult result{};
+    result.stats.engram_stall_ms = eng_wait_ms;
     if (row_predictions) {
         const auto* ids = mapped<const TokenId>(rt, row_ids);
         row_predictions->resize(t);
@@ -6721,7 +6707,7 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
                 : forward(std::span(&input, 1), true);
             res.tokens.push_back(r.greedy_token);
             res.gpu_ms += r.gpu_ms.value_or(0.0);
-            res.engram_stall_ms += eng_wait_ms;
+            res.engram_stall_ms += r.stats.engram_stall_ms;
             if (res.accepted_count == drafts.size() || drafts[res.accepted_count] != r.greedy_token) {
                 if (logits_out) *logits_out = std::move(r.logits);
                 break;
@@ -6796,7 +6782,7 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         : (need_qsa_topk ? slot.batch_b_long : slot.batch_b);
 
     TicketLease lease{streamer.get()};
-    eng_wait_ms = 0;
+    double eng_wait_ms = 0.0;
     bool use_event_overlap = false;
     std::uint64_t wait_val = 0;
     if (streamer) {
@@ -7092,25 +7078,21 @@ std::uint64_t bytes_for_weights(SyntheticMode mode) {
     return total;
 }
 
-void memory_stats(std::ostream& out, std::string_view separator = " ") {
+void memory_stats(const Metal4Runtime& rt, std::ostream& out, std::string_view separator = " ") {
     @autoreleasepool {
         const id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         rusage usage{};
         if (getrusage(RUSAGE_SELF, &usage) != 0) throw std::runtime_error("getrusage failed");
         out << " ru_maxrss_bytes=" << usage.ru_maxrss << separator << "metal_allocated_bytes=" << device.currentAllocatedSize;
-        if (last_residency_base_bytes || last_residency_mtp_bytes) {
-            out << separator << "unified_residency=" << (last_unified_residency ? 1 : 0)
-                << separator << "residency_base_bytes=" << last_residency_base_bytes
-                << separator << "residency_mtp_bytes=" << last_residency_mtp_bytes
-                << separator << "residency_shared_bytes=" << last_residency_shared_bytes;
+        const auto base = rt.residency_bytes(ResidencyGroup::base);
+        const auto mtp = rt.residency_bytes(ResidencyGroup::mtp);
+        if (base || mtp) {
+            out << separator << "unified_residency=" << (rt.unified_residency() ? 1 : 0)
+                << separator << "residency_base_bytes=" << base
+                << separator << "residency_mtp_bytes=" << mtp
+                << separator << "residency_shared_bytes=" << rt.residency_bytes(ResidencyGroup::shared);
         }
     }
-}
-
-void memory_stats(std::string_view label) {
-    std::cout << label;
-    memory_stats(std::cout);
-    std::cout << '\n';
 }
 
 void bench_q4_bandwidth(Metal4Runtime& rt) {
@@ -12254,23 +12236,26 @@ VerifyReport Qwen4Engine::Impl::verify(const VerifyOptions& opts) {
     return std::move(vr.report);
 }
 
-// CLI-only diagnostics; keep platform handles and internal timing out of the public engine API.
-void print_run_memory_stats(std::ostream& out) { memory_stats(out, ", "); }
+// Read the requesting engine's live residency instead of a cached process snapshot.
+struct bench_detail::EngineDiagnostics {
+    static const Metal4Runtime& runtime(const Qwen4Engine& engine) { return engine.impl_->rt; }
+};
+void print_run_memory_stats(const Qwen4Engine& engine, std::ostream& out) {
+    memory_stats(bench_detail::EngineDiagnostics::runtime(engine), out, ", ");
+}
 double current_metal_allocated_mb() {
     @autoreleasepool {
         const id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         return static_cast<double>(device.currentAllocatedSize) / (1024.0 * 1024.0);
     }
 }
-double last_engram_stall_ms() noexcept { return eng_wait_ms; }
 DecodeResult decode_greedy(Qwen4Engine& engine, TokenId token) {
-    last_reusable_timing = {};
     const DecodeScope scope(nullptr);
     return engine.decode_step(token);
 }
 
 void run_profile(Qwen4Engine& engine, TokenId token, const DecodeResult& single_batch, std::ostream& out) {
-    const auto baseline_reusable = last_reusable_timing;
+    const auto& baseline_reusable = single_batch.stats;
     StageProfile stats;
     const DecodeScope scope(&stats);
     const auto replay = engine.decode_step(token);
@@ -12283,7 +12268,7 @@ void run_profile(Qwen4Engine& engine, TokenId token, const DecodeResult& single_
         if (stats.combined_moe && i == static_cast<unsigned>(Stage::moe_down)) out << " (includes fused legacy MoE)";
         out << '\n';
     }
-    if (baseline_reusable.used) {
+    if (baseline_reusable.used_reusable_batches) {
         out << "  Batch A (Layer 0, reusable) gpu_ms=";
         if (baseline_reusable.batch_a_gpu_ms) out << *baseline_reusable.batch_a_gpu_ms;
         else out << "n/a";
@@ -12305,7 +12290,14 @@ void run_profile(Qwen4Engine& engine, TokenId token, const DecodeResult& single_
 }
 
 std::uint64_t bench_detail::weight_bytes(SyntheticMode mode) { return bytes_for_weights(mode); }
-void bench_detail::print_memory(std::string_view label) { memory_stats(label); }
+void bench_detail::print_memory(std::string_view label, const Metal4Runtime& rt) {
+    std::cout << label;
+    memory_stats(rt, std::cout);
+    std::cout << '\n';
+}
+void bench_detail::print_memory(std::string_view label, const Qwen4Engine& engine) {
+    print_memory(label, EngineDiagnostics::runtime(engine));
+}
 void bench_detail::prepare_micro(metal4::Metal4Runtime& rt, const EngineOptions& opts, std::uint64_t weight_bytes) {
     check_weight_budget(rt, weight_bytes, opts, format::engram_page_bytes);
     const std::array entries{mm_half, router_kernel, moe_decode, q4_bw, mm_int4};
