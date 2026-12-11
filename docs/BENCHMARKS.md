@@ -819,6 +819,22 @@ A native shadow run tested whether replacing the first few DFlash2 mask embeddin
 
 Every rerun also paid for the initial seven-proposal pass. Among the 168 held-out windows where both unmodified drafts got the first seven tokens right, blending those embeddings halfway matched 463 suffix tokens compared with 466 for the unmodified twenty-three-proposal draft. A timing replay charged 48.993 ms for sixteen verifier rows and 72.057 ms for twenty-four, from the native wide-verifier measurements. It used the captured draft and verifier times for the stock path and gave the wide paths credit for every matching proposal before the confidence cutoff. Always verifying fifteen estimated 97.36 tok/s and the fastest rerun estimated 65.00 tok/s, compared with 168.67 tok/s for stock over the same anchors. Choosing with advance knowledge of every accepted length estimated 173.92 tok/s. The confidence policy selected on 960 passing training windows kept the stock draft. These rates replay the same anchor positions and differ from end-to-end throughput measurements.
 
+#### Extending drafts by matching code patterns
+
+A trajectory replay appended code tokens to the existing DFlash2 proposals after the 0.45 confidence cutoff. It searched the committed prefix and 9,011 tokens from 51 passing training responses. One variant matched exact token sequences. The other matched the same punctuation and keyword sequence while allowing identifiers and numbers to change. A retrieved reference to a renamed identifier was substituted with the corresponding token from the current context. Each training task excluded its own family from the search. A consensus policy extended the prefix one token at a time using votes from distinct matching sources. Policy thresholds were selected on the training split.
+
+| Full-trajectory replay | Held-out decode tok/s | Extensions on twelve held-out tasks |
+|---|---:|---:|
+| Serving draft and cutoff | 176.08 | 0 |
+| Exact token matching | 175.43 | 12 |
+| Identifier-aware matching | 175.91 | 23 |
+| Both matching methods | 175.91 | 23 |
+| Token-by-token consensus across both methods | 176.14 | 23 |
+
+Across all 965 held-out positions where the first seven proposals were correct at the serving cutoff, exact matching could supply at least one more correct token at 247 positions. Identifier-aware matching could do so at 378 positions. Combining both methods raised coverage to 454 positions, with all eight additional tokens available at 17 positions. These counts choose the best match in hindsight.
+
+With measured wide-verifier timing, an oracle selecting the best policy and suffix length reached 211.92 tok/s compared with 207.02 for width selection alone. Giving every extension the eight-row verifier's cost raised the retrieval ceiling to 222.44 tok/s. The live verifier and draft policy remain as measured in the cutoff comparison.
+
 #### Training the suffix draft on seven known tokens
 
 The fitted draft learned to continue after seven supplied token embeddings. The fit folded group-bias updates into the deployed Q4 draft and used the archived target scores where they agreed with the emitted tokens. On the offline held-out split, the fifteen-proposal draft matched 738 suffix tokens after the known prefix, compared with 508 before fitting. The twenty-three-proposal draft matched 723, compared with 492.
@@ -911,6 +927,28 @@ The native shadow worker reproduced all 36 production responses and all 31 execu
 | Learned masks after position seven, 23 proposals | 2,852 | 2,601 | 5 | 4.651 | 66.84 |
 
 None of the drafts matched all 23 tokens. The suffix-only masks left the first seven proposals identical at every compared window. Among the 168 held-out windows where those seven were correct, they matched 451 suffix tokens compared with 466 for the original masks. The wide decode estimates charge 48.993 ms for sixteen target rows or 72.057 ms for twenty-four and credit each matching token before the confidence cutoff. Pi kept the production draft.
+
+#### Recurrent suffix prediction from committed native activations
+
+The M5 Pro generated 144 new Python and JavaScript programs across twelve task families. Each program combined two operations, and each answer was checked on 34 seeded inputs. The trace stored exact token IDs and all five FP32 DFlash2 taps for prompt and committed decode rows. The captured tokens decoded to the returned answer after trimming surrounding whitespace. Entire families were reserved for validation.
+
+| New native capture | Programs passing | Captured rows from passing programs | Reply tokens from passing programs |
+|---|---:|---:|---:|
+| Training families | 97/108 | 29,672 | 19,191 |
+| Validation families | 28/36 | 9,727 | 6,429 |
+| All new programs | 125/144 | 39,399 | 25,620 |
+
+A local recurrent draft compressed target taps from layers 28 and 36 and consumed the known anchor and first seven correct proposals. It then predicted eight tokens autoregressively. The new data raised the training set from 7,940 to 16,950 windows. Both training runs used the same 512 original validation windows for checkpoint selection. The original 168 held-out anchors remained outside the training and validation sets.
+
+| Draft after seven known tokens | Matching suffix tokens on 168 held-out anchors | First suffix token matched | All eight matched |
+|---|---:|---:|---:|
+| Native DFlash2 | 457 | 137 | 9 |
+| Recurrent draft, original corpus, 280 steps | 88 | 50 | 0 |
+| Recurrent draft, expanded corpus, 280 steps | 81 | 45 | 0 |
+| Recurrent draft, original corpus, 1,680 steps | 81 | 46 | 0 |
+| Recurrent draft, expanded corpus, 1,680 steps | 93 | 52 | 1 |
+
+The longer fits also raised the vocabulary limit from 1,664 to 2,560 tokens. The best recurrent result still produced about one fifth as many matching suffix tokens as the native draft. Pi uses the serving DFlash2 checkpoint.
 
 #### Fitting Q4 group biases across the five draft layers
 
