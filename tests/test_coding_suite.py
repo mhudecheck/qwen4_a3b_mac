@@ -123,17 +123,18 @@ class CodingSuiteTests(unittest.TestCase):
         reference = bench.load(ROOT / "docs/reference/release-c18dada.csv")
         records = {}
         for name in ("target-head-full", "target-head-screened", "verifier-cold", "verifier-reuse",
-                     "release-6d6f2b4", "screen-6d6f2b4"):
+                     "release-6d6f2b4", "screen-6d6f2b4", "kernels-control", "kernels-trial"):
             rows = bench.load(ROOT / f"docs/reference/{name}.csv")
             with patch("builtins.print"):
                 bench.compare(rows, reference)
-            if name.startswith("verifier-"):
+            if name.startswith(("verifier-", "kernels-")):
                 totals = host_profile.aggregate(rows)
                 self.assertEqual((totals["cycles"], totals["accepted"], totals["proposed"]), (1973, 6477, 8187))
                 self.assertEqual({r["verifier_reused"] for r in rows.values()},
                                  {"1" if name == "verifier-reuse" else "0"})
                 records[name] = sum(int(r["slot_builds"]) for r in rows.values())
         self.assertLess(records["verifier-reuse"], records["verifier-cold"])
+        self.assertEqual(records["kernels-control"], records["kernels-trial"])
 
     def test_recorded_pair_parity(self):
         reference = bench.load(ROOT / "docs/reference/precision-production.csv")

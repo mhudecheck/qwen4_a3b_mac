@@ -4,7 +4,7 @@ Technical review for December 11, 2026. Tested on a 24 GiB M5 Pro with macOS 26.
 
 ## Release assessment
 
-**Pi runs the full-vocabulary worker at `6d6f2b4`.** It uses the original Kitani Q3 experts, matched DFlash2 draft, Metal 4 target and Neural Engine projections. All 36 answers matched the earlier release, with **31/36 passing and 9/12 held out**. The standalone production test delivered **173.06 wall tok/s**. The updated kernels with [reused commands](#reusing-verifier-commands-across-fresh-prompts) reached **187.01** in a separate instrumented session. The earlier 182.41 peak sits between those two measurements. The difference comes mostly from GPU time, which ranged from 42.48 to 45.85 s on the same outputs. Comparing standalone sessions does not isolate the effect of a kernel change.
+**Pi runs the full-vocabulary worker at `6d6f2b4`.** It uses the original Kitani Q3 experts, matched DFlash2 draft, Metal 4 target and Neural Engine projections. All 36 answers matched the earlier release, with **31/36 passing and 9/12 held out**. The standalone production test delivered **173.06 wall tok/s**. The updated kernels with [reused commands](#reusing-verifier-commands-across-fresh-prompts) reached **187.01** in a separate instrumented session. The earlier 182.41 peak sits between those two measurements. The difference comes mostly from GPU time, which ranged from 42.48 to 45.85 s on the same outputs. In [a same-worker comparison](#same-worker-verifier-kernel-comparison), the new kernels improved throughput **1.98%** on the same outputs. The separate command reuse test measured **+1.21%**.
 
 | Standalone builds, 8,415 tokens | Wall s | GPU s | Wall tok/s | GPU tok/s | Passing tok/s | Held-out tok/s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -62,6 +62,25 @@ The first paired run with an approximate target vocabulary reached **186.12 wall
 **Where the gain stops.** Screening saved 2.52 s of wall time on the same answers. Producing 8,415 tokens at 300 tok/s requires 28.05 s. Even the screened run still needs to save 17.16 s. The original target and fitted draft remain matched. The earlier BF16 conversion fell below the quality gate, so no lower-precision expert is enabled.
 
 **Attention and state.** [Parallel QSA](docs/reference/qsa-parallel.csv) schedules the existing normalization and rotary embedding math across rows, and stages cache updates before writing the four-slot ring. The median isolated time fell 49.74% over widths two to eight. [Direct mixer output](docs/HC_DIRECT.md) avoids up to 40 layout conversions and five separate draft tap writes per forward pass. Verifier command reuse keeps the same buffer addresses on eligible fresh prefills while resetting sequence state. These changes were absent from the paired vocabulary test above.
+
+## Same-worker verifier kernel comparison
+
+The [paired diagnostic build](https://github.com/mhudecheck/qwen4_a3b_mac/tree/perf/verifier-kernel-pair) alternated the previous and updated dispatches for every coding task. The trial used [direct HC output and coalesced norm reads](docs/HC_DIRECT.md) and [parallel QSA normalization, RoPE and cache updates](docs/reference/qsa-parallel.csv). Both arms kept full-vocabulary verification, the same resident weights, identical sampling settings and fresh prefill. Both recorded 2,055 verifier command segments with reuse disabled. This isolates the kernel schedule from the separate command reuse experiment.
+
+| Same worker and 8,415 tokens | [Previous dispatches](docs/reference/kernels-control.csv) | [Updated dispatches](docs/reference/kernels-trial.csv) |
+|---|---:|---:|
+| Checks and held out | 31/36 and 9/12 | 31/36 and 9/12 |
+| Decode seconds | 49.65 | 48.69 |
+| Target GPU seconds | 41.383 | 40.535 |
+| Draft GPU seconds | 4.633 | 4.689 |
+| Commit GPU seconds | 0.390 | 0.390 |
+| Outside measured GPU seconds | 3.246 | 3.071 |
+| Wall tok/s | 169.48 | 172.84 |
+| Passing tok/s | 134.50 | 137.16 |
+
+**The updated schedule won 27/36 pairs.** Pooled throughput increased **1.98%** with a 95% paired task bootstrap interval of **+0.26% to +3.44%**. The target saved 847 ms over 1,973 cycles, or 429 µs per cycle. Selector time also moved by 153 ms with no selector code change. The wall result includes that variation. The 15.01% isolated mixer improvement applies to one component, and the 49.74% QSA improvement covers normalization and cache writes. Neither scales to the whole model. All 36 reply hashes, finish reasons, token counts and executable verdicts matched. Do not add percentages from the three different experiments.
+
+The diagnostic command uses `QWEN4_PROFILE_PAIR_KERNELS=1` with `build/qwen4_host_timing` from `58adfa6`. The [capture tool](tools/coding_suite/README.md) takes `--paired-stat pair_trial` and `--candidate-out`. The released worker has no per-request kernel switch.
 
 ## Reusing verifier commands across fresh prompts
 
