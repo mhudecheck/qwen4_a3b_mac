@@ -66,6 +66,38 @@ void check() {
     if (rt.pipeline("alpha").handle.id != 1 || rt.pipeline("beta").handle.id != 2 ||
         rt.pipeline("gamma").handle.id != 3)
         throw std::runtime_error("failed or out-of-order compilation changed pipeline handles");
+    // Two kernels in one source must be able to use different math modes.
+    fixture.write("mixed.metal", R"msl(
+#ifdef __FAST_MATH__
+constant uint mode = 1u;
+#else
+constant uint mode = 0u;
+#endif
+kernel void ranking(device uint* out [[buffer(0)]]) { out[0] = mode; }
+kernel void projection(device uint* out [[buffer(0)]]) { out[1] = mode; }
+)msl");
+    const std::array mixed{"ranking"sv, "projection"sv};
+    const std::array fast{"projection"sv};
+    expect_failure("unrequested fast", [&] { rt.compile_shaders(mixed, opts, std::array{"beta"sv}); });
+    expect_failure("duplicate fast", [&] { rt.compile_shaders(mixed, opts, std::array{fast[0], fast[0]}); });
+    opts.fast_math = true;
+    expect_failure("global fast", [&] { rt.compile_shaders(mixed, opts, fast); });
+    opts.fast_math = false;
+    rt.compile_shaders(mixed, opts, fast);
+    {
+        std::array<std::uint32_t, 2> modes{99, 99};
+        const auto buffer = rt.allocate_buffer(sizeof(modes));
+        const std::array args{BufferBinding{0, {buffer, 0, sizeof(modes)}}};
+        std::memcpy(rt.map_shared(args.front().slice).data(), modes.data(), sizeof(modes));
+        rt.begin_batch("Selective fast math");
+        for (auto name : mixed)
+            rt.dispatch({rt.pipeline(name).handle, {1}, {1}, DispatchMode::threadgroups, args});
+        (void)rt.wait(rt.submit());
+        std::memcpy(modes.data(), rt.map_shared(args.front().slice).data(), sizeof(modes));
+        rt.release_buffer(buffer);
+        if (modes[0] != 0 || modes[1] != 1)
+            throw std::runtime_error("fast math escaped its selected kernel or was never enabled");
+    }
     opts.project_include_dir = "shaders";
     fixture.write("helpers.metal", R"msl(
 #include "math_utils.h"
@@ -109,5 +141,5 @@ kernel void helpers(device float* out [[buffer(0)]], uint i [[thread_position_in
 int main() {
     try { check(); }
     catch (const std::exception& ex) { std::cerr << ex.what() << '\n'; return 1; }
-    std::cout << "PASS Metal compilation errors, deterministic handles, recovery, Q4 decode and sigmoid\n";
+    std::cout << "PASS Metal compilation errors, deterministic handles, recovery, selective math, Q4 decode and sigmoid\n";
 }

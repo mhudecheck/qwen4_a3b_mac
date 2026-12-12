@@ -133,8 +133,11 @@ public:
     // Compile source at runtime with MTLLanguageVersion4_0. Resolve project-local
     // includes (e.g. qwen4/shader_types.h); preserve Metal/MPP system includes.
     // Materialize requested compute functions; missing/duplicate names are errors.
+    // A fast subset must belong to this call. Other kernels in the same file
+    // keep safe arithmetic and precise functions. Global fast_math is exclusive.
     void compile_shaders(std::span<const std::string_view> entry_points,
-                         const ShaderCompileOptions& options = {});
+                         const ShaderCompileOptions& options = {},
+                         std::span<const std::string_view> fast_subset = {});
     [[nodiscard]] PipelineInfo pipeline(std::string_view entry_point) const;
 
     [[nodiscard]] BufferHandle allocate_buffer(std::uint64_t bytes, const BufferOptions& options = {},

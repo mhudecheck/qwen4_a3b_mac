@@ -970,13 +970,20 @@ void Metal4Runtime::set_unified_residency(bool enabled) {
 }
 
 void Metal4Runtime::compile_shaders(std::span<const std::string_view> entry_points,
-                                    const ShaderCompileOptions& options) {
+                                    const ShaderCompileOptions& options,
+                                    std::span<const std::string_view> fast_subset) {
     @autoreleasepool {
         std::map<std::string, PipelineInfo, std::less<>> requested;
         for (const auto name : entry_points) {
             if (name.empty()) fail("empty shader entry point");
             if (impl_->pipeline_names.contains(name) || !requested.try_emplace(std::string(name)).second)
                 fail("duplicate requested shader entry point '" + std::string(name) + "'");
+        }
+        if (options.fast_math && !fast_subset.empty()) fail("cannot combine global fast math with a fast subset");
+        std::unordered_set<std::string_view> selected;
+        for (const auto name : fast_subset) {
+            if (!requested.contains(name)) fail("unrequested fast shader '" + std::string(name) + "'");
+            if (!selected.insert(name).second) fail("duplicate fast shader '" + std::string(name) + "'");
         }
         std::vector<fs::path> files;
         for (const auto& entry : fs::recursive_directory_iterator(options.source_dir)) {
@@ -986,21 +993,33 @@ void Metal4Runtime::compile_shaders(std::span<const std::string_view> entry_poin
         if (files.empty()) fail("no .metal files in " + options.source_dir.string());
 
         struct Entry { id<MTLLibrary> library; fs::path file; };
+        struct Libraries { id<MTLLibrary> base, fast; };
         std::map<std::string, Entry, std::less<>> exports;
-        std::vector<Entry> libraries(files.size());
+        std::vector<Libraries> libraries(files.size());
         compile_parallel(files.size(), [&](std::size_t i) {
             const auto& file = files[i];
-            const auto source = ShaderSource(options.project_include_dir).load(file);
+            NSString* source = ns_text(ShaderSource(options.project_include_dir).load(file));
             NSError* error = nil;
-            auto library = compile_library(impl_->compiler, ns_text(source), ns_text(file.string()),
-                                           options.fast_math, &error);
+            auto library = compile_library(impl_->compiler, source, ns_text(file.string()), options.fast_math, &error);
             if (!library) metal_error("compile " + file.string(), error);
-            libraries[i] = {library, file};
+            libraries[i].base = library;
+            if (selected.empty()) return;
+            // Compile the second variant only for files exporting a selected
+            // kernel. Resolve names against the original library exactly once.
+            for (NSString* function in library.functionNames) {
+                if (!selected.contains(text(function))) continue;
+                auto fast = compile_library(impl_->compiler, source, ns_text(file.string() + ".fast"), true, &error);
+                if (!fast) metal_error("compile fast variant of " + file.string(), error);
+                libraries[i].fast = fast;
+                break;
+            }
         });
-        for (const auto& entry : libraries) {
-            for (NSString* function in entry.library.functionNames) {
+        for (std::size_t i = 0; i < libraries.size(); ++i) {
+            const auto& lib = libraries[i];
+            for (NSString* function in lib.base.functionNames) {
                 auto name = text(function);
                 if (!requested.contains(name)) continue;
+                const Entry entry{selected.contains(name) ? lib.fast : lib.base, files[i]};
                 const auto [it, added] = exports.try_emplace(name, entry);
                 if (!added) fail("duplicate shader entry point '" + name + "' in " +
                                  it->second.file.string() + " and " + entry.file.string());
