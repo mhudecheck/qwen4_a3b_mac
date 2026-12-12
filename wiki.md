@@ -34,6 +34,21 @@ A second measure matters for coding. The reference suite spent 9.86 seconds gene
 
 The earlier 578.77 tok/s result verified code already in the prompt. It measures an editing workload where most text can be copied. [Prompt copy](docs/BENCHMARKS.md#verifying-code-copied-from-the-prompt)
 
+## Target projection and verifier scheduling
+
+The first paired run with an approximate target vocabulary reached **186.12 wall tok/s**. All 36 replies matched in hash, length, stop reason and verdict across the two arms, with 8,415 decoded tokens each. The difference was **+5.57%** with a 95% task bootstrap interval of **+4.51% to +6.61%**. The candidate was faster on 35 of 36 tasks. This clears the earlier standalone peak on these prompts. Full verification remains the default because a shortlist can omit the winning token on unfamiliar text.
+
+| Original prompts, same checkpoint and draft | Passed | Held out | Wall s | GPU s | Wall tok/s | GPU tok/s | Passing tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [Full vocabulary](docs/reference/target-head-full.csv) | 31/36 | 9/12 | 47.73 | 44.38 | 176.31 | 189.62 | 139.92 |
+| [Screened vocabulary](docs/reference/target-head-screened.csv) | 31/36 | 9/12 | 45.21 | 42.02 | 186.12 | 200.26 | 147.71 |
+
+**What changed.** Each verifier row can reuse the fitted DFlash2 vocabulary screen to score 248,320 projected tokens and then rescore 8,192 candidates using the original Q4 output weights. At eight rows the weight and catalog payload drops from 286.1 MB to at most 114.3 MB, including the basis, permutation and bias. These are requested data sizes. The benchmark did not collect DRAM counters. The draft and target reuse the same score buffer in turn. The model checkpoint is unchanged. [Method, checks and reproduction](docs/BENCHMARKS.md#screening-the-greedy-target-vocabulary)
+
+**Where the gain stops.** Screening saved 2.52 s of wall time on the same answers. Producing 8,415 tokens at 300 tok/s requires 28.05 s. Even the screened run still needs to save 17.16 s. The original target and fitted draft remain matched. The earlier BF16 conversion fell below the quality gate, so no lower-precision expert is enabled.
+
+**Attention and state.** [Parallel QSA](docs/reference/qsa-parallel.csv) schedules the existing normalization and rotary embedding math across rows, and stages cache updates before writing the four-slot ring. The median isolated time fell 49.74% over widths two to eight. [Direct mixer output](docs/HC_DIRECT.md) avoids up to 40 layout conversions and five separate draft tap writes per forward pass. Verifier command reuse keeps the same buffer addresses on eligible fresh prefills while resetting sequence state. These changes were absent from the paired vocabulary test above.
+
 ## Full BF16 expert conversion and draft refit
 
 **Keep the original Q3 model for Pi.** The [full BF16-derived target with its refitted draft](docs/reference/bf16-q3-refit.csv) ran at **180.08 wall tok/s** with **28/36 passing and 7/12 held out**. The regular release passed 31/36 and 9/12. All 36 reply hashes changed. Two tests improved and five regressed. No answer hit the token limit. Only one failed reply contained more than two fence lines, so a single-block stop cannot account for most of the difference.

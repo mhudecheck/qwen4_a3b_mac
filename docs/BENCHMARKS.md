@@ -1929,3 +1929,27 @@ clang++ -isysroot "$(make -s print-sdkroot)" -mmacosx-version-min=26.0 -std=c++2
     tests/qsa_parallel.mm -o build/qsa-parallel
 ./build/qsa-parallel > build/qsa-parallel.csv
 ```
+
+### Screening the greedy target vocabulary
+
+The [paired research build](https://github.com/mhudecheck/qwen4_a3b_mac/tree/perf/target-screen-pair) uses the same Kitani Q3 target, Q4 head, draft, cutoff, prompt policy and Metal 4 execution as the production control. It runs both arms in a single worker, alternating the order for each new task. Each request starts with fresh prefill. A request marker selects the experimental arm in that build only. The release exposes a process-wide opt-in `--approx-target-screen` alongside `--profile fast`. Default greedy verification and penalized sampling retain the full head.
+
+The target screen reuses the draft's fitted rank-256 basis and shuffled Q4 catalog. Each of two equal vocabulary slices uses 1,024 buckets. Four scores per bucket survive for each target row. The new scorer evaluates these global token IDs in pairs using the packed head's FP32 accumulation order and original Q4_G64 weights. The winner uses the lower ID on ties. The parity test presents all tokens in different orders for widths two through eight. It checks bitwise winning scores, per-row NaN isolation and an out-of-range candidate. **Retrieval is approximate.** Rescoring every retained token cannot recover a winner omitted by the screen. In particular, the test cannot promise unchanged multilingual or long-context responses.
+
+An initial NumPy estimate of the draft screen used the 2,539 valid teacher positions on the independent validation prompts in the DFlash2 fitting corpus. It counted 12 missing winners at 128 buckets of four. Rounding partition boundaries up to whole slots estimated zero misses at 1,024 buckets. This was an exploratory ranking estimate. The actual native test used 2,048 buckets, the Metal screen and original coding prompts. No training used those 36 tasks.
+
+The score buffer is already sized for seven full draft rows. Processing the catalog in halves fits eight verifier rows. The final hidden states, query projections and candidate IDs use existing verifier scratch after attention. The screen payload is 38,793,216 bytes. Original Q4 rows cost 1,152 bytes each, so at width eight the screen plus all requested candidate weights total 114,290,688 bytes versus 286,064,640 bytes for one complete head. This excludes intermediate traffic, repeated accesses and cache behavior.
+
+| Alternating requests | Checks | Held out | Decode s | GPU s | Wall tok/s | Passing tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| [All vocabulary rows](reference/target-head-full.csv) | 31/36 | 9/12 | 47.73 | 44.38 | 176.31 | 139.92 |
+| [8,192 per row](reference/target-head-screened.csv) | 31/36 | 9/12 | 45.21 | 42.02 | 186.12 | 147.71 |
+
+All 36 reply texts, lengths, finish reasons and verdicts matched, including the original five failures. The two arms spent 3.35 and 3.19 seconds outside reported GPU work. The within-pair change was +5.567%, with a 95% interval of +4.513% to +6.606% by resampling 36 task pairs. The retrieved screen won 35 pairs. The two runs used the same original target checkpoint, so the existing draft and fitted screen stayed in place.
+
+```sh
+python3 -B tools/coding_suite/bench.py --csv docs/reference/target-head-full.csv \
+  --compare docs/reference/release-c18dada.csv --paired-csv docs/reference/target-head-screened.csv
+```
+
+For a fresh comparison on the research branch, run the [original fast profile](../tools/coding_suite/README.md#measure-the-running-profile) once and pass `--paired-stat pair_trial --candidate-out build/screened.csv` with the usual log and control output to that branch's benchmark. The normal adapter does not accept that per-request switch.

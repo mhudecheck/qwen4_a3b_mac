@@ -49,6 +49,8 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | [All 40 routed layers from BF16, Q3 with refitted draft](docs/reference/bf16-q3-refit.csv) | 180.08 | 140.70 | 175.29 | 28/36 |
 | [Original Q3, restored](docs/reference/bf16-q3-control.csv) | 157.91 | 125.31 | 154.96 | 31/36 |
 | [Original Q3, repeat](docs/reference/bf16-q3-repeat.csv) | 164.16 | 130.27 | 166.24 | 31/36 |
+| [Full target, paired](docs/reference/target-head-full.csv) | 176.31 | 139.92 | 172.03 | 31/36 |
+| [Screened target, paired, opt-in](docs/reference/target-head-screened.csv) | 186.12 | 147.71 | 182.54 | 31/36 |
 
 The [two paired rounds](docs/BENCHMARKS.md#paired-decode-trials) averaged 178.67 → 179.91 wall tok/s **(+0.69%)**. Both preserved all 36 replies. Greedy draft scoring now stops at the confidence cutoff, codebook rows use four-way caching, and the Q3 expert gate/up kernel specializes for two to five verifier rows. Rollback queueing and matrix mixing stay experimental.
 
@@ -58,7 +60,7 @@ Pi keeps the production native engine and original Kitani weights. [Direct BF16 
 
 The [joint selector fit](docs/BENCHMARKS.md#joint-dflash2-selector-and-final-layer-fit) reproduced all 36 replies but needed 18 extra verification cycles. The 0.20% wall difference was inconclusive. Pi keeps the regular draft. [Selective fast math and an FP32 QSA matrix trial](docs/BENCHMARKS.md#selective-fast-math-and-fp32-matrix-projections) both lost coding checks and remain experimental.
 
-The [first draft replay run](docs/reference/draft-aafb392.csv) and repeat reproduced all 36 replies, with a pooled rate of 172.04 wall tok/s. A cold 23,559-token coding check passed at 139.79 decode tok/s. Draft command reuse improved wall throughput by 0.57% in paired measurements (95% interval +0.12% to +0.97%). Rollback command reuse was slightly slower and remains experimental. The earlier DeltaNet run still holds the best standalone result. [Code review](wiki.md)
+The [first draft replay run](docs/reference/draft-aafb392.csv) and repeat reproduced all 36 replies, with a pooled rate of 172.04 wall tok/s. A cold 23,559-token coding check passed at 139.79 decode tok/s. Draft command reuse improved wall throughput by 0.57% in paired measurements (95% interval +0.12% to +0.97%). Rollback command reuse was slightly slower and remains experimental. The [screened target experiment](wiki.md#target-projection-and-verifier-scheduling) reached 186.12 wall tok/s on the original 36 prompts. Its shortlist can miss the full-vocabulary winner. [Code review](wiki.md)
 
 Each earlier optimization was tested against its own control. Packing QSA inputs improved wall throughput by 1.08%, caching selector rows by 1.34%, parallel hyperconnection mixing by 1.70% and the routed expert specialization by 0.99%. The gains came from separate comparisons with identical replies within each pair. Passing throughput includes time spent on failed replies. All profiles passed 9 of 12 held-out checks. [Expert results](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Mixer results](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Per-task results](docs/reference/experts-17758c6.csv)
 
