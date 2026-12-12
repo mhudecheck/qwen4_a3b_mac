@@ -1,6 +1,8 @@
 #include "spec_verify.hpp"
+#include "host_timing.hpp"
 
 namespace qwen4::engine_detail {
+// Isolated paired timing build. Both arms use fresh prefill and command recording.
 enum class MixOutput { rows, delta, qsa };
 
 // Batched target verification for two to eight rows using reusable Metal commands.
@@ -28,7 +30,7 @@ void encode_spec_hc(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVer
         launch(rt, pipes.get<stream_sq_init>(), hp, {S, M}, tg256, groups, {plan.streams, norm_input});
     }
     // Separate the two four-row tiles of a full verifier batch to shorten the live accumulator set.
-    const bool coalesced = w.down_norm.buffer.id != 0;
+    const bool coalesced = host_timing::new_kernels && w.down_norm.buffer.id != 0;
     const auto& down = coalesced ? pipes.get<hc_q4_down_coalesced>() : pipes.get<hc_q4_down_fused_batch>();
     launch(rt, down, hp, {ceil_div(projections, 2u), M == 8u ? 2u : 1u}, tg128, groups,
            {down_input, coalesced ? w.down_norm : w.norm.slice, norm_input, w.down.slice,
@@ -74,10 +76,14 @@ void encode_spec_deltanet(Metal4Runtime& rt, const PipelineCache& pipes, const S
     const bool matrix = plan.consistent_verify || (plan.matrix_delta_verify && (M == 7 || M == 8));
     dp.reserved_tail = std::uint32_t(matrix);
     const bool packed = matrix && w.packed_proj[0].buffer.id;
-    encode_spec_hc(rt, pipes, plan, mix, M, true, 0u, packed ? MixOutput::delta : MixOutput::rows, tap);
+    const bool direct = packed && host_timing::new_kernels;
+    encode_spec_hc(rt, pipes, plan, mix, M, true, 0u, direct ? MixOutput::delta : MixOutput::rows, tap);
     if (packed) {
         // HC and QSA no longer read this scratch. One fragment holds eight positions.
         const auto fragments = sub_slice(plan.qsa_partial_o, 0, std::uint64_t{max_spec_m} * H * sizeof(float));
+        if (!direct) {
+            launch(rt, pipes.get<dn_pack_verify_fragments>(), dp, {1, H / 8u}, {32}, groups, {plan.mixed, fragments});
+        }
         launch(rt, pipes.get<dn_in_proj_conv_packed>(), dp, {ceil_div(total_proj_rows, 32u)}, tg128, groups,
                {fragments, w.packed_proj[0], w.packed_proj[1], w.packed_proj[2], w.packed_proj[3],
                 state.conv, state.conv_backup, w.conv.slice,
@@ -107,11 +113,16 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
     constexpr std::uint32_t total_qsa_rows = 2 * Q + 2 * KV + indexer_qk_dim;
     static_assert(H == 2048u && head_dim == 256u && max_spec_m == 8u);
     const bool packed = pipes.has_mpp && M >= 2u && M <= max_spec_m;
-    encode_spec_hc(rt, pipes, plan, mix, M, true, 0u, packed ? MixOutput::qsa : MixOutput::rows, tap);
+    const bool direct = packed && host_timing::new_kernels;
+    encode_spec_hc(rt, pipes, plan, mix, M, true, 0u, direct ? MixOutput::qsa : MixOutput::rows, tap);
     auto input = plan.mixed;
     if (packed) {
         // Reuse HC scratch after the mix and before attention writes its partials.
         input = sub_slice(plan.qsa_partial_o, 0, std::uint64_t{M} * H * sizeof(float));
+        if (!direct) {
+            launch(rt, pipes.get<lm_head_pack_input>(), LmHeadParams{M, H, 0, 0},
+                   {H / 4u, M}, tg256, threads, {plan.mixed, input});
+        }
     }
     launch(rt, packed ? pipes.get<qsa_qkv_idx_proj_packed>() : pipes.get<qsa_qkv_idx_proj_batch>(),
            qp, {ceil_div(total_qsa_rows, packed ? 8u : 16u), 1}, tg128, groups,
@@ -120,7 +131,7 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
     static_assert(rotary_dim == 64u && indexer_compress_ratio == 4u && indexer_head_dim == 128u &&
                   indexer_n_heads == 4u && indexer_kv_heads == 1u && num_attention_heads == 16u &&
                   num_key_value_heads == 2u);
-    const bool parallel = q4_kv && M >= 2u && M <= max_spec_m;
+    const bool parallel = host_timing::new_kernels && q4_kv && M >= 2u && M <= max_spec_m;
     const auto& norm = parallel ? pipes.get<qsa_norm_rope_parallel_q4kv>() :
                        q4_kv ? pipes.get<qsa_norm_rope_batch_q4kv>() : pipes.get<qsa_norm_rope_batch>();
     launch(rt, norm, plan.step_state, {parallel ? 1u + 20u * M : 19u, 1}, tg256, groups,

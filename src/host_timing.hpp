@@ -82,6 +82,7 @@ inline std::ostream& operator<<(std::ostream& out, const Request& timing) {
     return out;
 }
 // Captured at the prefill boundary, before per-decode statistics start.
+inline thread_local bool new_kernels = true;
 inline thread_local bool force_cold_prefill = false;
 inline thread_local bool reused_verifier = false;
 inline thread_local Request request;
