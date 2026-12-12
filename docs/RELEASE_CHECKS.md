@@ -6,16 +6,19 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 | Check | Result |
 |---|---|
-| Native release `717ed57` | The [36-task table](reference/experts-717ed57.csv) matched every audit reply and passed 31/36 and 9/12 held out. Decode reached 179.08 wall, 193.18 GPU and 142.12 passing tok/s. Pi returned `PI_READY` after an idle-boundary restart. |
+| Native release `aafb392` | The [first run](reference/draft-aafb392.csv) passed 31/36 including 9/12 held out at 168.63 wall and 179.88 GPU tok/s. The [repeat](reference/draft-aafb392-repeat.csv) reached 175.58 wall and 188.70 GPU tok/s with identical replies. The [paired draft trial](BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding) reproduced all 72 replies and improved wall throughput by 0.57%. Rollback replay stayed on its experiment branch. |
+| Cold coding at `aafb392` | The same 637-token answer passed at 139.79 decode tok/s after 23,559 new input tokens. Neural Engine Engram and draft projections handled 23,552 and 2,840 rows. Context parking and Neural Engine checkpoint replay passed before the native worker started. |
+| Pi at `aafb392` | The standard provider reached the updated native worker. With Pi’s default system context the exact reply test passed 2/3, missing compact JSON. In a separate directory a reply also went beyond the requested `PI_READY` marker. With the test’s fixed system prompt all three checks passed. [Pi test](../tests/pi_smoke.py) |
+| Expert release `717ed57` | The [36-task table](reference/experts-717ed57.csv) matched every audit reply and passed 31/36 and 9/12 held out. Decode reached 179.08 wall, 193.18 GPU and 142.12 passing tok/s. Pi returned `PI_READY` after an idle-boundary restart. |
 | Expert kernels | All [84 fixtures](reference/q3-expert-routes.csv) and [72 wider gate/up repeats](reference/q3-gate-wide.csv) agreed byte for byte. The [paired comparison](BENCHMARKS.md#routing-and-input-reuse-at-717ed57) preserved all 72 answers and 3,946 verifier cycles per arm. |
 | Cold coding at `717ed57` | All 23,559 prompt tokens were new. The same 637-token answer passed at 146.41 decode tok/s with both Neural Engine projections active. Context parking, rollback, sequence reset and checkpoint replay passed before the worker loaded. |
 | Audit release `9b6ad69` | The [fresh coding table](reference/audit-9b6ad69.csv) passed 31/36 and 9/12 held out at 176.12 wall tok/s and 139.76 passing tok/s. All 36 digests, lengths, finish reasons and verdicts matched `17758c6`. [Separate parked measurement](BENCHMARKS.md#audit-release-on-the-m5-pro) |
-| Native Metal verification | Seeds 0, 1, 2 and 3 each passed 101/101 on `717ed57`. Tests cover all route multiplicities at widths two through eight, over-dispatched grids, row-specific penalties, selector cache collisions and exact top-k IDs. [Seed 2 investigation](#seed-2-penalized-top-k) |
+| Native Metal verification | Seeds 0, 1, 2 and 3 each passed 101/101 on `717ed57` and `aafb392`. Tests cover draft command reuse across positions, prefix lengths and shortlist changes, all route multiplicities at widths two through eight, over-dispatched grids, row-specific penalties, selector cache collisions and exact top-k IDs. [Seed 2 investigation](#seed-2-penalized-top-k) |
 | Python unit tests | Python 3.12 with NumPy passed 53/53, including all 39 serving tests. The default interpreter passed 50 and skipped three NumPy tests. |
 | Host and HTTP regressions | Public headers, reasoning guard, draft shortlist, bounds and packer checks passed. HTTP tests cover XML indentation, bounded chunked uploads, clean disconnects, cross-batch stops, retry scope and fast profile selection. |
 | Runtime and shader helpers | `build/test-metal-compile` passed compiler error ordering, failure recovery and stable pipeline IDs. All centered and uncentered Q4 nibbles matched, including signed extremes. Both sigmoid paths passed saturation and special-value checks. |
 | Prefill caps | `build/test-context-parking` passed. The initial regression test compared different chunk schedules and failed exact logit equality. Cold widths 4 and 8 differed by up to 0.000402018. At each fixed width the restored result matched the corresponding cold run exactly. Callback positions confirmed that a capped prompt leaves the normal limit intact. |
-| Pi smoke after restart | The health check returned the expected Kitani profile. Pi printed `PI_READY`. A stop string cut the reply to `RED` and two seed-421 requests with temperature 0.6, presence penalty 0.1 and repeat penalty 1.05 returned the same sequence from 1 to 12. |
+| Earlier Pi smoke after restart | The health check returned the expected Kitani profile. Pi printed `PI_READY`. A stop string cut the reply to `RED` and two seed-421 requests with temperature 0.6, presence penalty 0.1 and repeat penalty 1.05 returned the same sequence from 1 to 12. |
 | Checkpoint continuation | The real Kitani hybrid, fitted Q4 draft, v2 Engram and Neural Engine context package passed `build/test-ane-draft-resume`, including a speculative step after extending a restored prefix. |
 | Optional clipping | All 2,048 synthetic Q3 groups matched the exhaustive grid minimum. [Decoded Q3 and Q4 wire results](BENCHMARKS.md#optional-clipping-during-packing) |
 | Coding suite audit | All 36 reference solutions passed, and all 84 negative controls failed as expected. The [tracked checker](../tools/coding_suite/README.md) reproduced the 31/36 release score. Reply digests, lengths, finish reasons and verdicts matched across all three release tables. |
@@ -77,6 +80,15 @@ Measured on an M5 Pro with 24 GiB unified memory, macOS 26.6.2 and SDK 26.5. A c
 | 23,559-token coding prompt with both Neural Engine packages | The implementation passed its checks. The full response stopped at 770 tokens with a larger output cap. |
 
 The [benchmark tables](BENCHMARKS.md#overlapping-draft-context-with-target-verification) include the two verifier changes, workload results and effect of the output cap.
+
+## Checking Pi response boundaries
+
+Run these commands with the native adapter listening and Pi’s local Kitani provider configured. Both cases disable extensions, model tools and thinking, use a temporary working directory and require an exact match after trimming exterior whitespace. The first uses the ordinary Pi system context. The second supplies a fixed system prompt for this subprocess only. A pass in one mode does not establish a pass in the other.
+
+```sh
+python3 -B tests/pi_smoke.py
+python3 -B tests/pi_smoke.py --direct
+```
 
 ## Manual M5 gates
 

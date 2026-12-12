@@ -1,18 +1,21 @@
 # Native Pi coding benchmark
 
-This is the 36-task workload behind the [published release tables](../../docs/reference/experts-17758c6.csv). The three languages contribute 12 tasks each. Within each language, eight prompts belong to the training split and four to held-out task families. The split was defined before fitting the draft. Repeated evaluation of these same held-out families limits how well the scores predict results on unseen code.
+This is the 36-task workload behind the [published release tables](../../docs/reference/draft-aafb392.csv). The three languages contribute 12 tasks each. Within each language, eight prompts belong to the training split and four to held-out task families. The split was defined before fitting the draft. Repeated evaluation of these same held-out families limits how well the scores predict results on unseen code.
 
 ## Audit a published run
 
 From the repository root, run the following with Python 3.11 or newer. This mode needs no model or server.
 
 ```sh
-python3 -B tools/coding_suite/bench.py --csv docs/reference/experts-17758c6.csv \
-  --compare docs/reference/mixer-63d6486.csv
+python3 -B tools/coding_suite/bench.py --csv docs/reference/draft-aafb392.csv \
+  --compare docs/reference/experts-717ed57.csv
+python3 -B tools/coding_suite/replay.py
 python3 -B tools/coding_suite/validate.py --manifest
 ```
 
 The audit recomputes pooled rates from the per-task times and reports each language and split separately. It checks for missing or duplicate tasks, invalid timings, and unexpected language or split labels. The optional comparison checks SHA-256 of the UTF-8 reply, decoded length, finish reason and verdict for every task. A hash comparison requires an independently collected run to test the model. Reading a table alone cannot rerun the executable checks.
+
+The [replay audit](replay.py) verifies that every task has both rounds, matches reply digests to the control and checks the draft timings against the release table. It recomputes the first-use and warm costs, pooled throughput and 95% paired intervals for [both command replay experiments](../../docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding).
 
 ## Check the fixtures on macOS
 
@@ -48,7 +51,7 @@ In a second terminal, point the runner at the listener's stderr log and choose a
 
 ```sh
 python3 -B tools/coding_suite/bench.py --server-log build/pi-bench.log \
-  --out build/coding-release.csv --compare docs/reference/experts-17758c6.csv
+  --out build/coding-release.csv --compare docs/reference/draft-aafb392.csv
 ```
 
 An interrupted run leaves a partial CSV. The auditor rejects it. Use another filename to start a fresh run. The runner does not launch, replace or stop Pi. A live run measures the selected release. The historical same-process comparison used a separate instrumented binary with both kernels and a second round in reversed order. The published CSV preserves the times for both rounds.

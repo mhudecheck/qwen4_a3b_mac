@@ -29,13 +29,17 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | [Audit release at `9b6ad69`](docs/BENCHMARKS.md#audit-release-on-the-m5-pro) | 176.12 | 139.76 | 174.44 | 31/36 |
 | Paired input sums, control | 176.27 | 139.88 | 172.27 | 31/36 |
 | Paired input sums, candidate | 177.10 | 140.55 | 174.28 | 31/36 |
-| [**Native release at `717ed57`**](docs/BENCHMARKS.md#routing-and-input-reuse-at-717ed57) | **179.08** | **142.12** | **175.27** | **31/36** |
+| [Expert release at `717ed57`](docs/BENCHMARKS.md#routing-and-input-reuse-at-717ed57) | 179.08 | 142.12 | 175.27 | 31/36 |
+| Two draft rounds, fresh commands | 173.08 | 137.35 | 169.26 | 31/36 |
+| Two draft rounds, replay | 174.06 | 138.13 | 170.38 | 31/36 |
+| [Native release at `aafb392`, first run](docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding) | 168.63 | 133.82 | 167.09 | 31/36 |
+| [Native release at `aafb392`, repeat](docs/reference/draft-aafb392-repeat.csv) | 175.58 | 139.34 | 171.70 | 31/36 |
 
-The [full release](docs/reference/experts-717ed57.csv) reproduced all 36 replies and passed the cold 23,559-token coding check at 146.41 decode tok/s. The paired input-sum comparison measured a 0.47% wall-rate increase. Its 95% interval includes zero. The release also enables native interleaved gate/up at seven and eight rows. [Code review](wiki.md)
+The [first release run](docs/reference/draft-aafb392.csv) and repeat reproduced all 36 replies, with a pooled rate of 172.04 wall tok/s. A cold 23,559-token coding check passed at 139.79 decode tok/s. Draft command reuse improved wall throughput by 0.57% in paired measurements (95% interval +0.12% to +0.97%). Rollback command reuse was slightly slower and remains experimental. The earlier DeltaNet run still holds the best standalone result. [Code review](wiki.md)
 
 Each earlier optimization was tested against its own control. Packing QSA inputs improved wall throughput by 1.08%, caching selector rows by 1.34%, parallel hyperconnection mixing by 1.70% and the routed expert specialization by 0.99%. The gains came from separate comparisons with identical replies within each pair. Passing throughput includes time spent on failed replies. All profiles passed 9 of 12 held-out checks. [Expert results](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Mixer results](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Per-task results](docs/reference/experts-17758c6.csv)
 
-The expert release at `17758c6` passed the cold 23,559-token coding check at 147.21 decode tok/s with both Neural Engine projections active. Metal now reads committed draft rows directly from the original projection after a rejection. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The updated native suite passes 100/100 checks on each of seeds 0 through 3. The new rank reference uses double precision for the dot products and still requires exact token IDs. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
+The expert release at `17758c6` passed the cold 23,559-token coding check at 147.21 decode tok/s with both Neural Engine projections active. Metal now reads committed draft rows directly from the original projection after a rejection. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The native suite at `aafb392` passes 101/101 checks on each of seeds 0 through 3. The new rank reference uses double precision for the dot products and still requires exact token IDs. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
 
 ### Historical M5 Pro summary (`b1095d6`, `131,072` configured capacity, `Q4_0` KV)
 

@@ -675,6 +675,52 @@ For 16,830 tokens per arm, wall decode fell from 95.48 to 95.03 seconds. Resampl
 
 The cold coding request processed all 23,559 input tokens from scratch. It processed 819.31 prompt tokens/s, then returned the same passing 637-token answer at 146.41 decode tok/s. The Neural Engine handled 23,552 Engram rows and 2,840 draft-context rows.
 
+#### Replaying Metal commands during speculative decoding
+
+These are separate comparisons against `717ed57`. The control recorded a fresh command batch for each step. In each experiment the same worker alternated arms within 36 pairs and reversed the order on the second pass. Temperature was zero, reasoning was off, contexts were fresh and the cap was 768 tokens. The two rounds repeat the same problems. Each arm produced 8,415 tokens in 1,973 verifier cycles per round, with 31/36 passing and 9/12 on the held-out split. We matched the answer hashes, lengths, finish reasons, verdicts and speculative decisions. Instrumentation ran only for the benchmark requests.
+
+The CSVs split elapsed stage time by position in the candidate's cache history. `ordinary_first_us` measures the corresponding control steps when the candidate had to record a batch. `ordinary_warm_us` measures the control steps when the candidate could replay one. Each row sums those times for one task. The wall rates use all emitted tokens divided by total decode time. The 95% intervals resample 36 tasks 10,000 times with both rounds and arms kept together.
+
+**Rollback.** [The experimental implementation](https://github.com/mhudecheck/qwen4_a3b_mac/tree/perf/rollback-replay) uses four reusable batches per plan. Two state banks each need separate commands for histories shorter than three tokens and for longer histories. Width and absolute position change in shared memory. The combined MTP synchronization path keeps its original encoding. A native fixture checked the convolution and recurrent state of all 30 DeltaNet layers, ten QSA rings and the Engram history after changes to width, bank and position. All 102 checks passed on seed 1.
+
+| [Rollback comparison](reference/rollback-replay.csv) | One shot | Replay enabled |
+|---|---:|---:|
+| First uses, 272 steps | 201.12 ms | 226.37 ms |
+| Warm uses, 1,318 steps | 979.27 ms | 953.15 ms |
+| Round 1 wall tok/s | 181.33 | 180.83 |
+| Round 2 wall tok/s | 164.14 | 163.81 |
+| Pooled wall tok/s | 172.31 | 171.90 |
+| Pooled GPU tok/s | 183.45 | 183.00 |
+
+The cache served 82.9% of the 1,590 rollbacks. The 26.12 ms saved on warm calls barely covered the 25.25 ms first-use cost. Pooled wall throughput changed by −0.24% (95% interval −1.10% to +0.55%). Both rounds were slightly slower with replay. The release keeps one-shot rollback.
+
+**DFlash2.** The release caches a Metal command batch for the five draft layers and top-16 selection. Each sequence plan owns up to 34 lazily allocated slots. Separate slots cover split and unsplit attention, zero to eight Metal context rows and one to eight rows of Neural Engine projection stride. A 128-byte shared state buffer supplies four sets of positions and live lengths. Recording again is necessary if the draft length, vocabulary screening mode or active shortlist size changes. Growing the underlying shortlist releases the old commands before rebinding the buffer.
+
+A stride of eight can hold a committed prefix of just one row. Launching for the full stride keeps the buffer offsets fixed across replays. The shader rejects inactive rows before reading or storing them. The verifier checks the first rejected position and compares normalized hidden states, projected activations, top-16 values and IDs byte for byte against fresh encoding. The test changes positions across the attention split and sliding-window wrap, varies the shortlist and covers both Q4 and FP16 caches.
+
+| [DFlash2 comparison](reference/draft-replay.csv) | One shot | Replay enabled |
+|---|---:|---:|
+| First uses, 838 steps | 2,426.00 ms | 2,516.79 ms |
+| Warm uses, 3,104 steps | 8,710.38 ms | 8,399.66 ms |
+| Round 1 wall tok/s | 174.67 | 176.09 |
+| Round 2 wall tok/s | 171.52 | 172.07 |
+| Pooled wall tok/s | 173.08 | 174.06 |
+| Pooled GPU tok/s | 185.78 | 186.11 |
+| Pooled passing tok/s | 137.35 | 138.13 |
+| Held-out wall tok/s | 169.26 | 170.38 |
+
+Four cycles across the two rounds used full prompt proposals and needed no draft. The other 3,942 steps reused commands 78.7% of the time. Warm steps saved 310.72 ms, with 90.79 ms spent on additional setup. Measured draft time fell by 219.93 ms. Overall decode time fell by 548 ms across 16,830 tokens. The draft timer includes command preparation and completion. It cannot explain the whole end-to-end difference. Wall throughput rose **0.57%** (95% interval +0.12% to +0.97%). GPU throughput changed by +0.18% (−0.08% to +0.45%).
+
+**Standard worker at `aafb392`.** Both runs used the installed adapter on port 8080 and the native engine without timing instrumentation for individual draft steps. The worker stayed loaded between runs. Each run started fresh task contexts. Both matched all 36 control replies and all five failure cases.
+
+| Run | Executable checks | Held out | Decode s | GPU s | Wall tok/s | GPU tok/s | Passing tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [First](reference/draft-aafb392.csv) | 31/36 | 9/12 | 49.90 | 46.78 | 168.63 | 179.88 | 133.82 |
+| [Repeat](reference/draft-aafb392-repeat.csv) | 31/36 | 9/12 | 47.93 | 44.59 | 175.58 | 188.70 | 139.34 |
+| Pooled | 62/72 | 18/24 | 97.83 | 91.37 | 172.04 | 184.19 | 136.52 |
+
+The repeat used 2.19 seconds less GPU time and 0.21 seconds more outside measured GPU work. The change between two runs of the same binary was larger than the gain from caching commands. A cold 23,559-token request also reproduced the passing 637-token solution at 970.69 prefill and 139.79 decode tok/s. The Neural Engine handled 23,552 Engram rows and 2,840 draft-context rows. [Recompute the paired and release results](../tools/coding_suite/README.md#audit-a-published-run)
+
 #### Expanding only the active expert routes
 
 The Q3 gate/up projection counts the set bits in each expert's request mask and expands the routes inside the existing compile-time specialization. It visits active rows in ascending order and still looks up the destination slot separately for each row. The native regression checks an expert shared between rows 1 and 3, with two different output slots, and verifies that every other routed slot retains its sentinel value.
