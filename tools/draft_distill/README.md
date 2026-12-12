@@ -54,3 +54,41 @@ For native testing, launch the standard engine with the two output paths replaci
 | Starting screen | `0eb89f67e9e70efe8b42807db009b00882f2d035055fe4a0686026d7514dae69` |
 | First epoch at unit temperature | `8983b08da0d60eb9fc3918a85ddee07e524ee4323c1e7209c7204b9b0454151a` |
 | Rebound screen | `66b8b8245a70f60aaf6af7ef3f856a1e0f170f300f0e1df69c381cf93d206c9c` |
+
+## Causal selector prototype
+
+The five target taps correspond to the outputs of layers 19, 23, 27, 31 and 35. The four residual streams collapse into the mixed attention inputs at **zero-based layers 20, 24, 28, 32 and 36**. See [tap definitions](../../src/engine_pipelines.hpp) and [verification](../../src/spec_verify.mm). These tensors condition the parallel draft. The [deployed greedy selector](../../src/dflash2.mm) conditions each candidate score on the immediately preceding choice via a predecessor codebook, the projected draft query and a successor codebook. With the draft features held fixed, histories ending in the same token produce identical next scores.
+
+[The experiment](microhead.py) adds one 32-unit recurrent layer with 25,600 FP32 parameters. It resets its state to zero for each speculative block. With predecessor embedding `p`, projected query `q` and successor embedding `s`, the recurrence is
+
+```text
+h[t] = tanh((8 p) Wtoken + (q / 16) Wquery + h[t-1] Wrecur)
+score = unary + dot(s, p * q + h[t] Woutput)
+```
+
+Each chosen token becomes the next predecessor. Earlier choices can now influence later scores even when two paths converge on the same token. The fixed shortlist still limits every prediction to the original 16 candidates. The [native implementation](microhead.hpp) and [CPU replay](replay_microhead.cpp) use the same successor dot routine as the engine and a portable file format for little-endian Apple silicon. A 102,480-byte file contains the dimensions, starting draft SHA-256, payload SHA-256 and four row-major FP32 matrices. The prototype stays outside production inference.
+
+Using the synthetic tapes and shell variables above, these commands reproduce the calibrated fit and native parity check. Use a Python interpreter with NumPy.
+
+```sh
+clang++ -std=c++20 -O3 -ffp-contract=off -mmacosx-version-min=26.0 \
+  -isysroot "$(make -s print-sdkroot)" -Iinclude -Isrc \
+  tools/draft_distill/replay_microhead.cpp -o build/replay_microhead
+python3 -B -m unittest discover -s tools/draft_distill -p test_microhead.py
+VECLIB_MAXIMUM_THREADS=1 python3 -B tools/draft_distill/microhead.py build/draft-tapes \
+  --draft "$draft" --target "$target" --output build/microhead \
+  --calibrate --native build/replay_microhead
+```
+
+Training used 8,514 causal rows across 2,869 windows from 64 fitting prompts. The teacher supplies a distribution over the 16 candidates at each position reached by the live verifier. We skipped rows where the correct token was unavailable. Training used teacher forcing and backpropagation through the entire window. Replay uses only the known anchor, the draft features, and its own choices. The 0.45 confidence cut and accepted prefix length matched every recorded baseline window. No coding suite examples entered this fit.
+
+Calibration held out every fourth fitting prompt within each domain, giving 558 tuning windows. We tried learning rates 0.00025, 0.0005, 0.001 and 0.002 for one through four epochs. The score was accepted tokens minus 0.35 times proposed tokens, a proxy for verification cost. The best setting was 0.002 for two epochs, refitted on all 64 training prompts.
+
+| Replay on 16 separate validation prompts, 705 windows | Accepted | Proposed | Mean emitted per window |
+|---|---:|---:|---:|
+| Deployed selector | 1,954 | 2,629 | 3.7716 |
+| Initial 0.001 fit, one epoch | 1,954 | 2,658 | 3.7716 |
+| Calibrated recurrent selector | 1,945 | 2,648 | 3.7589 |
+| Calibrated weights with recurrent matrix zeroed | 1,949 | 2,640 | 3.7645 |
+
+The calibrated version improved 27 prefixes, shortened 34 and changed 122 cut lengths. Removing recurrence changed 12 accepted prefix lengths. Native and NumPy greedy replay agreed on all 4,932 choices and 705 widths for both the baseline and calibrated selector. Across nine CPU passes with compact codebooks and caching disabled, median per-window time increased from 3.49 to 9.82 microseconds on the M5 Pro. These timings exclude model execution. The recurrent selector increased verification work and lost nine accepted tokens, so the deployed selector remains in use.
