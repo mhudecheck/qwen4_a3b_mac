@@ -64,3 +64,31 @@ An interrupted run leaves a partial CSV. The auditor rejects it. Use another fil
 * GPU decode uses the sum of each task's token count divided by its reported GPU rate. Per-task rates are rounded in the native log, so the reconstructed time is approximate.
 * New captures retain fresh input counts, prefill rates, tokens per cycle, draft acceptance in percent, Neural Engine row counts and loop guard status. The runner rejects parked or partially reused prompts when the worker reports these fields. Earlier tables remain readable.
 * Pooled comparisons keep both rounds of each task together. Each task contributes twice to the displayed pass and token counts. Separate release measurements cover each task once.
+
+## Measuring host time
+
+Build the diagnostic worker with `make -j4 build/qwen4_host_timing`. Use the [same serving options](#measure-the-running-profile) with `--engine build/qwen4_host_timing`. Capture a fresh CSV with `bench.py` and run the analyzer. The regular worker omits these counters. The diagnostic worker logs aggregate counts and times once per request, with no token text or hidden states.
+
+```sh
+python3 -B tools/coding_suite/host_profile.py docs/reference/host-timing-{a,b}.csv
+```
+
+The capture must cover all parallel verification cycles. The checker verifies the sum of phase times against both the native wall time and the GPU rate. A prompt-copy shortcut that skips the timed verifier invalidates the sample. A consistency probe can skip a draft batch while still using the timed verifier.
+
+* **Setup** is wall time before the first Metal submission in a phase. The target setup includes preparing inputs, Engram prefetch and recording any new reusable batches. If no batch runs, setup includes the whole phase.
+* **Queue** runs from the first submission to the last feedback callback, less summed GPU execution. This includes submission gaps, event waits, scheduling and delivery of feedback. It cannot identify a single driver cost.
+* **Resume** is time after the last feedback until the host finishes the phase. The ANE measurement reports only the part of the synchronous context call after that last callback as exposed. This is a subset of target resume. The slot measurement is a subset of target setup.
+* **Selector** spans draft readback, validation, candidate scoring and confidence cuts. **Commit** spans acceptance, any rollback or synchronization, and sequence-state updates.
+
+For a memory comparison, start separate diagnostic workers in sequence. Set `QWEN4_PROFILE_DELTA=reserve` to allocate and populate the packed DeltaNet copy while dispatching the unpacked kernels. Set `QWEN4_PROFILE_DELTA=off` to use the same kernels without the extra allocation. The default `packed` uses the production dispatch policy. Inspect the load report and compare reply hashes before pooling timings.
+
+## Single-block experiments
+
+The adapter accepts a boolean `stop_after_code_block` in a chat completions request. The default is false. Use true for a client that expects a single Markdown code fence. The adapter passes through the opening line, code and closing line, then cancels remaining generation. It recognizes triple backticks on their own closing line, including CRLF and delimiters split between tokens. It preserves leading prose and ignores reasoning tokens. Explicit stop strings still apply. General conversations and multi-file edits should keep the default.
+
+```sh
+python3 -B tools/coding_suite/fence_trial.py --out build/fence.csv
+python3 -B tools/coding_suite/bench.py --code-only --server-log build/pi-bench.log --out build/prompt.csv
+```
+
+The first command uses the original prompts and cases with the opt-in stop. Its CSV includes client duration because a canceled request can end before native timing arrives. The second command changes only the system prompt, leaves the native stop rule intact and reports native timing. Neither variant replaces the original release benchmark.

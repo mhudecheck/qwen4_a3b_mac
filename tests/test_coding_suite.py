@@ -10,6 +10,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "coding_suite"))
 import bench
+import host_profile
 import validate
 
 
@@ -58,7 +59,7 @@ class CodingSuiteTests(unittest.TestCase):
             log.touch()
             out = Path(directory) / "out.csv"
 
-            def complete(port, task, seed):
+            def complete(port, task, seed, code_only):
                 with log.open("a") as f:
                     f.write("[serve_openai] prompt=11 gen=2 STATS decoded=2 wall_ms=25 decode_gpu_tps=100\n")
                 return {
@@ -88,6 +89,28 @@ class CodingSuiteTests(unittest.TestCase):
                 out.write_text("\n".join(malformed) + "\n")
                 with self.assertRaises(ValueError):
                     bench.load(out)
+
+    def test_code_only_is_a_separate_prompt_variant(self):
+        task = next(iter(bench.TASKS.values()))
+        original = [{"role": "user", "content": task["prompt"]}]
+        self.assertEqual(bench.messages(task, False), original)
+        self.assertEqual(bench.messages(task, True)[1:], original)
+        self.assertEqual(bench.messages(task, True)[0]["role"], "system")
+
+    def test_phase_accounting_and_coverage(self):
+        for name in ("a", "b"):
+            rows = bench.load(ROOT / f"docs/reference/host-timing-{name}.csv")
+            totals = host_profile.aggregate(rows)
+            self.assertEqual((totals["cycles"], totals["accepted"], totals["proposed"]), (1973, 6477, 8187))
+            first = next(iter(rows.values()))
+            with patch.dict(first, timed_cycles="0"), self.assertRaises(ValueError):
+                host_profile.aggregate(rows)
+            with patch.dict(first, target_queue_ms="999"), self.assertRaises(ValueError):
+                host_profile.aggregate(rows)
+            with patch.dict(first, target_gpu_ms="1"), self.assertRaises(ValueError):
+                host_profile.aggregate(rows)
+            with patch("builtins.print"):
+                bench.report(rows)
 
     def test_pooled_rates_keep_failed_time(self):
         rows = bench.load(ROOT / "docs/reference/experts-17758c6.csv").values()

@@ -534,6 +534,22 @@ class ServingTests(unittest.TestCase):
             self.assertEqual((text, finish), ("before € ", "stop"))
             self.assertEqual(backend.raw_assistant_cache.bytes, 0)
 
+    def test_opt_in_code_block_stop(self):
+        chunks = [b"``", b"`python\r", b"\nx = '```'\n`", b"``\r", b"\nextra", b"\n```sql\ninvalid"]
+        for stream in (True, False):
+            backend = Backend([(chunks, "STATS")])
+            status, response = request(backend, chat(stream=stream, stop_after_code_block=True))
+            self.assertEqual(status, 200)
+            if stream:
+                text = "".join(c["choices"][0]["delta"].get("content", "") for c in response)
+            else:
+                text = response["choices"][0]["message"]["content"]
+            self.assertEqual(text, "```python\r\nx = '```'\n```\r\n")
+            self.assertEqual(backend.raw_assistant_cache.bytes, 0)
+        _, default = request(Backend([(chunks, "STATS")]), chat())
+        self.assertIn("extra", default["choices"][0]["message"]["content"])
+        self.assertEqual(request(Backend(), chat(stop_after_code_block="yes"))[0], 400)
+
     def test_final_incomplete_utf8_and_stop_prefix_are_flushed(self):
         for ids, expected in ((b"hello E", "hello E"), (b"a\xe2", "a\ufffd")):
             _, chunks = request(Backend([([ids], "STATS")]), chat(stream=True, stop="END"))

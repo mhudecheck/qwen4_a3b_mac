@@ -36,6 +36,15 @@ build/%.mm.o: src/%.mm Makefile | build
 	@mkdir -p $(@D)
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
+# Measure host phases only in the separate diagnostic executable.
+HOST_TIMING_OBJECTS := build/timing/main.cpp.o build/timing/engine.mm.o build/timing/metal4_runtime.mm.o
+$(HOST_TIMING_OBJECTS): build/timing/%.o: src/% Makefile src/host_timing.hpp | build
+	@mkdir -p $(@D)
+	$(CXX) -Iinclude -DQWEN4_HOST_TIMING $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+build/qwen4_host_timing: $(HOST_TIMING_OBJECTS) $(filter-out build/main.cpp.o build/engine.mm.o build/metal4_runtime.mm.o,$(OBJECTS)) Makefile | build
+	$(CXX) $(PLATFORM_FLAGS) $(LDFLAGS) -o $@ $(filter %.o,$^) $(FRAMEWORKS) $(LDLIBS)
+
 # The training collector alone can write draft features from a fixed corpus.
 COLLECTOR_OBJECTS := build/collector/main.cpp.o build/collector/engine.mm.o
 $(COLLECTOR_OBJECTS): build/collector/%.o: src/% Makefile tools/draft_distill/capture.hpp | build
@@ -168,6 +177,6 @@ bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/collect_hessian build/diag/engine.mm.o build/diag/engine.mm.d build/profile_moe build/profile/engine.mm.o build/profile/engine.mm.d build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-fwht-q2 build/test-suffix-lookup build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/qwen4_host_timing $(HOST_TIMING_OBJECTS) $(HOST_TIMING_OBJECTS:.o=.d) build/collect_hessian build/diag/engine.mm.o build/diag/engine.mm.d build/profile_moe build/profile/engine.mm.o build/profile/engine.mm.d build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-fwht-q2 build/test-suffix-lookup build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
--include build/diag/engine.mm.d build/profile/engine.mm.d $(OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)
+-include $(HOST_TIMING_OBJECTS:.o=.d) build/diag/engine.mm.d build/profile/engine.mm.d $(OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)

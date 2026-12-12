@@ -18,15 +18,34 @@ MODEL = "qwen4-35b-a3b-kitani-uncensored"
 MAX_TOKENS = 768
 
 
-def complete(port, task, seed):
+CODE_ONLY = (
+    "Return exactly one fenced code block containing the complete solution. "
+    "Do not include tests, example calls, explanations or alternative versions. "
+    "Use only the supplied table and column names in SQL. End the reply immediately after the closing fence."
+)
+PHASES = ("draft", "target", "commit")
+TRACE_FIELDS = ("cycles", "proposed", "accepted", "timed_cycles", "selector_ms", "ane_call_ms",
+                "ane_exposed_ms", "slot_ms") + tuple(
+    f"{phase}_{metric}" for phase in PHASES for metric in ("setup_ms", "queue_ms", "resume_ms", "gpu_ms", "batches")
+)
+
+
+def messages(task, code_only):
+    prefix = [{"role": "system", "content": CODE_ONLY}] if code_only else []
+    return prefix + [{"role": "user", "content": task["prompt"]}]
+
+
+def complete(port, task, seed, code_only=False, *, stop_after_code_block=False):
     body = {
         "model": MODEL,
-        "messages": [{"role": "user", "content": task["prompt"]}],
+        "messages": messages(task, code_only),
         "temperature": 0,
         "reasoning_effort": "none",
         "max_tokens": MAX_TOKENS,
         "seed": seed,
     }
+    if stop_after_code_block:
+        body["stop_after_code_block"] = True
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
     try:
         conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
@@ -58,13 +77,13 @@ def timing(lines, usage, finish="stop"):
     return stats
 
 
-def capture(port, log, out):
+def capture(port, log, out, code_only=False):
     if not CHECK_JS.is_file() or sys.version_info < (3, 11):
         raise SystemExit("Run make test-coding-suite with Python 3.11 or newer first.")
     with log.open("rb") as stream, out.open("x", encoding="utf-8", newline="") as output:
         for i, task in enumerate(TASKS.values()):
             stream.seek(0, 2)
-            response = complete(port, task, 836400 + i)
+            response = complete(port, task, 836400 + i, code_only)
             # The adapter writes its timing line immediately after sending the JSON.
             raw = b""
             for _ in range(100):
@@ -91,6 +110,11 @@ def capture(port, log, out):
             for field in ("prefill_new", "prefill_tps", "avg_toks", "accept_rate",
                           "ane_draft_rows", "ane_ple_rows", "loop_break"):
                 row[field] = stats.get(field, "")
+            row["prompt_policy"] = "code-only" if code_only else "original"
+            row["fence_lines"] = sum(line.startswith("```") for line in answer.splitlines())
+            if "timed_cycles" in stats:
+                for field in TRACE_FIELDS:
+                    row[field] = stats[field]
             if i == 0:
                 writer = csv.DictWriter(output, fieldnames=row, lineterminator="\n")
                 writer.writeheader()
@@ -138,7 +162,7 @@ def metrics(rows, *arms):
 def report(rows):
     print("Run / subset               Pass   Tokens   Wall s    GPU s  Wall t/s  Pass t/s   GPU t/s")
     first = next(iter(rows.values()))
-    prefixes = [k[:-3] for k in first if k.endswith("_ms") and k != "release_ms"]
+    prefixes = [k[:-3] for k in first if k.endswith("_ms") and k != "release_ms" and k[:-3] + "_gpu_tps" in first]
     runs = {prefix: [prefix] for prefix in prefixes}
     for side in ("control", "candidate"):
         rounds = [p for p in prefixes if re.fullmatch(side + r"\d+", p)]
@@ -170,12 +194,15 @@ def main():
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--out", type=Path, help="New CSV to create in live mode")
     p.add_argument("--compare", type=Path, help="Require parity with this release CSV")
+    p.add_argument("--code-only", action="store_true", help="Run the separate single-block system-prompt variant")
     args = p.parse_args()
+    if args.code_only and not args.server_log:
+        p.error("--code-only requires a live benchmark")
     if bool(args.server_log) != bool(args.out):
         p.error("--server-log and --out must be used together")
     reference = load(args.compare) if args.compare else None
     if args.server_log:
-        capture(args.port, args.server_log, args.out)
+        capture(args.port, args.server_log, args.out, args.code_only)
     rows = load(args.csv or args.out)
     report(rows)
     if reference is not None:

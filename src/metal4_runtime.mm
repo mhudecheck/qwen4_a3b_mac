@@ -1,3 +1,6 @@
+#ifdef QWEN4_HOST_TIMING
+#include "host_timing.hpp"
+#endif
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
@@ -1485,6 +1488,10 @@ Timing Metal4Runtime::wait(Submission submission) {
                         (label.empty() ? "" : " ('" + label + "')"), result->error);
         }
         impl_->check_deferred_error();
+#ifdef QWEN4_HOST_TIMING
+        host_timing::request.window.observe(result->submitted, result->timing.host_submit_to_feedback_ms,
+                                            result->timing.gpu_ms.value_or(0.0));
+#endif
         return result->timing;
     }
 }
