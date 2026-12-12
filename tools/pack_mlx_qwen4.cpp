@@ -573,11 +573,8 @@ std::vector<Job> weight_jobs(const Catalog& catalog, unsigned bits,
                              const std::optional<LayerPrecisions>& precisions = std::nullopt) {
     std::vector<Job> jobs;
     const auto dense = bits == 4 ? DType::Q4_G64 : DType::FP16;
-    const auto& expert_cat = hybrid_q3_catalog ? *hybrid_q3_catalog : catalog;
-    const unsigned expert_bits = hybrid_q3_catalog ? 3u : bits;
-    const auto default_expert = (hybrid_q3_catalog || requant_q3_experts || expert_bits == 3u)
+    const auto default_expert = (hybrid_q3_catalog || requant_q3_experts || bits == 3u)
         ? DType::Q3_G64 : DType::Q4_G128;
-    const bool from_expert_cat = hybrid_q3_catalog != nullptr;
     auto quant = [&](std::string name, const std::string& key, Shape dims, DType dtype3 = DType::FP16) {
         const auto src = affine(catalog, key, dims, bits);
         jobs.push_back({std::move(name), std::move(dims), bits == 4 ? DType::Q4_G64 : dtype3, src});
@@ -639,6 +636,11 @@ std::vector<Job> weight_jobs(const Catalog& catalog, unsigned bits,
             q("self_attn.v_proj", {KV, H});
         }
         const auto expert = precisions ? (*precisions)[l] : default_expert;
+        // Preserve native MLX3 codes on Q3 layers. Both Q2 and Q4 must
+        // come from the primary MLX4 catalog, including the down rotation.
+        const bool from_expert_cat = hybrid_q3_catalog && expert == DType::Q3_G64;
+        const auto& expert_cat = from_expert_cat ? *hybrid_q3_catalog : catalog;
+        const unsigned expert_bits = from_expert_cat ? 3u : bits;
         jobs.push_back({out + "mlp.experts.down_proj", {E, H, I}, expert,
                         affine(expert_cat, in + "mlp.switch_mlp.down_proj", {E, H, I}, expert_bits),
                         {}, 0, false, 0, from_expert_cat});
@@ -1139,7 +1141,8 @@ public:
     void emit(SourceView src, const Job& job, const OutputFile& out, SourceView other = {}) {
         auto offset = job.offset;
         const auto values = product(job.shape);
-        const auto [source_bits, interleave_gate_up, mse, fwht_moe_down] = experts_;
+        const auto [primary_bits, interleave_gate_up, mse, fwht_moe_down] = experts_;
+        const unsigned source_bits = job.from_expert_catalog ? 3u : primary_bits;
         if (fwht_moe_down && job.name.ends_with(".mlp.experts.down_proj")) {
             pack_fwht_down(src, job, out, source_bits, mse);
             return;
@@ -1288,8 +1291,8 @@ struct ConvertOptions {
 
 void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::path>& engram_path,
              const ConvertOptions& opts) {
-    if (opts.layer_precision_map && (opts.hybrid_q3_experts_dir || opts.requant_q3_experts))
-        fail("cannot combine --layer-precision-map with --hybrid-q3-experts or --requant-q3-experts");
+    if (opts.layer_precision_map && opts.requant_q3_experts)
+        fail("cannot combine --layer-precision-map with --requant-q3-experts");
     if (opts.requant_q3_experts && opts.hybrid_q3_experts_dir)
         fail("cannot combine --requant-q3-experts with --hybrid-q3-experts");
     if (opts.mse && !opts.requant_q3_experts && !opts.layer_precision_map && !opts.fwht_moe_down)
@@ -1328,7 +1331,7 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
     weights.write(0, &manifest.header, sizeof(manifest.header));
     weights.write(manifest.header.directory_offset, manifest.entries.data(), manifest.entries.size() * sizeof(TensorDirectoryEntry));
     if (rows) rows->write(0, &*engram_head, sizeof(*engram_head));
-    Writer writer({expert_catalog ? 3u : cfg.bits, interleave_gate_up, opts.mse, opts.fwht_moe_down});
+    Writer writer({cfg.bits, interleave_gate_up, opts.mse, opts.fwht_moe_down});
     using Clock = std::chrono::steady_clock;
     std::chrono::duration<double> expert_time{};
     auto next = jobs.begin();
@@ -1374,9 +1377,10 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
 void print_usage() {
     std::cerr << "Usage: pack_mlx_qwen4 [--interleave-gate-up | --no-interleave-gate-up] "
                  "[--norm-topk-prob | --no-norm-topk-prob] "
-                 "[--hybrid-q3-experts <3bit_mlx_dir> | --requant-q3-experts | --layer-precision-map <json_path>] "
+                 "[--hybrid-q3-experts <3bit_mlx_dir>] [--requant-q3-experts | --layer-precision-map <json_path>] "
                  "[--fwht-moe-down] [--mse | --clip-q3] [--skip-engram] <mlx_dir> <out.q4m5> [<out.engram>]\n"
                  "  --layer-precision-map: 4-bit MLX input; set each routed layer 0..39 to q2, q3 or q4.\n"
+                 "  --hybrid-q3-experts: use the 3-bit source only for Q3 layers if a map is supplied.\n"
                  "  --fwht-moe-down: rotate routed down_proj rows before quantization.\n"
                  "  --mse (alias --clip-q3): clip Q4-to-Q2/Q3 groups and rotated down_proj groups.\n";
 }

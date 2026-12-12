@@ -117,8 +117,10 @@ inline constexpr auto mm_half_64 = "mpp_matmul2d_half_64x64_kernel"sv;
 inline constexpr auto linear_q4_mpp = "linear_q4_g64_mpp_prefill_kernel"sv;
 inline constexpr auto moe_prefill_plan = "moe_prefill_group_plan_kernel"sv;
 inline constexpr auto moe_prefill_gather = "moe_prefill_gather_half_kernel"sv;
+inline constexpr auto moe_prefill_q2_gu = "moe_prefill_q2_gate_up_grouped_kernel"sv;
 inline constexpr auto moe_prefill_q3_gu = "moe_prefill_q3_gate_up_grouped_kernel"sv;
 inline constexpr auto moe_prefill_q4_gu = "moe_prefill_q4_gate_up_grouped_kernel"sv;
+inline constexpr auto moe_prefill_q2_dn = "moe_prefill_q2_down_grouped_kernel"sv;
 inline constexpr auto moe_prefill_q3_dn = "moe_prefill_q3_down_grouped_kernel"sv;
 inline constexpr auto moe_prefill_q4_dn = "moe_prefill_q4_down_grouped_kernel"sv;
 inline constexpr auto moe_prefill_scatter = "moe_prefill_scatter_add_kernel"sv;
@@ -186,7 +188,8 @@ inline constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2
     qkv_kernel, idx_proj, idx_compress, idx_bounds, idx_score, index_kernel, sparse_kernel, qsa_out, ple_kernel};
 inline constexpr std::array mpp_prefill_kernels{df2_screen_project,
     mm_half, mm_half_64, linear_q4_mpp,
-    moe_prefill_q3_gu, moe_prefill_q4_gu, moe_prefill_q3_dn, moe_prefill_q4_dn,
+    moe_prefill_q2_gu, moe_prefill_q3_gu, moe_prefill_q4_gu,
+    moe_prefill_q2_dn, moe_prefill_q3_dn, moe_prefill_q4_dn,
     dn_prefill_wy_factor, dn_prefill_wy_rec, qsa_dense_prefill_q4kv_mpp, qsa_verify_union_mpp, qsa_idx_score_fast,
     df2_lin_q4, df2_prefill_q4, df2_prefill_f16, df2_mlp_q4};
 

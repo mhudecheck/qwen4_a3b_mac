@@ -4017,7 +4017,7 @@ kernel void moe_q3_down_dedup_kernel(constant MoEParams& p [[buffer(0)]],
 
 // ============================================================================
 // Wave 1A (Part 3): Apple M5 GPU Neural Accelerator (mpp::tensor_ops::matmul2d)
-//                   Dense Q4_G64 & Grouped MoE (Q3_G64 / Q4_G128) Prefill
+//                   Dense Q4_G64 & Grouped MoE (Q2_G64 / Q3_G64 / Q4_G128) Prefill
 // ============================================================================
 namespace {
 using MppTgHalfInline = tensor<threadgroup half, MppExt2, tensor_inline>;
@@ -4054,6 +4054,81 @@ inline void matmul_half_tile_sized(constant MatMul2dParams& p, device half* a, d
         matmul_half_tile_sized_impl<TileM, TileN, SimdGroups, TA, TB, true>(p, a, b, c, row, col);
     else
         matmul_half_tile_sized_impl<TileM, TileN, SimdGroups, TA, TB, false>(p, a, b, c, row, col);
+}
+
+// Q2_G64 stores all packed codes before the row's (scale, bias) pairs.
+// Each 16-weight word uses the metadata shared by four consecutive words.
+inline float4x4 moe_prefill_q2_word(device const uchar* row, uint k, uint word) {
+    const uint packed = reinterpret_cast<device const uint*>(row)[word];
+    const half2 meta = reinterpret_cast<device const half2*>(row + k / 4u)[word >> 2];
+    return moe_q2_decode_word(packed, meta);
+}
+
+// For cold experts, share a decoded word across all R tokens in registers.
+// Each SIMD covers 512 weights per pass, including a full down row at I=512.
+template <uint R, bool GateUp, typename Output>
+inline void moe_prefill_q2_small(device const half* input, device const uchar* base_e,
+                                device Output* out, uint k, uint n, uint col0,
+                                bool interleaved, uint sg, uint lane) {
+    const uint bytes = q2_g64_row_bytes(k);
+    for (uint d = 0u; d < 8u; ++d) {
+        const uint col = col0 + sg * 8u + d;
+        if (col >= n) break;
+        const ulong idx = (GateUp && interleaved) ? 2ul * col : ulong(col);
+        auto row = base_e + idx * bytes;
+        float2 acc[R] = {};
+        for (uint i = lane; i < k / 16u; i += 32u) {
+            const auto w = moe_prefill_q2_word(row, k, i);
+            float4x4 up;
+            if constexpr (GateUp) {
+                auto up_row = row + (interleaved ? 1ul : ulong(n)) * bytes;
+                up = moe_prefill_q2_word(up_row, k, i);
+            }
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < R; ++r) {
+                auto x = input + ulong(r) * k;
+                acc[r].x += moe_q2_word_dot(x, 4u * i, w);
+                if constexpr (GateUp) acc[r].y += moe_q2_word_dot(x, 4u * i, up);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < R; ++r) {
+            const float2 v = simd_sum(acc[r]);
+            if (lane == 0u) {
+                if constexpr (GateUp) out[ulong(r) * n + col] = half(moe_swiglu(v.x, v.y));
+                else out[ulong(r) * n + col] = v.x;
+            }
+        }
+    }
+}
+
+// Also handles G64-aligned widths with a partial final 128-element MPP tile.
+template <bool GateUp, typename Output>
+inline void moe_prefill_q2_direct(device const half* tokens, device const uchar* base_e,
+                                 device Output* out_e, uint rows, uint k, uint n, uint col0,
+                                 bool interleaved, uint sg, uint lane) {
+    for (uint r = 0u; r < rows; r += 4u) {
+        auto x = tokens + ulong(r) * k;
+        auto y = out_e + ulong(r) * n;
+        switch (rows - r) {
+            case 1u: moe_prefill_q2_small<1, GateUp>(x, base_e, y, k, n, col0, interleaved, sg, lane); break;
+            case 2u: moe_prefill_q2_small<2, GateUp>(x, base_e, y, k, n, col0, interleaved, sg, lane); break;
+            case 3u: moe_prefill_q2_small<3, GateUp>(x, base_e, y, k, n, col0, interleaved, sg, lane); break;
+            default: moe_prefill_q2_small<4, GateUp>(x, base_e, y, k, n, col0, interleaved, sg, lane); break;
+        }
+    }
+}
+
+// One MPP lane stages 32 consecutive weights. The two words share a G64 pair.
+inline void moe_prefill_q2_stage(device const uchar* row, uint k, uint chunk32, threadgroup half4* dst) {
+    const auto meta = reinterpret_cast<device const half2*>(row + k / 4u)[chunk32 >> 1];
+    const auto words = reinterpret_cast<device const uint*>(row) + 2u * chunk32;
+    #pragma clang loop unroll(full)
+    for (uint w = 0u; w < 2u; ++w) {
+        const auto decoded = moe_q2_decode_word(words[w], meta);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) dst[w * 4u + j] = half4(decoded[j]);
+    }
 }
 
 // Direct small-batch (1 <= R <= 4) 1x-weight-read Q3_G64 gate+up SwiGLU micro-kernel
@@ -4122,7 +4197,7 @@ inline void moe_prefill_q4_gu_small(device const half* tokens, device const ucha
 // Dequantizes 32 gate rows and 32 up rows directly into threadgroup B_tg_g / B_tg_u (16 KiB total)
 // in 128-element chunks (half the barriers, exact Q4_G128 group alignment, 2x32 weights/thread!)
 // and invokes mpp::tensor_ops::matmul2d (dv_f16 x tg_f16 -> coop_f32 multiply_accumulate).
-template <bool IsQ3, int TileM>
+template <uint Bits, int TileM>
 inline void moe_prefill_gu_mpp_rows(device half* tokens, device const uchar* base_e,
                                     device half* out_e, uint rows, uint h, uint mid,
                                     uint col0, bool interleaved, uint tid,
@@ -4143,17 +4218,19 @@ inline void moe_prefill_gu_mpp_rows(device half* tokens, device const uchar* bas
     auto bg_dst = reinterpret_cast<threadgroup half4*>(B_tg_g) + r * 32u + chunk * 8u;
     auto bu_dst = reinterpret_cast<threadgroup half4*>(B_tg_u) + r * 32u + chunk * 8u;
 
-    const uint row_bytes = IsQ3 ? q3_g64_row_bytes(h) : q4_row_bytes<128>(h);
+    const uint row_bytes = Bits == 2 ? q2_g64_row_bytes(h) : Bits == 3 ? q3_g64_row_bytes(h) : q4_row_bytes<128>(h);
     device const uchar* wg_row = nullptr;
     device const uchar* wu_row = nullptr;
     if (valid_n) {
         wg_row = interleaved ? (base_e + ulong(2u * gn) * row_bytes) : (base_e + ulong(gn) * row_bytes);
         wu_row = interleaved ? (wg_row + row_bytes) : (wg_row + ulong(mid) * row_bytes);
     }
-    const bool q4_aligned16 = !IsQ3 && (((reinterpret_cast<ulong>(wg_row) | reinterpret_cast<ulong>(wu_row) | ulong(row_bytes)) & 15ul) == 0ul);
+    const bool q4_aligned16 = Bits == 4 && (((reinterpret_cast<ulong>(wg_row) | reinterpret_cast<ulong>(wu_row) | ulong(row_bytes)) & 15ul) == 0ul);
 
     auto dequant_chunk = [&](device const uchar* w_row, threadgroup half4* dst, uint k0) {
-        if constexpr (IsQ3) {
+        if constexpr (Bits == 2) {
+            moe_prefill_q2_stage(w_row, h, (k0 >> 5) + chunk, dst);
+        } else if constexpr (Bits == 3) {
             const uint blk = (k0 >> 6) + (chunk >> 1);
             const uint hb = chunk & 1u;
             device const uint* wu = reinterpret_cast<device const uint*>(w_row) + blk * 7u;
@@ -4385,7 +4462,7 @@ inline void moe_prefill_q4_down_small(device const half* inter_e, device const u
 
 // MPP Neural Accelerator grouped down projection (TileM x 32, K_tile = 128, 4 SIMDs/TG).
 // 128 threads = exact 1 thread per 32-weight chunk of B_tg[32][128] (8 KiB SRAM) -> ONLY 4 K-iters at I=512!
-template <bool IsQ3, int TileM>
+template <uint Bits, int TileM>
 inline void moe_prefill_down_mpp_rows(device half* inter_e, device const uchar* base_e,
                                       device float* out_e, uint rows, uint h, uint mid,
                                       uint col0, uint tid, threadgroup half* B_tg) {
@@ -4402,9 +4479,9 @@ inline void moe_prefill_down_mpp_rows(device half* inter_e, device const uchar* 
     const bool valid_n = gn < h;
     auto b_dst = reinterpret_cast<threadgroup half4*>(B_tg) + r * 32u + chunk * 8u;
 
-    const uint row_bytes = IsQ3 ? q3_g64_row_bytes(mid) : q4_row_bytes<128>(mid);
+    const uint row_bytes = Bits == 2 ? q2_g64_row_bytes(mid) : Bits == 3 ? q3_g64_row_bytes(mid) : q4_row_bytes<128>(mid);
     device const uchar* w_row = valid_n ? (base_e + ulong(gn) * row_bytes) : nullptr;
-    const bool q4_aligned16 = !IsQ3 && (((reinterpret_cast<ulong>(w_row) | ulong(row_bytes)) & 15ul) == 0ul);
+    const bool q4_aligned16 = Bits == 4 && (((reinterpret_cast<ulong>(w_row) | ulong(row_bytes)) & 15ul) == 0ul);
 
     for (uint r0 = 0u; r0 < rows; r0 += uint(TileM)) {
         const bool full_m = (r0 + uint(TileM) <= rows);
@@ -4417,7 +4494,9 @@ inline void moe_prefill_down_mpp_rows(device half* inter_e, device const uchar* 
 
         for (uint k0 = 0u; k0 < mid; k0 += 128u) {
             if (valid_n) {
-                if constexpr (IsQ3) {
+                if constexpr (Bits == 2) {
+                    moe_prefill_q2_stage(w_row, mid, (k0 >> 5) + chunk, b_dst);
+                } else if constexpr (Bits == 3) {
                     const uint blk = (k0 >> 6) + (chunk >> 1);
                     const uint hb = chunk & 1u;
                     device const uint* wu = reinterpret_cast<device const uint*>(w_row) + blk * 7u;
@@ -4830,6 +4909,63 @@ kernel void moe_prefill_gather_half_kernel(constant MoEParams& p [[buffer(0)]],
     }
 }
 
+// Q2 grouped prefill shares the plan, gathered activations, FWHT and scatter
+// with Q3/Q4. Grid {ceil_div(output_width, 32), E}, four SIMD groups per tile.
+kernel void moe_prefill_q2_gate_up_grouped_kernel(constant MoEParams& p [[buffer(0)]],
+                                                 device half* grouped_in [[buffer(1)]],
+                                                 device const uint* offsets [[buffer(2)]],
+                                                 device const uchar* gate_up [[buffer(3)]],
+                                                 device half* grouped_inter [[buffer(4)]],
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]],
+                                                 uint lane [[thread_index_in_simdgroup]],
+                                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                                 uint simd_count [[simdgroups_per_threadgroup]]) {
+    const uint e = group.y, col0 = group.x * 32u;
+    const uint h = p.hidden_size, mid = p.intermediate_size;
+    if (e >= p.num_experts || col0 >= mid || !h || h % 64u || simd_count != 4u) return;
+    const uint first = offsets[e], end = offsets[e + 1u];
+    if (end <= first || end > ulong(p.rows) * p.top_k) return;
+    const uint rows = end - first;
+    const bool interleaved = (p.reserved & moe_flag_interleaved_gate_up) != 0u;
+    auto tokens = grouped_in + ulong(first) * h;
+    auto base_e = gate_up + ulong(e) * 2ul * mid * q2_g64_row_bytes(h);
+    auto out_e = grouped_inter + ulong(first) * mid;
+    if (rows <= 4u || h % 128u) {
+        moe_prefill_q2_direct<true>(tokens, base_e, out_e, rows, h, mid, col0, interleaved, sg, lane);
+        return;
+    }
+    alignas(16) threadgroup half gate[32 * 128], up[32 * 128];
+    moe_prefill_gu_mpp_rows<2, 32>(tokens, base_e, out_e, rows, h, mid, col0, interleaved, tid, gate, up);
+}
+
+kernel void moe_prefill_q2_down_grouped_kernel(constant MoEParams& p [[buffer(0)]],
+                                              device half* grouped_inter [[buffer(1)]],
+                                              device const uint* offsets [[buffer(2)]],
+                                              device const uchar* down [[buffer(3)]],
+                                              device float* grouped_down [[buffer(4)]],
+                                              uint2 group [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]],
+                                              uint lane [[thread_index_in_simdgroup]],
+                                              uint sg [[simdgroup_index_in_threadgroup]],
+                                              uint simd_count [[simdgroups_per_threadgroup]]) {
+    const uint e = group.y, col0 = group.x * 32u;
+    const uint h = p.hidden_size, mid = p.intermediate_size;
+    if (e >= p.num_experts || col0 >= h || !mid || mid % 64u || simd_count != 4u) return;
+    const uint first = offsets[e], end = offsets[e + 1u];
+    if (end <= first || end > ulong(p.rows) * p.top_k) return;
+    const uint rows = end - first;
+    auto inter_e = grouped_inter + ulong(first) * mid;
+    auto base_e = down + ulong(e) * h * q2_g64_row_bytes(mid);
+    auto out_e = grouped_down + ulong(first) * h;
+    if (rows <= 4u || mid % 128u) {
+        moe_prefill_q2_direct<false>(inter_e, base_e, out_e, rows, mid, h, col0, false, sg, lane);
+        return;
+    }
+    alignas(16) threadgroup half weights[32 * 128];
+    moe_prefill_down_mpp_rows<2, 32>(inter_e, base_e, out_e, rows, h, mid, col0, tid, weights);
+}
+
 // Wave 1A: GPU Grouped MoE Prefill Stage 3a — 1x-Weight-Read Q3_G64 Gate+Up+SwiGLU via M5 MPP Neural Accelerators.
 // Reads expert e's Q3_G64 gate+up weights ONCE across all rows = offsets[e+1] - offsets[e] tokens:
 //   rows == 0:     exits in 1 instruction
@@ -4883,7 +5019,7 @@ kernel void moe_prefill_q3_gate_up_grouped_kernel(constant MoEParams& p [[buffer
 
     alignas(16) threadgroup half B_tg_g[32 * 128];
     alignas(16) threadgroup half B_tg_u[32 * 128];
-    moe_prefill_gu_mpp_rows<true, 32>(tokens, base_e, out_e, rows, h, mid, col0, interleaved, tid, B_tg_g, B_tg_u);
+    moe_prefill_gu_mpp_rows<3, 32>(tokens, base_e, out_e, rows, h, mid, col0, interleaved, tid, B_tg_g, B_tg_u);
 }
 
 // Wave 1A: GPU Grouped MoE Prefill Stage 3b — 1x-Weight-Read Q4_G128 Gate+Up+SwiGLU via M5 MPP Neural Accelerators.
@@ -4931,7 +5067,7 @@ kernel void moe_prefill_q4_gate_up_grouped_kernel(constant MoEParams& p [[buffer
 
     alignas(16) threadgroup half B_tg_g[32 * 128];
     alignas(16) threadgroup half B_tg_u[32 * 128];
-    moe_prefill_gu_mpp_rows<false, 32>(tokens, base_e, out_e, rows, h, mid, col0, interleaved, tid, B_tg_g, B_tg_u);
+    moe_prefill_gu_mpp_rows<4, 32>(tokens, base_e, out_e, rows, h, mid, col0, interleaved, tid, B_tg_g, B_tg_u);
 }
 
 // Wave 1A: GPU Grouped MoE Prefill Stage 4a — 1x-Weight-Read Q3_G64 Down Projection via M5 MPP Neural Accelerators.
@@ -4984,7 +5120,7 @@ kernel void moe_prefill_q3_down_grouped_kernel(constant MoEParams& p [[buffer(0)
     }
 
     alignas(16) threadgroup half B_tg[32 * 128];
-    moe_prefill_down_mpp_rows<true, 32>(inter_e, base_e, out_e, rows, h, mid, col0, tid, B_tg);
+    moe_prefill_down_mpp_rows<3, 32>(inter_e, base_e, out_e, rows, h, mid, col0, tid, B_tg);
 }
 
 // Wave 1A: GPU Grouped MoE Prefill Stage 4b — 1x-Weight-Read Q4_G128 Down Projection via M5 MPP Neural Accelerators.
@@ -5029,7 +5165,7 @@ kernel void moe_prefill_q4_down_grouped_kernel(constant MoEParams& p [[buffer(0)
     }
 
     alignas(16) threadgroup half B_tg[32 * 128];
-    moe_prefill_down_mpp_rows<false, 32>(inter_e, base_e, out_e, rows, h, mid, col0, tid, B_tg);
+    moe_prefill_down_mpp_rows<4, 32>(inter_e, base_e, out_e, rows, h, mid, col0, tid, B_tg);
 }
 
 // Wave 1A: GPU Grouped MoE Prefill Stage 4c — Zero-Atomic Weighted Top-K + Shared Reduce (+ optional HC inject & stream_sq).

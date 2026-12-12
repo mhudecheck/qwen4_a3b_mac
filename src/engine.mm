@@ -2914,7 +2914,7 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
         stage(Stage::router);
         const auto split_shared = w.split_shared;
         auto routed = w.fused;
-        const bool use_grouped_moe = (t >= 8u) && pipes.has_mpp && (w.q4 || w.q3) && !split_shared &&
+        const bool use_grouped_moe = (t >= 8u) && pipes.has_mpp && (w.q4 || w.q3 || w.q2) && !split_shared &&
                                      (H % 128u == 0u) && (I % 128u == 0u);
         if (use_grouped_moe) {
             if (!shared_g.buffer.id) {
@@ -2955,13 +2955,15 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
             // Stage 3: Grouped 1x-weight-read Gate+Up+SwiGLU via M5 MPP Neural Accelerators.
             auto moe_gu = moe;
             if (interleaved_gate_up) moe_gu.reserved |= moe_flag_interleaved_gate_up;
-            const auto& grp_gu = w.q3 ? pipes.get_mpp<moe_prefill_q3_gu>() : pipes.get_mpp<moe_prefill_q4_gu>();
+            const auto& grp_gu = w.q2 ? pipes.get_mpp<moe_prefill_q2_gu>() :
+                                 w.q3 ? pipes.get_mpp<moe_prefill_q3_gu>() : pipes.get_mpp<moe_prefill_q4_gu>();
             launch(rt, grp_gu, moe_gu, {ceil_div(I, 32u), E}, tg128, groups,
                    {moe_grp_in, moe_grp_offsets, w.gate_up.slice, moe_grp_inter});
             if (w.fwht_moe_down) encode_moe_fwht(rt, pipes, moe, moe_grp_inter, true);
             stage(Stage::moe_gate);
             // Stage 4a: Grouped 1x-weight-read Down projection via M5 MPP Neural Accelerators.
-            const auto& grp_dn = w.q3 ? pipes.get_mpp<moe_prefill_q3_dn>() : pipes.get_mpp<moe_prefill_q4_dn>();
+            const auto& grp_dn = w.q2 ? pipes.get_mpp<moe_prefill_q2_dn>() :
+                                 w.q3 ? pipes.get_mpp<moe_prefill_q3_dn>() : pipes.get_mpp<moe_prefill_q4_dn>();
             launch(rt, grp_dn, moe, {ceil_div(H, 32u), E}, tg128, groups,
                    {moe_grp_inter, moe_grp_offsets, w.down.slice, moe_grp_down});
             // Stage 4b: Zero-atomic weighted Top-K + shared reduce + fused HC residual inject into streams.

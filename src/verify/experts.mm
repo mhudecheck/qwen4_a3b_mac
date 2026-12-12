@@ -767,6 +767,65 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
+    vr.test("Q2_G64 grouped prefill gate/up and down vs FP32 at MPP tile boundaries", [&](Comparison& check) {
+        check.require(pipes.has_mpp, "M5 MPP matmul2d pipelines not available on this device");
+        auto fixture_rng = rng;
+        // Include the empty expert, every short kernel, first matrix path,
+        // and partial tiles on both sides of the 16- and 32-row boundaries.
+        constexpr std::array<std::uint32_t, 16> counts{0, 1, 2, 3, 4, 5, 16, 17, 31, 32, 33, 36, 36, 36, 34, 34};
+        constexpr std::uint32_t ne = counts.size(), rows = 40, pairs = rows * TopK;
+        static_assert(std::accumulate(counts.begin(), counts.end(), 0u) == pairs);
+        std::array<std::uint32_t, ne + 1> offsets{};
+        std::partial_sum(counts.begin(), counts.end(), offsets.begin() + 1);
+        const auto run = [&](std::uint32_t h, std::uint32_t mid, bool interleaved) {
+            Arena mem(rt);
+            const auto index = mem.put(std::span<const std::uint32_t>(offsets));
+            const auto x = half_random(mem, fixture_rng, pairs * h, 0.35f);
+            const auto gu = affine_q2(mem, fixture_rng, ne * 2 * mid, h, 0x1p-8f);
+            const auto down = affine_q2(mem, fixture_rng, ne * h, mid, 0x1p-7f);
+            const auto inter = mem.elements<Half>((pairs + 1) * mid);
+            const auto output = mem.elements((pairs + 1) * h);
+            auto* activations = mapped<Half>(rt, inter);
+            auto* actual = mapped<float>(rt, output);
+            std::fill_n(activations, (pairs + 1) * mid, Half(-123.f));
+            std::fill_n(actual, (pairs + 1) * h, -123.f);
+            MoEParams mp{rows, h, ne, TopK, mid, SI, 1u, 0u};
+            if (interleaved) mp.reserved = moe_flag_interleaved_gate_up;
+            {
+                Batch batch(rt, "Grouped Q2 prefill");
+                launch(rt, pipes.get_mpp<moe_prefill_q2_gu>(), mp, {ceil_div(mid, 32u), ne}, tg128, groups,
+                       {x.buffer, index, gu.buffer, inter});
+                mp.reserved = 0;
+                launch(rt, pipes.get_mpp<moe_prefill_q2_dn>(), mp, {ceil_div(h, 32u), ne}, tg128, groups,
+                       {inter, index, down.buffer, output}, false);
+                (void)batch.finish();
+            }
+            std::vector<float> projected(2 * mid), hidden(mid), expected(h);
+            for (std::uint32_t e = 0; e < ne; ++e) {
+                const auto gw = std::span(gu.ref).subspan(e * 2 * mid * h, 2 * mid * h);
+                const auto dw = std::span(down.ref).subspan(e * h * mid, h * mid);
+                for (auto r = offsets[e]; r < offsets[e + 1]; ++r) {
+                    const auto input = std::span(x.ref).subspan(r * h, h);
+                    cpu_ref::matmul2d(input, gw, projected, 1, 2 * mid, h, h, h, 2 * mid, false, true);
+                    for (std::uint32_t j = 0; j < mid; ++j) {
+                        const float g = projected[interleaved ? 2 * j : j];
+                        const float u = projected[interleaved ? 2 * j + 1 : mid + j];
+                        hidden[j] = static_cast<Half>(g * sigmoid(g) * u);
+                    }
+                    check.compare(hidden, activations + r * mid);
+                    cpu_ref::matmul2d(hidden, dw, expected, 1, h, mid, mid, mid, h, false, true);
+                    check.compare(expected, actual + r * h);
+                }
+            }
+            const auto untouched = [](float x) { return x == -123.f; };
+            check.require(std::all_of(activations + pairs * mid, activations + (pairs + 1) * mid, untouched) &&
+                          std::all_of(actual + pairs * h, actual + (pairs + 1) * h, untouched),
+                          "Q2 grouped prefill wrote beyond active rows");
+        };
+        run(H, I, true);
+        run(320, 192, false);
+    });
+
     // 3. Part D M5 Neural Accelerator MPP dense + grouped MoE prefill (T=64) parity vs FP32 ref.
     vr.test("Part D M5 Neural Accelerator MPP dense + grouped MoE prefill (T=64) parity vs FP32 ref", [&](Comparison& check) {
         check.require(pipes.has_mpp, "M5 MPP matmul2d pipelines not available on this device");
