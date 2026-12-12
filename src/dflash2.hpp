@@ -22,4 +22,9 @@ void encode_dflash2_draft_step(Metal4Runtime& rt, const ModelCache& model_cache,
                                const Sequence& seq, const DFlash2Plan& plan, BufferSlice ctx_taps,
                                std::uint32_t C, std::uint32_t Llen, std::uint32_t ctx_start_pos,
                                std::uint32_t shortlist_len, bool use_screen = false);
+
+Submission submit_dflash2_draft(Metal4Runtime& rt, const ModelCache& model_cache, const DFlash2Cache& df2,
+                                 const Sequence& seq, DFlash2Plan& plan, std::uint32_t rows,
+                                 std::uint32_t projected_rows, std::uint32_t length,
+                                 std::uint32_t start, bool screen);
 } // namespace qwen4::engine_detail

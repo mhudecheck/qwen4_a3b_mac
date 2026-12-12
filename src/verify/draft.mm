@@ -1327,6 +1327,65 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                     check.compare(ref_scores, got_scores.data(), 1);
                 }
             }
+
+            // Re-recording at each new position is the reference. Change the
+            // position, live prefix and shortlist while reusing the same planes.
+            auto fixture = rng;
+            seq.dflash2_pending_taps = upload(sub_mem, floats(fixture, max_spec_m * dflash2_fc_in_dim, 0.1f));
+            plan.ane_context_kv = upload(sub_mem, floats(fixture, max_spec_m * AneDraftContext::parts * kv_dim, 0.2f));
+            struct DraftCase { std::uint32_t rows, pitch, length, pos, shortlist; };
+            constexpr DraftCase steps[]{
+                {0,0,6,10,512}, {0,0,6,11,512}, {3,0,8,2045,512}, {3,0,8,2046,512},
+                {6,8,8,2046,512}, {2,8,8,2052,512}, {1,8,8,2054,256}, {3,8,5,2055,256},
+                {2,8,5,125,256}, {2,8,5,126,256}
+            };
+            for (const auto [rows, pitch, length, pos, shortlist] : steps) {
+                const auto input = floats(fixture, length * H, 0.25f);
+                const auto init = [&] {
+                    std::ranges::copy(input, mapped<float>(rt, plan.h_buf));
+                    for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
+                        std::fill_n(mapped<float>(rt, seq.dflash2_k_cache[l]), kv_elems, -0.125f);
+                        std::fill_n(mapped<float>(rt, seq.dflash2_v_cache[l]), kv_elems, 0.125f);
+                    }
+                };
+                plan.shortlist_len = shortlist;
+                init();
+                {
+                    Batch direct(rt, "One-shot DFlash2 draft", ResidencyGroup::mtp);
+                    if (pitch)
+                        encode_dflash2_projected_kv(rt, pipes, df2, seq, plan.ane_context_kv, pitch, rows, pos, true);
+                    encode_dflash2_draft_step(rt, mc_fake, df2, seq, plan, seq.dflash2_pending_taps,
+                                              pitch ? 0u : rows, length, pitch ? pos + rows : pos, shortlist);
+                    (void)direct.finish();
+                }
+                const auto result = [&] {
+                    std::vector<std::byte> bytes;
+                    const auto append = [&](BufferSlice buffer, std::size_t count) {
+                        const auto view = rt.map_shared(buffer).first(count);
+                        bytes.insert(bytes.end(), view.begin(), view.end());
+                    };
+                    append(plan.out_norm, length * H * sizeof(float));
+                    append(plan.proj_h, (length - 1u) * dflash2_selector_rank * sizeof(float));
+                    append(plan.topk_out_vals, (length - 1u) * dflash2_selector_top_k * sizeof(float));
+                    append(plan.topk_out_ids, (length - 1u) * dflash2_selector_top_k * sizeof(std::uint32_t));
+                    return bytes;
+                };
+                const auto expected = result();
+                init();
+                const auto submit = [&] {
+                    (void)rt.wait(submit_dflash2_draft(rt, mc_fake, df2, seq, plan, rows, pitch, length, pos, false));
+                };
+                submit();
+                check.require(result() == expected, "DFlash2 replay changed hidden states, logits or candidates");
+                if (pitch) {
+                    const auto first_dead = ((pos + rows) % dflash2_sliding_window) * kv_dim;
+                    for (std::uint32_t l = 0; l < dflash2_num_layers; ++l)
+                        check.require(mapped<float>(rt, seq.dflash2_k_cache[l])[first_dead] == -0.125f &&
+                                      mapped<float>(rt, seq.dflash2_v_cache[l])[first_dead] == 0.125f,
+                                      "DFlash2 replay stored a rejected projection");
+                }
+            }
+            plan.release_drafts();
         }
     });
 

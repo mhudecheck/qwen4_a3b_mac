@@ -1198,6 +1198,8 @@ struct Qwen4Engine::Impl {
         }
         if (dp.shortlist_valid && dp.shortlist_len == target) return;
         if (target > dp.shortlist_capacity) {
+            // A cached draft may still reference the smaller shortlist allocation.
+            dp.release_drafts();
             dp.shortlist_ids = dp.arena.elements<std::uint32_t>(target);
             dp.shortlist_capacity = target;
         }
@@ -3414,13 +3416,9 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
             const auto projected_rows = dp.pending_projected_rows;
             dp.pending_projected_rows = 0;
             if (projected && !projected_rows) project_draft_context(s.dflash2_pending_taps, C);
-            Batch draft_batch(rt, "Qwen4 DFlash2 Draft (5-layer + Top-16)", ResidencyGroup::mtp);
-            if (projected)
-                encode_dflash2_projected_kv(rt, model_cache.pipes, dflash2_cache, s, dp.ane_context_kv,
-                                            projected_rows ? projected_rows : C, C, ctx_start_pos, true);
-            encode_dflash2_draft_step(rt, model_cache, dflash2_cache, s, dp, s.dflash2_pending_taps,
-                                      projected ? 0u : C, Llen, projected ? pos : ctx_start_pos, dp.shortlist_len, !do_sample);
-            const auto dt = draft_batch.finish();
+            const auto pitch = projected ? (projected_rows ? projected_rows : C) : 0u;
+            const auto dt = rt.wait(submit_dflash2_draft(rt, model_cache, dflash2_cache, s, dp,
+                                                         C, pitch, Llen, ctx_start_pos, !do_sample));
             if (dt.gpu_ms) draft_gpu_ms += *dt.gpu_ms;
         }
         s.dflash2_kv_pos = pos;

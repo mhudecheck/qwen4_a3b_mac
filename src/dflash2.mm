@@ -290,36 +290,56 @@ void encode_dflash2_prefill_kv_chunk(Metal4Runtime& rt, const PipelineCache& pip
     }
 }
 
-// The ANE emits raw K/V. Keep K normalization, absolute RoPE positions and ring layout
-// identical across backends by using the same Metal kernel as the all-Metal path.
-void encode_dflash2_projected_kv(Metal4Runtime& rt, const PipelineCache& pipes, const DFlash2Cache& df2,
-                                 const Sequence& seq, BufferSlice packed, std::uint32_t projected_rows,
-                                 std::uint32_t rows, std::uint32_t pos, bool barrier_after) {
-    if (rows > projected_rows || projected_rows > AneDraftContext::tile)
-        throw std::logic_error("invalid DFlash2 context projection length");
-    constexpr auto row_bytes = AneDraftContext::kv_dim * sizeof(float);
-    const auto pitch = projected_rows * row_bytes;
-    const auto live_bytes = rows * row_bytes;
+static DFlash2StepState draft_params(std::uint32_t rows, std::uint32_t length, std::uint32_t start) {
+    const auto pos = start + rows;
+    return {
+        {rows, dflash2_num_kv_heads, dflash2_head_dim, start, dflash2_sliding_window, 1u, 1e-6f, 1e7f},
+        {length, dflash2_num_q_heads, dflash2_head_dim, pos, 0u, 0u, 1e-6f, 1e7f},
+        {length, dflash2_num_kv_heads, dflash2_head_dim, pos, 0u, 0u, 1e-6f, 1e7f},
+        {length, dflash2_num_q_heads, dflash2_num_kv_heads, dflash2_head_dim,
+         pos, dflash2_sliding_window, dflash2_sliding_window, 1u}
+    };
+}
+
+// The ANE emits raw K/V. Bind one complete layer plane at a time, including
+// rejected rows. The shader checks the live count before it reads either plane.
+static void record_projected_kv(Metal4Runtime& rt, const PipelineCache& pipes, const DFlash2Cache& df2,
+                                const Sequence& seq, BufferSlice packed, std::uint32_t projected_rows,
+                                BufferSlice params, bool barrier_after) {
+    const auto pitch = projected_rows * AneDraftContext::kv_dim * sizeof(float);
     for (std::uint32_t l = 0; l < dflash2_num_layers; ++l) {
-        const auto keys = sub_slice(packed, (2 * l) * pitch, live_bytes);
-        const auto values = sub_slice(packed, (2 * l + 1) * pitch, live_bytes);
-        launch(rt, pipes.get<df2_kv_rope>(),
-               DFlash2RopeCacheParams{rows, dflash2_num_kv_heads, dflash2_head_dim, pos,
-                                     dflash2_sliding_window, 1u, 1e-6f, 1e7f},
-               {ceil_div(rows * dflash2_num_kv_heads, 4u)}, tg128, groups,
+        const auto keys = sub_slice(packed, (2 * l) * pitch, pitch);
+        const auto values = sub_slice(packed, (2 * l + 1) * pitch, pitch);
+        launch(rt, pipes.get<df2_kv_rope>(), params, {ceil_div(projected_rows * dflash2_num_kv_heads, 4u)}, tg128, groups,
                {keys, values, df2.layers[l].k_norm.slice, seq.dflash2_k_cache[l], seq.dflash2_v_cache[l]},
                barrier_after && l + 1 == dflash2_num_layers);
     }
 }
 
-void encode_dflash2_draft_step(Metal4Runtime& rt, const ModelCache& model_cache, const DFlash2Cache& df2,
-                               const Sequence& seq, const DFlash2Plan& plan, BufferSlice ctx_taps,
-                               std::uint32_t C, std::uint32_t Llen, std::uint32_t ctx_start_pos,
-                               std::uint32_t shortlist_len, bool use_screen) {
+void encode_dflash2_projected_kv(Metal4Runtime& rt, const PipelineCache& pipes, const DFlash2Cache& df2,
+                                 const Sequence& seq, BufferSlice packed, std::uint32_t projected_rows,
+                                 std::uint32_t rows, std::uint32_t pos, bool barrier_after) {
+    if (rows > projected_rows || projected_rows > AneDraftContext::tile)
+        throw std::logic_error("invalid DFlash2 context projection length");
+    if (rows)
+        record_projected_kv(rt, pipes, df2, seq, packed, projected_rows,
+                            constant(rt, draft_params(rows, 0, pos).context), barrier_after);
+}
+
+static bool split_attention(std::uint32_t pos) {
+    return DFlash2Plan::splitkv_parts > 1u && pos >= 128u;
+}
+
+static void record_draft(Metal4Runtime& rt, const ModelCache& model_cache, const DFlash2Cache& df2,
+                         const Sequence& seq, const DFlash2Plan& plan, BufferSlice ctx_taps,
+                         std::uint32_t C, std::uint32_t Llen, bool use_splitkv, std::uint32_t shortlist_len,
+                         bool use_screen, BufferSlice step) {
     const auto& pipes = model_cache.pipes;
-    const std::uint32_t noise_start_pos = ctx_start_pos + C;
+    const auto context = sub_slice(step, offsetof(DFlash2StepState, context), sizeof(DFlash2RopeCacheParams));
+    const auto query = sub_slice(step, offsetof(DFlash2StepState, query), sizeof(DFlash2RopeCacheParams));
+    const auto noise = sub_slice(step, offsetof(DFlash2StepState, noise), sizeof(DFlash2RopeCacheParams));
+    const auto ap = sub_slice(step, offsetof(DFlash2StepState, attention), sizeof(DFlash2AttnParams));
     const std::uint32_t k_drafts = Llen - 1u;
-    const bool use_splitkv = (DFlash2Plan::splitkv_parts > 1u && noise_start_pos >= 128u);
     constexpr std::uint32_t kv_dim = dflash2_num_kv_heads * dflash2_head_dim;
 
     if (C > 0u) {
@@ -348,25 +368,19 @@ void encode_dflash2_draft_step(Metal4Runtime& rt, const ModelCache& model_cache,
         encode_df2_linear(rt, pipes, df2.is_q4, Llen, kv_dim, H, plan.h_conv, L.v_proj.slice, plan.v_noise_f32, true);
 
         // Q/K norm + RoPE + KV cache/noise write (independent -> 1 barrier!)
-        launch(rt, pipes.get<df2_q_rope>(),
-               DFlash2RopeCacheParams{Llen, dflash2_num_q_heads, dflash2_head_dim, noise_start_pos, 0u, 0u, 1e-6f, 1e7f},
+        launch(rt, pipes.get<df2_q_rope>(), query,
                {ceil_div(Llen * dflash2_num_q_heads, 4u)}, tg128, groups,
                {plan.q_buf, L.q_norm.slice, plan.q_buf}, false);
         if (C > 0u) {
-            launch(rt, pipes.get<df2_kv_rope>(),
-                   DFlash2RopeCacheParams{C, dflash2_num_kv_heads, dflash2_head_dim, ctx_start_pos,
-                                          dflash2_sliding_window, 1u, 1e-6f, 1e7f},
+            launch(rt, pipes.get<df2_kv_rope>(), context,
                    {ceil_div(C * dflash2_num_kv_heads, 4u)}, tg128, groups,
                    {plan.k_ctx, plan.v_ctx, L.k_norm.slice, seq.dflash2_k_cache[l], seq.dflash2_v_cache[l]}, false);
         }
-        launch(rt, pipes.get<df2_kv_rope>(),
-               DFlash2RopeCacheParams{Llen, dflash2_num_kv_heads, dflash2_head_dim, noise_start_pos, 0u, 0u, 1e-6f, 1e7f},
+        launch(rt, pipes.get<df2_kv_rope>(), noise,
                {ceil_div(Llen * dflash2_num_kv_heads, 4u)}, tg128, groups,
                {plan.k_noise_f32, plan.v_noise_f32, L.k_norm.slice, plan.k_noise, plan.v_noise}, true);
 
         // Sliding-window causal GQA attention (Split-KV for noise_start_pos >= 128, single-dispatch for short ctx!)
-        const DFlash2AttnParams ap{Llen, dflash2_num_q_heads, dflash2_num_kv_heads, dflash2_head_dim,
-                                   noise_start_pos, dflash2_sliding_window, dflash2_sliding_window, 1u};
         if (use_splitkv) {
             launch(rt, pipes.get<df2_attn_splitkv>(), ap, {dflash2_num_kv_heads, ceil_div(Llen, 4u), DFlash2Plan::splitkv_parts},
                    tg256, groups,
@@ -451,5 +465,49 @@ void encode_dflash2_draft_step(Metal4Runtime& rt, const ModelCache& model_cache,
             plan.topk_partial_vals, plan.topk_partial_ids}, true);
     launch(rt, pipes.get<df2_topk16_s2>(), tp, {k_drafts}, tg256, groups,
            {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_out_vals, plan.topk_out_ids}, false);
+}
+
+void encode_dflash2_draft_step(Metal4Runtime& rt, const ModelCache& model_cache, const DFlash2Cache& df2,
+                               const Sequence& seq, const DFlash2Plan& plan, BufferSlice ctx_taps,
+                               std::uint32_t rows, std::uint32_t length, std::uint32_t start,
+                               std::uint32_t shortlist_len, bool screen) {
+    record_draft(rt, model_cache, df2, seq, plan, ctx_taps, rows, length, split_attention(start + rows),
+                 shortlist_len, screen, constant(rt, draft_params(rows, length, start)));
+}
+
+Submission submit_dflash2_draft(Metal4Runtime& rt, const ModelCache& model_cache, const DFlash2Cache& df2,
+                                 const Sequence& seq, DFlash2Plan& plan, std::uint32_t rows,
+                                 std::uint32_t projected_rows, std::uint32_t length,
+                                 std::uint32_t start, bool screen) {
+    if (length < 2u || length > dflash2_block_size || rows > max_spec_m || projected_rows > max_spec_m ||
+        (projected_rows && (!rows || rows > projected_rows)))
+        throw std::logic_error("invalid DFlash2 draft or projection length");
+    const auto split = split_attention(start + rows);
+    const auto key = projected_rows ? max_spec_m + projected_rows : rows;
+    auto& slot = plan.drafts[split][key];
+    screen = screen && df2.screen.basis.buffer.id;
+    const auto shortlist = screen ? 0u : plan.shortlist_len;
+    *mapped<DFlash2StepState>(rt, plan.step_state) = draft_params(rows, length, start);
+    if (slot.batch.id && (slot.length != length || slot.shortlist != shortlist || slot.screen != screen)) {
+        rt.release_reusable_batch(slot.batch);
+        slot = {};
+    }
+    if (!slot.batch.id) {
+        rt.begin_reusable_batch("Qwen4 DFlash2 Draft (5-layer + Top-16)", ResidencyGroup::mtp);
+        try {
+            if (projected_rows) {
+                const auto params = sub_slice(plan.step_state, offsetof(DFlash2StepState, context),
+                                              sizeof(DFlash2RopeCacheParams));
+                record_projected_kv(rt, model_cache.pipes, df2, seq, plan.ane_context_kv, projected_rows, params, true);
+            }
+            record_draft(rt, model_cache, df2, seq, plan, seq.dflash2_pending_taps,
+                         projected_rows ? 0u : rows, length, split, shortlist, screen, plan.step_state);
+            slot = {rt.finish_reusable_batch(), length, shortlist, screen};
+        } catch (...) {
+            rt.cancel_batch();
+            throw;
+        }
+    }
+    return rt.submit_reusable(slot.batch);
 }
 } // namespace qwen4::engine_detail

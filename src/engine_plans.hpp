@@ -133,6 +133,14 @@ struct MtpPlan {
     }
 };
 
+// Keep the existing Metal parameter layouts. All five layers read the same
+// changing absolute positions from four 32-byte records in one shared buffer.
+struct DFlash2StepState {
+    DFlash2RopeCacheParams context, query, noise;
+    DFlash2AttnParams attention;
+};
+static_assert(sizeof(DFlash2StepState) == 128 && std::is_standard_layout_v<DFlash2StepState>);
+
 // Compact persistent DFlash2 5-layer parallel block-drafting scratch (MAX_C=8, MAX_L=8 -> ~1.7 MiB GPU!).
 struct DFlash2Plan {
     static constexpr std::uint32_t splitkv_parts = 8;
@@ -159,7 +167,30 @@ struct DFlash2Plan {
         BufferSlice projected{}, scores{}, rms{}, candidates{}, ordered_vals{}, ordered_ids{};
     } screen;
 
-    explicit DFlash2Plan(Metal4Runtime& rt) : arena(rt, false, ResidencyGroup::mtp) {}
+    struct DraftSlot {
+        ReusableBatchHandle batch{};
+        std::uint32_t length = 0, shortlist = 0;
+        bool screen = false;
+    };
+    // Positive indices are Metal context lengths. Projected inputs have a
+    // separate range keyed on K/V pitch, which can exceed the live row count.
+    static constexpr auto context_slots = 1u + 2u * max_spec_m;
+    std::array<std::array<DraftSlot, context_slots>, 2> drafts{};
+    BufferSlice step_state{};
+
+    explicit DFlash2Plan(Metal4Runtime& rt) : arena(rt, false, ResidencyGroup::mtp) {
+        step_state = arena.take(sizeof(DFlash2StepState), "DFlash2 step state");
+    }
+    void release_drafts() noexcept {
+        for (auto& mode : drafts) {
+            for (auto& slot : mode) {
+                if (!slot.batch.id) continue;
+                try { arena.rt.release_reusable_batch(slot.batch); } catch (...) {}
+                slot = {};
+            }
+        }
+    }
+    ~DFlash2Plan() { release_drafts(); }
 };
 
 enum class SpecQsaPath : std::uint32_t {
