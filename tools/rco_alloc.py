@@ -9,6 +9,10 @@ optional. Without calibration data the CLI uses a synthetic demo profile.
 import argparse
 import json
 import math
+if __package__:
+    from .precision.policy import policy
+else:
+    from precision.policy import policy
 from pathlib import Path
 
 MIB = 1 << 20
@@ -274,6 +278,10 @@ def main():
     source.add_argument('--sensitivity-json', type=Path)
     source.add_argument('--demo-profile', action='store_true')
     parser.add_argument('--mode', choices=['per-layer', 'per-expert'], default='per-layer')
+    guard = parser.add_mutually_exclusive_group()
+    guard.add_argument('--joint-verification', type=Path, help='validated joint Q2 plan and calibration results')
+    guard.add_argument('--archived-unconstrained', action='store_true',
+                       help='reproduce legacy research allocations without deployment safeguards')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     if not 0 <= args.bw_weight < math.inf:
@@ -291,10 +299,27 @@ def main():
                    for i in range(40) for s in [.4 + (i*17 % 40)/20]]
     losses = [[row[q] for q in OPTIONS] for row in profile]
     routes = [row.get('p_route', sum(row.get('buckets', [1/32]*8))/8) for row in profile]
-    costs = [SIZES] * 40
+    if args.mode == 'per-expert' and not args.archived_unconstrained:
+        parser.error('per-expert DPA is research only, use --archived-unconstrained')
+    verified = None
+    if args.joint_verification:
+        verified = json.loads(args.joint_verification.read_text())
+        try:
+            authorized = {int(i): OPTIONS.index(name) + 2 for i, name in verified["layers"].items()}
+            if set(authorized) != set(range(40)):
+                raise ValueError("expected all 40 layers")
+            policy(authorized, verified)
+        except (ValueError, TypeError, KeyError) as exc:
+            parser.error(f'invalid joint verification: {exc}')
+    # The exact DP uses three slots per layer. Alias an unavailable Q2
+    # to Q3 at its actual price, then translate the selected slots back.
+    slots = [(0, 1, 2) if args.archived_unconstrained or (verified and authorized[i] == 2)
+             else (1, 1, 2) for i in range(40)]
+    costs = [tuple(SIZES[j] for j in row) for row in slots]
+    feasible = [[row[j] for j in order] for row, order in zip(losses, slots)]
     # Keep the hard storage constraint separate from the bandwidth price.
-    priced = [[loss + args.bw_weight*r*c/(168*MIB) for loss, c in zip(row, SIZES)]
-              for row, r in zip(losses, routes)]
+    priced = [[loss + args.bw_weight*r*c/(168*MIB) for loss, c in zip(row, sizes)]
+              for row, r, sizes in zip(feasible, routes, costs)]
     try:
         if args.mode == 'per-layer' and args.active_mib is not None:
             choices = discretize_joint(priced, costs, cap, routes, args.active_mib * MIB)
@@ -302,12 +327,18 @@ def main():
             choices = discretize_dp(priced, costs, cap)
     except ValueError as exc:
         parser.error(str(exc))
-    indices = [OPTIONS.index(q) for q in choices]
+    indices = [order[OPTIONS.index(q)] for q, order in zip(choices, slots)]
+    choices = [OPTIONS[i] for i in indices]
+    if not args.archived_unconstrained:
+        try:
+            policy({i: k + 2 for i, k in enumerate(indices)}, verified)
+        except ValueError as exc:
+            parser.error(str(exc))
     allocated = sum(SIZES[k] for k in indices)
     active = math.fsum(SIZES[k]*r for k, r in zip(indices, routes))
     # Compare against the smooth relaxation at the same weighted spend.
     spend = math.fsum(SIZES[k]*(1 + args.bw_weight*r) for k, r in zip(indices, routes))
-    p = solve_rco_continuous(losses, costs, spend,
+    p = solve_rco_continuous(feasible, costs, spend,
                              routes, lambda_bw=args.bw_weight)
     meta = dict(budget_bytes=budget, allocated_expert_bytes=allocated,
                 mapped_weight_bytes=MAPPED_DENSE+allocated,
@@ -315,7 +346,7 @@ def main():
                 reserve_bytes=DENSE-MAPPED_DENSE,
                 estimated_total_gpu_bytes=DENSE+allocated, bw_weight=args.bw_weight,
                 expected_loss=sum(row[k] for row, k in zip(losses, indices)),
-                estimated_active_bytes=active, continuous_loss=_expected(p, losses))
+                estimated_active_bytes=active, continuous_loss=_expected(p, feasible))
     result = {'layers': dict(enumerate(choices)), 'meta': meta}
     if args.mode == 'per-expert':
         buckets = [row.get('buckets', [r]*8 if args.sensitivity_json else

@@ -39,6 +39,10 @@
 #include <unordered_map>
 #include <unistd.h>
 
+#ifdef QWEN4_COLLECT_HESSIAN
+#include "precision/hessian.hpp"
+#endif
+
 namespace qwen4 {
 namespace engine_detail {
 using gpu_detail::TicketLease;
@@ -2960,6 +2964,16 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
             launch(rt, grp_gu, moe_gu, {ceil_div(I, 32u), E}, tg128, groups,
                    {moe_grp_in, moe_grp_offsets, w.gate_up.slice, moe_grp_inter});
             if (w.fwht_moe_down) encode_moe_fwht(rt, pipes, moe, moe_grp_inter, true);
+#ifdef QWEN4_COLLECT_HESSIAN
+            if (l == precision::layer) {
+                if (w.fwht_moe_down) throw std::runtime_error("expected an unrotated target");
+                s.valid = false;
+                static_cast<void>(batch.finish());
+                precision::collect(t * TopK, mapped<const std::uint32_t>(rt, moe_grp_offsets),
+                                   mapped<const Half>(rt, moe_grp_in), mapped<const Half>(rt, moe_grp_inter));
+                rt.begin_batch("Qwen4 calibration continuation");
+            }
+#endif
             stage(Stage::moe_gate);
             // Stage 4a: Grouped 1x-weight-read Down projection via M5 MPP Neural Accelerators.
             const auto& grp_dn = w.q2 ? pipes.get_mpp<moe_prefill_q2_dn>() :
@@ -4078,4 +4092,8 @@ void bench_detail::bench_expert_splits(metal4::Metal4Runtime& rt) { bench_moe(rt
 int main(int argc, char** argv) {
     return qwen4::precision::run(argc, argv);
 }
+#endif
+
+#ifdef QWEN4_COLLECT_HESSIAN
+#include "precision/collect_main.hpp"
 #endif

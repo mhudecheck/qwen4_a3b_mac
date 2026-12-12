@@ -53,6 +53,13 @@ build/profile/engine.mm.o: src/engine.mm tools/precision/profile.hpp Makefile | 
 build/profile_moe: build/profile/engine.mm.o $(filter-out build/main.cpp.o build/engine.mm.o,$(OBJECTS)) Makefile | build
 	$(CXX) $(PLATFORM_FLAGS) $(LDFLAGS) -o $@ $(filter %.o,$^) $(FRAMEWORKS) $(LDLIBS)
 
+build/diag/engine.mm.o: src/engine.mm tools/precision/hessian.hpp tools/precision/collect_main.hpp Makefile | build
+	@mkdir -p $(@D)
+	$(CXX) -Iinclude -Itools -DQWEN4_COLLECT_HESSIAN $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+build/collect_hessian: build/diag/engine.mm.o $(filter-out build/main.cpp.o build/engine.mm.o,$(OBJECTS)) Makefile | build
+	$(CXX) $(PLATFORM_FLAGS) $(LDFLAGS) -o $@ $(filter %.o,$^) $(FRAMEWORKS) $(LDLIBS)
+
 build/pack_mlx_qwen4: tools/pack_mlx_qwen4.cpp tools/q3_clipping.hpp $(HEADERS) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 -O3 $(CXXFLAGS) $(LDFLAGS) -o $@ $< -lpthread $(LDLIBS)
 
@@ -161,6 +168,6 @@ bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/profile_moe build/profile/engine.mm.o build/profile/engine.mm.d build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-fwht-q2 build/test-suffix-lookup build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/collect_hessian build/diag/engine.mm.o build/diag/engine.mm.d build/profile_moe build/profile/engine.mm.o build/profile/engine.mm.d build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-fwht-q2 build/test-suffix-lookup build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
--include build/profile/engine.mm.d $(OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)
+-include build/diag/engine.mm.d build/profile/engine.mm.d $(OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)

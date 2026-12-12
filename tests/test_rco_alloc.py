@@ -117,12 +117,23 @@ class TestAllocator(unittest.TestCase):
         self.cli('--demo-profile')
 
     def test_active_limit(self):
-        cap = 330
+        cap = 430
         plan = self.cli('--demo-profile', '--budget-gib', '18', '--active-mib', str(cap))
         meta = plan['meta']
         self.assertLessEqual(meta['estimated_active_bytes'], cap * alloc.MIB)
         self.assertEqual(meta['mapped_weight_bytes'] + meta['reserve_bytes'], meta['estimated_total_gpu_bytes'])
         self.assertEqual(meta['mapped_weight_bytes'] + alloc.CPU_EMBEDDING, meta['checkpoint_bytes'])
+
+    def test_exact_joint_authorization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile, evidence = Path(tmp) / 'scores.json', Path(tmp) / 'joint.json'
+            profile.write_text(json.dumps({str(i): {'q2': 0, 'q3': 1, 'q4': 2} for i in range(40)}))
+            plan = {str(i): 'q2' if i in (3, 11) else 'q3' for i in range(40)}
+            report = dict(layers=plan, insensitive=[3, 11], joint_q2=[3, 11],
+                          passed=True, rows=128, joint_kl=.02, max_kl=.03)
+            evidence.write_text(json.dumps(report))
+            assigned = self.cli('--sensitivity-json', str(profile), '--joint-verification', str(evidence))
+            self.assertEqual(assigned['layers'], plan)
 
     def test_bandwidth_price(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,7 +143,9 @@ class TestAllocator(unittest.TestCase):
             path.write_text(json.dumps({'layers': data}))
             args = ('--sensitivity-json', str(path), '--budget-gib', '18')
             free = self.cli(*args)
-            priced = self.cli(*args, '--bw-weight', '2')
+            safe = self.cli(*args, '--bw-weight', '2')
+            self.assertNotIn('q2', safe['layers'].values())
+            priced = self.cli(*args, '--bw-weight', '2', '--archived-unconstrained')
         self.assertLess(priced['meta']['estimated_active_bytes'], free['meta']['estimated_active_bytes'])
         for i in range(40):
             self.assertEqual(priced['layers'][str(i)], 'q2' if i < 20 else 'q4')
