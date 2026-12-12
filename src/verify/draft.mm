@@ -939,6 +939,28 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         check.require(dflash2_prefix_length(scores.data(), 4, 0.4f) == 2, "uncertain middle row retained");
         scores.fill(0.0f);
         check.require(dflash2_prefix_length(scores.data(), 4, 0.4f) == 1, "first proposal lost");
+
+        // Tied logits give an exactly representable confidence of 1/256
+        // after two rows. Equal confidence must keep the second proposal.
+        std::array<Half, dflash2_selector_top_k * dflash2_selector_rank> table{};
+        std::array<float, 4 * dflash2_selector_rank> query{};
+        std::array<std::uint32_t, 4 * dflash2_selector_top_k> ids{};
+        for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = (i + 5) % dflash2_selector_top_k;
+        SelectorCodebook pred(table.data(), 4), succ(table.data(), 4);
+        constexpr float boundary = 1.0f / 256;
+        for (float cutoff : {0.0f, std::nextafter(boundary, 0.0f), boundary,
+                             std::nextafter(boundary, 1.0f), 0.45f}) {
+            std::array<TokenId, 4> path;
+            path.fill(UINT32_MAX);
+            const auto count = dflash2_cpu_candidate_select(pred, succ, query.data(), scores.data(),
+                                                            ids.data(), 0, 4, path.data(), nullptr, cutoff);
+            const unsigned expected = cutoff == 0.0f ? 4 : (cutoff > boundary ? 1 : 2);
+            check.require(count == expected && count == dflash2_prefix_length(scores.data(), 4, cutoff),
+                          "greedy cutoff changed the verifier width");
+            for (unsigned row = 0; row < path.size(); ++row)
+                check.require(path[row] == (row < count ? 5u : UINT32_MAX),
+                              "greedy cutoff changed a tie or emitted a rejected token");
+        }
     });
 
     vr.test("DFlash2 projected K/V skips rejected rows at ring wrap", [&](Comparison& check) {

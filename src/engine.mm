@@ -3463,20 +3463,20 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
                 throw std::runtime_error("nonfinite DFlash2 draft logits");
         }
         drafts.resize(K);
-        std::array<float, max_spec_m * dflash2_selector_top_k> scores;
-        float* confidence_scores = spec.min_draft_confidence > 0.0f && spec.parallel_verify && !logits_out
-            ? scores.data() : nullptr;
+        const float cutoff = spec.parallel_verify && !logits_out ? spec.min_draft_confidence : 0.0f;
         if (sample_drafts) {
+            // Sample all rows to preserve RNG draws and sampling history.
+            std::array<float, max_spec_m * dflash2_selector_top_k> scores;
             dflash2_cpu_candidate_select_sampled(dflash2_cache.pred_cb_cpu, dflash2_cache.succ_cb_cpu,
                                                  proj_h, topk_vals, topk_ids, current_token, K,
                                                  sampling.opts, sampling.seen_ptr(rt), sampling,
-                                                 drafts.data(), proposals.data(), confidence_scores);
+                                                 drafts.data(), proposals.data(), cutoff > 0.0f ? scores.data() : nullptr);
+            if (cutoff > 0.0f) drafts.resize(dflash2_prefix_length(scores.data(), K, cutoff));
         } else {
-            dflash2_cpu_candidate_select(dflash2_cache.pred_cb_cpu, dflash2_cache.succ_cb_cpu,
-                                         proj_h, topk_vals, topk_ids, current_token, K, drafts.data(), confidence_scores);
+            drafts.resize(dflash2_cpu_candidate_select(dflash2_cache.pred_cb_cpu, dflash2_cache.succ_cb_cpu,
+                                                       proj_h, topk_vals, topk_ids, current_token, K,
+                                                       drafts.data(), nullptr, cutoff));
         }
-        if (confidence_scores)
-            drafts.resize(dflash2_prefix_length(confidence_scores, K, spec.min_draft_confidence));
         for (const TokenId d : drafts) {
             if (d >= V) throw std::runtime_error("DFlash2 CandidateSelector returned invalid token ID");
         }

@@ -3,9 +3,13 @@
 #include "dflash_shape.hpp"
 
 #include <arm_neon.h>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace qwen4 {
@@ -86,3 +90,61 @@ public:
     }
 };
 } // namespace qwen4
+
+namespace qwen4::engine_detail {
+// Keep the original double-precision softmax and summation order. Rounding
+// the mass even once to float can change the verifier width near a cutoff.
+inline bool dflash2_cut_row(const float* begin, std::uint32_t row, float threshold, double& confidence) {
+    const auto end = begin + dflash_shape::dflash2_selector_top_k;
+    const float best = *std::max_element(begin, end);
+    double mass = 0.0;
+    for (auto score = begin; score != end; ++score) mass += std::exp(double(*score) - best);
+    confidence /= mass;
+    return row > 0 && confidence < threshold;
+}
+
+inline std::uint32_t dflash2_prefix_length(const float* scores, std::uint32_t count, float threshold) {
+    double confidence = 1.0;
+    for (std::uint32_t row = 0; row < count; ++row)
+        if (dflash2_cut_row(scores + row * dflash_shape::dflash2_selector_top_k, row, threshold, confidence))
+            return row;
+    return count;
+}
+
+// Greedy selection has no RNG or sampling state. Once a row fails the
+// confidence test, neither its token nor later scores are needed.
+inline std::uint32_t dflash2_cpu_candidate_select(
+        SelectorCodebook& pred_cb, SelectorCodebook& succ_cb, const float* proj_h,
+        const float* unary, const std::uint32_t* cand_ids, std::uint32_t anchor_id,
+        std::uint32_t k_drafts, std::uint32_t* out_path, float* out_scores = nullptr,
+        float threshold = 0.0f) {
+    constexpr auto R = dflash_shape::dflash2_selector_rank, Top = dflash_shape::dflash2_selector_top_k;
+    double confidence = 1.0;
+    std::uint32_t pred = anchor_id;
+    float query[R], scratch[Top];
+    for (std::uint32_t pos = 0; pos < k_drafts; ++pos) {
+        if (pred >= config::vocab_size) throw std::runtime_error("invalid DFlash2 predecessor");
+        const auto* p_row = pred_cb.row(pred);
+        const float* h_row = proj_h + std::uint64_t{pos} * R;
+        for (std::uint32_t r = 0; r < R; ++r) query[r] = static_cast<float>(p_row[r]) * h_row[r];
+        const auto* ids = cand_ids + pos * Top;
+        const auto dots = succ_cb.dots(query, ids);
+        auto* scores = out_scores ? out_scores + pos * Top : scratch;
+        float best_sc = -std::numeric_limits<float>::infinity();
+        std::uint32_t best_k = 0;
+        for (std::uint32_t k = 0; k < Top; ++k) {
+            const float sc = ids[k] < config::vocab_size ? unary[pos * Top + k] + dots[k]
+                                                         : -std::numeric_limits<float>::infinity();
+            scores[k] = sc;
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_k = k;
+            }
+        }
+        if (threshold > 0.0f && dflash2_cut_row(scores, pos, threshold, confidence)) return pos;
+        pred = ids[best_k];
+        out_path[pos] = pred;
+    }
+    return k_drafts;
+}
+} // namespace qwen4::engine_detail

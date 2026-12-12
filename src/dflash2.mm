@@ -88,52 +88,6 @@ void dflash2_cpu_candidate_select_sampled(SelectorCodebook& pred_cb, SelectorCod
     }
 }
 
-void dflash2_cpu_candidate_select(SelectorCodebook& pred_cb, SelectorCodebook& succ_cb,
-                                  const float* proj_h, const float* unary,
-                                  const std::uint32_t* cand_ids, std::uint32_t anchor_id,
-                                  std::uint32_t k_drafts, TokenId* out_path,
-                                  float* out_scores) {
-    constexpr std::uint32_t R = dflash2_selector_rank, Top = dflash2_selector_top_k;
-    std::uint32_t pred = anchor_id;
-    float query[R];
-    for (std::uint32_t pos = 0; pos < k_drafts; ++pos) {
-        const Half* p_row = pred_cb.row(pred);
-        const float* h_row = proj_h + std::uint64_t{pos} * R;
-        for (std::uint32_t r = 0; r < R; ++r) query[r] = static_cast<float>(p_row[r]) * h_row[r];
-        const auto dots = succ_cb.dots(query, cand_ids + pos * Top);
-        float best_sc = -std::numeric_limits<float>::infinity();
-        std::uint32_t best_k = 0;
-        for (std::uint32_t k = 0; k < Top; ++k) {
-            const std::uint32_t cid = cand_ids[pos * Top + k];
-            float sc = -std::numeric_limits<float>::infinity();
-            if (cid < V) {
-                sc = unary[pos * Top + k] + dots[k];
-            }
-            if (out_scores) out_scores[pos * Top + k] = sc;
-            if (sc > best_sc) {
-                best_sc = sc;
-                best_k = k;
-            }
-        }
-        pred = cand_ids[pos * Top + best_k];
-        out_path[pos] = pred;
-    }
-}
-
-std::uint32_t dflash2_prefix_length(const float* scores, std::uint32_t count, float threshold) {
-    double confidence = 1.0;
-    for (std::uint32_t row = 0; row < count; ++row) {
-        const auto begin = scores + row * dflash2_selector_top_k;
-        const auto end = begin + dflash2_selector_top_k;
-        const float best = *std::max_element(begin, end);
-        double mass = 0.0;
-        for (auto score = begin; score != end; ++score) mass += std::exp(double(*score) - best);
-        confidence /= mass;
-        if (row > 0 && confidence < threshold) return row;
-    }
-    return count;
-}
-
 DFlash2FileLayout validate_dflash2_file(const Q4M5File& df, std::uint64_t page) {
     constexpr std::string_view pred_name = "candidate_selector.predecessor_codebook";
     constexpr std::string_view succ_name = "candidate_selector.successor_codebook";

@@ -191,15 +191,4 @@ void dflash2_cpu_candidate_select_sampled(SelectorCodebook& pred_cb, SelectorCod
                                           SamplingTracker& tracker,
                                           TokenId* out_path, DraftProposal* out_proposals,
                                           float* out_scores = nullptr);
-
-void dflash2_cpu_candidate_select(SelectorCodebook& pred_cb, SelectorCodebook& succ_cb,
-                                  const float* proj_h, const float* unary,
-                                  const std::uint32_t* cand_ids, std::uint32_t anchor_id,
-                                  std::uint32_t k_drafts, TokenId* out_path,
-                                  float* out_scores = nullptr);
-
-// Estimate the usefulness of each additional verifier row from the draft's
-// candidate logits. The cutoff depends on earlier proposals and the current
-// distribution, never on which token was sampled from the current row.
-std::uint32_t dflash2_prefix_length(const float* scores, std::uint32_t count, float threshold);
 } // namespace qwen4::engine_detail
