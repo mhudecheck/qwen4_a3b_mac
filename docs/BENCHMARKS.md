@@ -543,6 +543,22 @@ The uninstrumented runs below took place in separate sessions. All 36 replies ma
 | Parallel mixer at `788d3a2` | 53.16 | 158.30 | 173.99 | 125.62 | 161.79 | 146.38 |
 | Parallel mixer with strided Neural Engine output at `63d6486` | 49.69 | 169.35 | 190.50 | 134.39 | 170.21 | 145.99 |
 
+#### Hyperconnection stores and loop unrolling
+
+A follow-up isolated the complete normalization, down and up sequence at `aafb392`. The [three rounds](reference/hc-store-unroll.csv) used six Kitani layers (0, 7, 18, 28, 34 and 39), both injection settings and five verifier widths. Each row reports the median of ten GPU calls after three warmups per configuration. The order rotated between calls. The three variants each change one aspect of the control. All four paths matched on the normalization values consumed by the mixer, low-rank activations, injection outputs and mixed vectors.
+
+The first variant omits clearing the buffer for the next reduction. At six to eight rows it also omits storing a second copy of the sum of squares when packing the normalized inputs. The verifier already recomputes that value. The two other variants fully unroll the four-word Q4 decode loop in just one projection each. Times below are for the complete mixer. Percentages are medians of changes against the matching control. Negative values mean less GPU time.
+
+| Rows | Control µs | Omit stores | Unroll down | Unroll up |
+|---:|---:|---:|---:|---:|
+| 4 | 80.03 | −0.27% | +6.82% | +0.86% |
+| 5 | 32.89 | −0.80% | +8.44% | +7.37% |
+| 6 | 31.44 | −0.57% | +10.14% | +5.14% |
+| 7 | 36.22 | −0.69% | +13.75% | +2.95% |
+| 8 | 43.79 | −0.67% | +2.65% | +5.52% |
+
+The four-row control varied from 27.15 to 102.39 µs across rounds. Treat its absolute timing with caution. At widths five through eight neither unrolled variant won any of 144 comparisons. Omitting stores won 123 of 144. Even applying the eight-row median difference of 0.29 µs to all 81 mixers would save only about 0.023 ms per cycle. That estimate excludes scheduling effects and is not a measured decoding gain. The release keeps both loops and the current buffer contract. Any change to square writes must preserve narrower verifier batches and the separate MTP path.
+
 #### Q3 expert gate/up projection layouts
 
 An isolated Metal benchmark used real Kitani weights from layers 0, 9 and 21 and eight activations captured from the synthetic coding suite. It tested 45 combinations of layer, verifier width and routing pool. The route fixture chose eight distinct experts per token from pools of 12, 24 or 64. The timings are medians of warmed measurements. Each cell pairs a candidate with the control measured in the same run.
