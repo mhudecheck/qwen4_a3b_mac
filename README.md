@@ -51,6 +51,12 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | [Original Q3, repeat](docs/reference/bf16-q3-repeat.csv) | 164.16 | 130.27 | 166.24 | 31/36 |
 | [Full target, paired](docs/reference/target-head-full.csv) | 176.31 | 139.92 | 172.03 | 31/36 |
 | [Screened target, paired, opt-in](docs/reference/target-head-screened.csv) | 186.12 | 147.71 | 182.54 | 31/36 |
+| [Updated full verifier, cold](docs/reference/verifier-cold.csv) | 184.77 | 146.63 | 182.24 | 31/36 |
+| [Updated full verifier, command reuse](docs/reference/verifier-reuse.csv) | 187.01 | 148.41 | 182.94 | 31/36 |
+| [Current release, full vocabulary](docs/reference/release-6d6f2b4.csv) | 173.06 | 137.34 | 165.64 | 31/36 |
+| [Same release, approximate target screen](docs/reference/screen-6d6f2b4.csv) | 187.86 | 149.08 | 185.84 | 31/36 |
+
+The current worker uses packed mixer outputs, parallel QSA normalization and guarded reuse of verifier commands on fresh prompts. [Measurements and release decision](wiki.md#release-assessment). The faster approximate head is opt-in with `--profile fast --approx-target-screen`. It matched all 36 replies here and can change answers on new prompts. The normal profile keeps full-vocabulary scoring.
 
 The [two paired rounds](docs/BENCHMARKS.md#paired-decode-trials) averaged 178.67 → 179.91 wall tok/s **(+0.69%)**. Both preserved all 36 replies. Greedy draft scoring now stops at the confidence cutoff, codebook rows use four-way caching, and the Q3 expert gate/up kernel specializes for two to five verifier rows. Rollback queueing and matrix mixing stay experimental.
 

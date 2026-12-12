@@ -92,3 +92,16 @@ python3 -B tools/coding_suite/bench.py --code-only --server-log build/pi-bench.l
 ```
 
 The first command uses the original prompts and cases with the opt-in stop. Its CSV includes client duration because a canceled request can end before native timing arrives. The second command changes only the system prompt, leaves the native stop rule intact and reports native timing. Neither variant replaces the original release benchmark.
+
+## Verifier command reuse
+
+The normal worker keeps compatible verifier commands between fresh, greedy DFlash2 requests. It resets model state. To compare both modes, start a fresh `build/qwen4_host_timing` worker with `QWEN4_PROFILE_PAIR_PREFILL=1` using the measured profile. Run the alternating check immediately. A competing request or a memory fallback that changes the expected arm invalidates the comparison. The timing worker reports the observed reuse state, new command segments and end-of-request Metal allocation in MiB.
+
+```sh
+python3 -Bu tools/coding_suite/bench.py --server-log build/server.log \
+  --paired-stat verifier_reused --out build/cold.csv --candidate-out build/reuse.csv \
+  --compare docs/reference/release-c18dada.csv
+python3 -B tools/coding_suite/host_profile.py build/cold.csv build/reuse.csv
+```
+
+To run the separate [approximate target screen](../../docs/BENCHMARKS.md#screening-the-greedy-target-vocabulary), add `--approx-target-screen` to the regular `--profile fast` adapter invocation at startup. Each target row scores 8,192 selected vocabulary entries with the original weights. Retrieval can omit the best token. Keep this option off for full-vocabulary comparisons. Sampled verification still uses the full head.

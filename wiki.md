@@ -1,10 +1,24 @@
 # Qwen4 A3B on M5 Pro
 
-Technical review for December 11, 2026. The production comparison used `36f0864` with the same production profile as `fe673c3` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. The latest [paired measurements](#december-11-paired-decode-trials) cover the selector and gate/up changes at `c18dada`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+Technical review for December 11, 2026. Tested on a 24 GiB M5 Pro with macOS 26.6.2. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md) · [Target vocabulary](#target-projection-and-verifier-scheduling) · [Host command reuse](#reusing-verifier-commands-across-fresh-prompts)
 
 ## Release assessment
 
-**The updated native worker is live on Pi.** The [release at `c18dada`](docs/reference/release-c18dada.csv) passed **31/36**, including **9/12 held out**, with all 36 answers identical to production. It delivered **178.47 wall tok/s**, 191.41 GPU tok/s and 141.63 passing tok/s. All three fixed prompts passed after deployment. Across two [paired comparisons](#december-11-paired-decode-trials), greedy scoring, caching and the narrow expert path together increased throughput **0.69%**. The [post-trial control](docs/reference/bf16-q3-control.csv) and [repeat](docs/reference/bf16-q3-repeat.csv) reproduced all answers at 157.91 and 164.16 wall tok/s. The earlier DeltaNet peak remains faster than these standalone release runs. The new results support a modest improvement within a session.
+**Pi runs the full-vocabulary worker at `6d6f2b4`.** It uses the original Kitani Q3 experts, matched DFlash2 draft, Metal 4 target and Neural Engine projections. All 36 answers matched the earlier release, with **31/36 passing and 9/12 held out**. The standalone production test delivered **173.06 wall tok/s**. The updated kernels with [reused commands](#reusing-verifier-commands-across-fresh-prompts) reached **187.01** in a separate instrumented session. The earlier 182.41 peak sits between those two measurements. The difference comes mostly from GPU time, which ranged from 42.48 to 45.85 s on the same outputs. Comparing standalone sessions does not isolate the effect of a kernel change.
+
+| Standalone builds, 8,415 tokens | Wall s | GPU s | Wall tok/s | GPU tok/s | Passing tok/s | Held-out tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| [Previous production](docs/reference/release-c18dada.csv) | 47.15 | 43.96 | 178.47 | 191.41 | 141.63 | 174.90 |
+| [Current full vocabulary](docs/reference/release-6d6f2b4.csv) | 48.62 | 45.85 | 173.06 | 183.55 | 137.34 | 165.64 |
+| [Current optional screen](docs/reference/screen-6d6f2b4.csv) | 44.79 | 41.98 | 187.86 | 200.47 | 149.08 | 185.84 |
+
+The **187.86 tok/s** result uses `--approx-target-screen`. Each row selects 8,192 tokens and rescores them using the original Q4 head. The measurements found no missed answers on the suite. A new prompt can still lose its full-vocabulary winner. The screen remains off in Pi. [The controlled experiment](#target-projection-and-verifier-scheduling) measured a 5.57% gain with identical output. The standalone timing difference in the table includes changes between sessions.
+
+The live release reproduced the previous **637-token** interval-merging answer after a fresh **23,559-token** prompt. Prefill ran at 950.99 tok/s and decode at 140.68 tok/s. The Neural Engine projected 23,552 Engram and 2,840 draft-context rows. All three fixed-prompt Pi checks passed.
+
+## Earlier release comparisons
+
+The [release at `c18dada`](docs/reference/release-c18dada.csv) passed **31/36**, including **9/12 held out**, with all 36 answers identical to production. It delivered **178.47 wall tok/s**, 191.41 GPU tok/s and 141.63 passing tok/s. All three fixed prompts passed after deployment. Across two [paired comparisons](#december-11-paired-decode-trials), greedy scoring, caching and the narrow expert path together increased throughput **0.69%**. The [post-trial control](docs/reference/bf16-q3-control.csv) and [repeat](docs/reference/bf16-q3-repeat.csv) reproduced all answers at 157.91 and 164.16 wall tok/s. The earlier DeltaNet peak remains faster than these standalone release runs. The new results support a modest improvement within a session.
 
 **Pi keeps the original Kitani weights.** [The 40-layer BF16 conversion and refit](#full-bf16-expert-conversion-and-draft-refit) scored 28/36 at 180.08 wall tok/s, below the release score. The opt-in [single-block stop](#throughput-review-and-next-experiments) passed **32/36** with the original prompts. The default stayed at **31/36**. Both passed **9/12** held out. Two instrumented runs reached **178.93 and 176.11 wall tok/s** with identical replies. [Host time and memory comparison](#accounting-for-time-outside-the-gpu) · [BF16 conversion](#direct-bf16-weights-and-a-protected-precision-floor) · [Q2 kernels and causal drafting](#paired-q2-and-causal-drafting)
 
@@ -22,11 +36,11 @@ The reference release at `17758c6` delivered **180.12 decode tok/s** and **142.9
 | GPU decode tok/s | 193.20 | 195.92 | 191.85 | 193.18 | 179.88 | 191.03 | 194.76 |
 | Held-out wall decode tok/s | 180.34 | 179.17 | 174.44 | 175.27 | 167.09 | 174.35 | 178.70 |
 
-**The fastest full run is still the earlier DeltaNet build.** The `8f0e319` run was 1.00% below that peak. GPU execution was about 0.35 seconds shorter, but time outside measured GPU execution grew by about 0.81 seconds. The experimental draft reached 180.95 tok/s and needed more verification work than the regular draft. These are separate sessions. The timing variation between the two `aafb392` runs was larger than the gap to the peak. The [paired comparison](docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding) isolates the effect of draft command reuse, which improved wall throughput by 0.57%.
+**DeltaNet led this earlier comparison.** The `8f0e319` run was 1.00% below that peak. GPU execution was about 0.35 seconds shorter, but time outside measured GPU execution grew by about 0.81 seconds. The experimental draft reached 180.95 tok/s and needed more verification work than the regular draft. These are separate sessions. The timing variation between the two `aafb392` runs was larger than the gap to the peak. The [paired comparison](docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding) isolates the effect of draft command reuse, which improved wall throughput by 0.57%.
 
 The reference run took 0.58 seconds longer than the earlier peak, with 1.19 extra seconds outside measured GPU work. That interval includes CPU execution and waiting. Comparing separate sessions cannot isolate the effect of scheduling or memory pressure. The paired comparisons alternate request order and keep weights, prompts and output settings fixed. [Earlier run](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands)
 
-**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 19.10 seconds sooner than the latest release. GPU work alone exceeded that budget by 15.91 seconds. Reducing host overhead alone cannot close the gap.
+**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 20.57 seconds sooner than the latest full-vocabulary standalone run. GPU work alone exceeded that budget by 17.80 seconds. At the 37.77-second target cost in the warm diagnostic run, even free drafting, rollback and host work would yield only about 223 tok/s at the observed acceptance rate. Reducing host overhead alone cannot close the gap.
 
 In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds across 1,973 verifier cycles. At that target cost, free drafting and rollback would still require at least 5.92 output tokens per cycle, up from 4.27. The 425 fully accepted eight-row cycles in that trace averaged 270.1 tok/s, 2.95 ms per cycle over budget. [Cost by verifier width](docs/BENCHMARKS.md#cost-of-fully-accepted-verifier-cycles)
 
@@ -48,6 +62,31 @@ The first paired run with an approximate target vocabulary reached **186.12 wall
 **Where the gain stops.** Screening saved 2.52 s of wall time on the same answers. Producing 8,415 tokens at 300 tok/s requires 28.05 s. Even the screened run still needs to save 17.16 s. The original target and fitted draft remain matched. The earlier BF16 conversion fell below the quality gate, so no lower-precision expert is enabled.
 
 **Attention and state.** [Parallel QSA](docs/reference/qsa-parallel.csv) schedules the existing normalization and rotary embedding math across rows, and stages cache updates before writing the four-slot ring. The median isolated time fell 49.74% over widths two to eight. [Direct mixer output](docs/HC_DIRECT.md) avoids up to 40 layout conversions and five separate draft tap writes per forward pass. Verifier command reuse keeps the same buffer addresses on eligible fresh prefills while resetting sequence state. These changes were absent from the paired vocabulary test above.
+
+## Reusing verifier commands across fresh prompts
+
+The full-vocabulary run used the [parallel attention schedule](docs/reference/qsa-parallel.csv) and [direct mixer output with packed normalization](docs/HC_DIRECT.md) in both arms. The only switch in this run was whether to retain verifier commands. The order alternated by task on one diagnostic worker. **All 36 replies matched the release in both arms.** Retaining commands improved pooled decode speed **1.21%**. The 95% task bootstrap interval was +0.02% to +2.40%. Nineteen tasks got faster.
+
+| Original Q3 and full vocabulary | Cold commands | Reuse |
+|---|---:|---:|
+| [Control](docs/reference/verifier-cold.csv) and [trial](docs/reference/verifier-reuse.csv) | 31/36 | 31/36 |
+| Held out | 9/12 | 9/12 |
+| Fresh prompt tokens | 2,677 | 2,677 |
+| Prefill time from reported rates | 7.08 s | 5.14 s |
+| Recorded verifier command segments | 2,055 | 449 |
+| Time obtaining command slots | 471.19 ms | 121.36 ms |
+| Measured GPU time | 42.40 s | 42.48 s |
+| Wall time outside GPU | 3.15 s | 2.52 s |
+| Wall decode time | 45.54 s | 45.00 s |
+| Wall tok/s | 184.77 | 187.01 |
+| Passing tok/s | 146.63 | 148.41 |
+| Largest Metal allocation reading at request end | 17,115.06 MiB | 17,119.39 MiB |
+
+The verifier recorded no new segments on 18 of the 36 warm requests. Others encountered new widths, state banks or attention layouts. Both arms ran 1,973 cycles and accepted 6,477 of 8,187 proposed tokens. That is 79.11% when weighted by proposal count. A mean of task percentages gives each prompt equal weight. Reduced slot time accounts for about 350 ms of the 630 ms difference outside the GPU. Selector time fell by 91 ms without a selector change. Those timings do not isolate the cause of the entire session-to-session drift. Measuring allocations at request end also misses prefill peaks.
+
+Reuse keeps GPU addresses stable, invalidates prefix and copy checkpoints, clears both recurrent banks and resets convolution, raw-key history, draft KV, pending projections and token counters. Attention cache entries beyond the valid length remain inaccessible. The draft plan is rebuilt. A parked sequence, sampled path, invalid state, explicit reset or insufficient Metal headroom takes the cold path. The budget reserves the configured prefill workspace and 32 MiB for rounding and command storage. The real-checkpoint test compared a different, shorter prompt against an explicit reset and matched logits, ANE row counts, selected tokens and acceptance after rollback and prefix replay.
+
+At `a62b764`, the timing worker ran with `QWEN4_HC_DIRECT=1`, `QWEN4_HC_NORM=1` and `QWEN4_PROFILE_PAIR_PREFILL=1`. Production `6d6f2b4` emits packed inputs directly. It shares draft score scratch with the attention index because the stages run sequentially. At the configured 262,144-token capacity the shared buffer saves 2 MiB of verifier scratch against the 1.27 MiB of additional resident normalization factors. The loader counts the factors before admitting a checkpoint, and only packs them when the shared scratch covers their size. This concerns steady-state decode. Retaining commands through a new prefill can increase transient usage.
 
 ## Full BF16 expert conversion and draft refit
 

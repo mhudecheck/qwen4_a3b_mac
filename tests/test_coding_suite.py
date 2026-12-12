@@ -114,10 +114,26 @@ class CodingSuiteTests(unittest.TestCase):
 
             with (patch.object(bench, "complete", complete), patch.object(bench, "check", return_value=True),
                   patch.object(bench, "CHECK_JS", log), patch.object(sys, "version_info", (3, 11))):
-                for stat in ("pair_trial", "chain_enabled"):
+                for stat in ("pair_trial", "chain_enabled", "verifier_reused"):
                     with self.assertRaisesRegex(ValueError, "out-of-order"):
                         bench.capture(8080, log, root / (stat + "-a"), paired_stat=stat,
                                       candidate_out=root / (stat + "-b"))
+
+    def test_verifier_trials_keep_the_release_outputs(self):
+        reference = bench.load(ROOT / "docs/reference/release-c18dada.csv")
+        records = {}
+        for name in ("target-head-full", "target-head-screened", "verifier-cold", "verifier-reuse",
+                     "release-6d6f2b4", "screen-6d6f2b4"):
+            rows = bench.load(ROOT / f"docs/reference/{name}.csv")
+            with patch("builtins.print"):
+                bench.compare(rows, reference)
+            if name.startswith("verifier-"):
+                totals = host_profile.aggregate(rows)
+                self.assertEqual((totals["cycles"], totals["accepted"], totals["proposed"]), (1973, 6477, 8187))
+                self.assertEqual({r["verifier_reused"] for r in rows.values()},
+                                 {"1" if name == "verifier-reuse" else "0"})
+                records[name] = sum(int(r["slot_builds"]) for r in rows.values())
+        self.assertLess(records["verifier-reuse"], records["verifier-cold"])
 
     def test_recorded_pair_parity(self):
         reference = bench.load(ROOT / "docs/reference/precision-production.csv")
