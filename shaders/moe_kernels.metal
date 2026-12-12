@@ -2094,6 +2094,69 @@ kernel void moe_dedup_plan_kernel(constant MoEParams& p [[buffer(0)]],
     }
 }
 
+// The biased half values decode to 0..3 exactly. Keep scale, bias and all
+// products in FP32 so this matches moe_q2_decode_word for every packed word.
+inline float4x4 moe_q2_gate_decode_word(uint packed, half2 meta) {
+    float4x4 w;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 2u; ++j) {
+        const uint p = packed >> (8u * j);
+        const half2 v0 = as_type<half2>((p & 0x00030003u) | 0x64006400u) - half2(1024.0h);
+        const half2 v1 = as_type<half2>((p & 0x000c000cu) | 0x5c005c00u) - half2(256.0h);
+        const half2 v2 = as_type<half2>((p & 0x00300030u) | 0x54005400u) - half2(64.0h);
+        const half2 v3 = as_type<half2>((p & 0x00c000c0u) | 0x4c004c00u) - half2(16.0h);
+        w[j] = fma(float4(v0.x, v1.x, v2.x, v3.x), float4(meta.x), float4(meta.y));
+        w[j + 2u] = fma(float4(v0.y, v1.y, v2.y, v3.y), float4(meta.x), float4(meta.y));
+    }
+    return w;
+}
+
+// Interleaved Q2 gate/up for H=2048, I=512 and top_k=8. Keep the general
+// kernel's 16-element words, dot tree and SIMD reduction order. Each active
+// lane writes one token, even when the slots differ across the same expert.
+template <uint Cnt>
+inline void moe_q2_gu_native(device const float4* x, device const uchar* base,
+                             device half* out, uint mask, device const int* slots,
+                             uint col0, uint lane) {
+    uint tokens[Cnt];
+    uint token = 0, slot = 0;
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < Cnt; ++m) {
+        const uint row = ctz(mask);
+        tokens[m] = row;
+        if (lane == m) { token = row; slot = uint(slots[row]); }
+        mask &= mask - 1u;
+    }
+    constexpr uint row_bytes = 640u;
+    #pragma clang loop unroll(disable)
+    for (uint col = col0; col < col0 + 2u; ++col) {
+        auto g = base + col * (2u * row_bytes);
+        auto u = g + row_bytes;
+        auto gm = reinterpret_cast<device const half2*>(g + 512u);
+        auto um = reinterpret_cast<device const half2*>(u + 512u);
+        float2 gu[Cnt] = {};
+        #pragma clang loop unroll(disable)
+        for (uint i = lane; i < 128u; i += 32u) {
+            const auto gw = moe_q2_gate_decode_word(reinterpret_cast<device const uint*>(g)[i], gm[i >> 2]);
+            const auto uw = moe_q2_gate_decode_word(reinterpret_cast<device const uint*>(u)[i], um[i >> 2]);
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < Cnt; ++m) {
+                const AlignedFloatIn row{x + tokens[m] * 512u};
+                gu[m] += float2(moe_q2_word_dot(row, 4u * i, gw), moe_q2_word_dot(row, 4u * i, uw));
+            }
+        }
+        float2 value = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < Cnt; ++m) {
+            const float2 v = simd_sum(gu[m]);
+            if (lane == m) value = v;
+        }
+        if (lane < Cnt && slot < 8u) {
+            out[(token * 9u + slot) * 512u + col] = half(moe_swiglu(value.x, value.y));
+        }
+    }
+}
+
 // Part C (P4): Unique-Expert Deduplicated Batched M=1..8 MoE Gate+Up+SwiGLU Kernel.
 //   group.y == 0:    Shared expert (Q4_G64), reads shared_gate/up/gate_proj ONCE across all M tokens.
 //   group.y == 1..U: Unique routed expert e = unique_expert_ids[group.y - 1] (Q4_G128), reads weights ONCE
@@ -2115,7 +2178,7 @@ kernel void moe_dedup_plan_kernel(constant MoEParams& p [[buffer(0)]],
 //  11: device float* shared_weight_out            ([M], FP32)
 // Grid: {ceil_div(max(I, shared_I), 2 * simd_count), U + 1} (indirect) or {..., top_k * M + 1} (fixed)
 // Threadgroup: {256} (8 SIMDs/TG -> grid.x = 32 for I=512, matches default indirect_dispatch_args[0]) or {128}
-template <bool Q2>
+template <bool Q2, bool NativeQ2 = false>
 kernel void moe_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
                                         device const float* hidden [[buffer(1)]],
                                         device const uint* unique_count [[buffer(2)]],
@@ -2143,6 +2206,10 @@ kernel void moe_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
     const uint col0 = 2u * (group.x * simd_count + sg);
     const uint col1 = col0 + 1u;
 
+    if constexpr (NativeQ2) {
+        if (p.hidden_size != 2048u || p.intermediate_size != 512u || p.shared_intermediate_size != 512u ||
+            p.top_k != 8u || !(p.reserved & moe_flag_interleaved_gate_up) || col0 >= 512u) return;
+    }
     if (is_shared) {
         switch (p.rows) {
             case 1u: moe_gu_shared_batch<1>(p, hidden, shared_gate_q4_g64, shared_up_q4_g64, shared_gate_proj_q4_g64,
@@ -2169,6 +2236,23 @@ kernel void moe_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
     const uint expert = unique_expert_ids[u];
     const uint mask = unique_token_mask[u] & ((1u << p.rows) - 1u);
     if (expert >= p.num_experts || mask == 0u) return;
+
+    if constexpr (NativeQ2) {
+        auto x = reinterpret_cast<device const float4*>(hidden);
+        auto base = experts_gate_up + ulong(expert) * 1024ul * 640ul;
+        auto slots = unique_slot_map + u * p.rows;
+        switch (popcount(mask)) {
+            case 1u: moe_q2_gu_native<1>(x, base, inter_out, mask, slots, col0, lane); break;
+            case 2u: moe_q2_gu_native<2>(x, base, inter_out, mask, slots, col0, lane); break;
+            case 3u: moe_q2_gu_native<3>(x, base, inter_out, mask, slots, col0, lane); break;
+            case 4u: moe_q2_gu_native<4>(x, base, inter_out, mask, slots, col0, lane); break;
+            case 5u: moe_q2_gu_native<5>(x, base, inter_out, mask, slots, col0, lane); break;
+            case 6u: moe_q2_gu_native<6>(x, base, inter_out, mask, slots, col0, lane); break;
+            case 7u: moe_q2_gu_native<7>(x, base, inter_out, mask, slots, col0, lane); break;
+            case 8u: moe_q2_gu_native<8>(x, base, inter_out, mask, slots, col0, lane); break;
+        }
+        return;
+    }
 
     uint toks[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     int slots_m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -2213,6 +2297,12 @@ kernel void moe_gate_up_dedup<false>(constant MoEParams&, device const float*,
     device half*, device float*, uint2, uint, uint, uint);
 template [[host_name("moe_q2_gate_up_dedup_kernel")]]
 kernel void moe_gate_up_dedup<true>(constant MoEParams&, device const float*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device half*, device float*, uint2, uint, uint, uint);
+
+template [[host_name("moe_q2_gate_up_native_kernel")]]
+kernel void moe_gate_up_dedup<true, true>(constant MoEParams&, device const float*,
     device const uint*, device const uint*, device const uint*, device const int*,
     device const uchar*, device const uchar*, device const uchar*, device const uchar*,
     device half*, device float*, uint2, uint, uint, uint);

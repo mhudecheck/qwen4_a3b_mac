@@ -166,9 +166,10 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
     static_assert(H == 2048u && I == 512u && SI == 512u && TopK == 8u);
     // Each native SIMD owns two adjacent columns of interleaved gate/up weights.
     static_assert(max_spec_m == 8u);
-    const bool native = w.q3 && interleaved_gate_up && M >= 2u && M <= max_spec_m;
-    const auto& gu_pipe = w.q2 ? pipes.get<moe_q2_gu_dedup>()
-                                 : native ? pipes.get<moe_q3_gu_native>()
+    const bool native = interleaved_gate_up && M >= 2u && M <= max_spec_m;
+    const auto& gu_pipe = w.q2 && native ? pipes.get<moe_q2_gu_native>()
+                                 : w.q2 ? pipes.get<moe_q2_gu_dedup>()
+                                 : w.q3 && native ? pipes.get<moe_q3_gu_native>()
                                  : w.q3 ? pipes.get<moe_q3_gu_dedup>() : pipes.get<moe_q4_gu_dedup>();
     launch(rt, gu_pipe, mp_gu,
            {ceil_div(std::max(I, SI), 16u), TopK * M + 1}, tg256, groups,

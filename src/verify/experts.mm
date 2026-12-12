@@ -529,12 +529,24 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const auto paired = mem.elements((max_spec_m + 1) * SH);
         constexpr auto sums_per_row = TopK * (I / 64u);
         const auto sums = mem.elements((max_spec_m + 1u) * sums_per_row);
+        constexpr auto gate_elements = max_spec_m * (TopK + 1) * I;
+        const auto control = mem.elements<Half>(gate_elements), control_shared = mem.elements(max_spec_m);
+        const auto check_gate = [&] {
+            check.require(std::memcmp(mapped<const Half>(rt, control), mapped<const Half>(rt, inter),
+                                      gate_elements * sizeof(Half)) == 0, "native Q2 gate/up changed output bytes");
+            check.require(std::memcmp(mapped<const float>(rt, control_shared), mapped<const float>(rt, shared),
+                                      max_spec_m * sizeof(float)) == 0, "native Q2 shared gate changed");
+        };
         const auto project = [&](MoEParams mp) {
             std::copy(initial.begin(), initial.end(), mapped<float>(rt, paired));
             std::fill_n(mapped<float>(rt, paired) + max_spec_m * SH, SH, -123.f);
             std::fill_n(mapped<float>(rt, sums), (max_spec_m + 1) * sums_per_row, -123.f);
             mp.reserved = moe_flag_interleaved_gate_up;
+            for (auto buf : {inter, control}) std::fill_n(mapped<Half>(rt, buf), gate_elements, Half(-123.f));
+            for (auto buf : {shared, control_shared}) std::fill_n(mapped<float>(rt, buf), max_spec_m, -123.f);
             launch(rt, pipes.get<moe_q2_gu_dedup>(), mp, {I / 16u, TopK * mp.rows + 1u}, tg256, groups,
+                   {x, count, unique, masks, slots, gu.buffer, sg.buffer, su.buffer, sw.buffer, control, control_shared});
+            launch(rt, pipes.get<moe_q2_gu_native>(), mp, {I / 16u + 1u, TopK * mp.rows + 1u}, tg256, groups,
                    {x, count, unique, masks, slots, gu.buffer, sg.buffer, su.buffer, sw.buffer, inter, shared});
             mp.reserved = moe_flag_fuse_hc_inject;
             launch(rt, pipes.get<moe_q2_dr_dedup>(), mp, {H / 4u}, Grid{64}, groups,
@@ -546,13 +558,13 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         };
         for (std::uint32_t rows = 1; rows <= max_spec_m; ++rows) {
             std::copy(initial.begin(), initial.end(), mapped<float>(rt, output));
-            std::fill_n(mapped<Half>(rt, inter), rows * (TopK + 1) * I, Half(-123.f));
             const MoEParams mp{rows, H, experts, TopK, I, SI, 1u, 0u};
             Batch batch(rt, "Q2_G64 deduplicated gate, shared expert and down");
             launch(rt, pipes.get<moe_dedup_plan>(), mp, {1}, tg256, groups,
                    {logits, ids, probs, count, unique, masks, slots, indirect});
             project(mp);
             (void)batch.finish();
+            check_gate();
             check.require(std::equal(selected.begin(), selected.begin() + rows * TopK, mapped<const std::int32_t>(rt, ids)),
                           "Q2 deduplicated route mismatch");
             check.compare(std::span(result).first(rows * SH), mapped<const float>(rt, output));
@@ -577,11 +589,11 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const auto activations = std::span(mapped<Half>(rt, inter), max_spec_m * (TopK + 1) * I);
         const auto run = [&](std::uint32_t n) {
             *mapped<std::uint32_t>(rt, count) = n;
-            std::fill(activations.begin(), activations.end(), Half(-123.f));
             std::copy(initial.begin(), initial.end(), mapped<float>(rt, output));
             Batch batch(rt, "Q2_G64 invalid routes");
             project(mp);
             (void)batch.finish();
+            check_gate();
         };
         run(0);
         const std::vector<Half> guard(activations.begin(), activations.end());
@@ -739,6 +751,17 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const auto zero_shared = mem.elements(max_spec_m, true);
         constexpr auto sums_per_row = TopK * (I / 64u);
         const auto sums = mem.elements((max_spec_m + 1u) * sums_per_row);
+        // Time gate/up on exactly the same expert sets as the paired down sweep.
+        BufferSlice gate, gate_input, shared_gate, shared_up, shared_proj, gate_output, gate_coeff;
+        if (timing) {
+            gate = affine_q2(mem, fixture_rng, experts * 2u * I, H, 0x1p-8f).buffer;
+            gate_input = upload(mem, floats(fixture_rng, max_spec_m * H, 0.5f));
+            shared_gate = affine_q4(mem, fixture_rng, SI, H, 64, 0x1p-11f).buffer;
+            shared_up = affine_q4(mem, fixture_rng, SI, H, 64, 0x1p-11f).buffer;
+            shared_proj = affine_q4(mem, fixture_rng, 1u, H, 64, 0x1p-11f).buffer;
+            gate_output = mem.elements<Half>(max_spec_m * (TopK + 1u) * I);
+            gate_coeff = mem.elements(max_spec_m);
+        }
         for (std::uint32_t rows = 2u; rows <= max_spec_m; ++rows) {
             for (const bool missing : {false, true}) {
                 std::vector<std::int32_t> ids(rows * TopK, -1);
@@ -824,6 +847,27 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 }
                 if (timing && !missing) {
                     constexpr unsigned loops = 16, repeats = 9, warmup = 3;
+                    std::array<std::array<double, repeats>, 2> gate_times{};
+                    auto gate_params = mp;
+                    gate_params.reserved = moe_flag_interleaved_gate_up;
+                    for (unsigned pass = 0; pass < repeats + warmup; ++pass) {
+                        for (unsigned order = 0; order < 2; ++order) {
+                            const auto mode = (pass + order) % 2;
+                            const auto& pipe = mode ? pipes.get<moe_q2_gu_native>() : pipes.get<moe_q2_gu_dedup>();
+                            Batch run(rt, "Q2 matched routed gate/up");
+                            for (unsigned rep = 0; rep < loops; ++rep)
+                                launch(rt, pipe, gate_params, {I / 16u, TopK * rows + 1u}, tg256, groups,
+                                       {gate_input, count, experts_buf, masks_buf, slots_buf, gate, shared_gate,
+                                        shared_up, shared_proj, gate_output, gate_coeff});
+                            const auto elapsed = run.finish().gpu_ms;
+                            if (!elapsed) throw std::runtime_error("missing Metal timestamp");
+                            if (pass >= warmup) gate_times[mode][pass - warmup] = *elapsed * 1000.0 / loops;
+                        }
+                    }
+                    for (auto& t : gate_times) std::ranges::sort(t);
+                    std::cerr << "moe_gate M=" << rows << " unique=" << unique.size()
+                              << " q2_generic_us=" << gate_times[0][repeats / 2]
+                              << " q2_native_us=" << gate_times[1][repeats / 2] << '\n';
                     std::array<std::array<double, repeats>, 3> timings{};
                     for (unsigned pass = 0; pass < repeats + warmup; ++pass) {
                         for (unsigned order = 0; order < 3; ++order) {

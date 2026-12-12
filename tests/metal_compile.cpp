@@ -143,6 +143,7 @@ kernel void helpers(device float* out [[buffer(0)]], uint i [[thread_position_in
     opts.source_dir = moe.dir;
     opts.project_include_dir = "include";
     rt.compile_shaders(std::array{"moe_q2_gate_up_dedup_kernel"sv, "moe_q2_down_dedup_kernel"sv,
+                                  "moe_q2_gate_up_native_kernel"sv, "moe_q2_down_paired_kernel"sv,
                                   "moe_q4_gate_up_dedup_kernel"sv, "moe_q4_down_dedup_kernel"sv,
                                   "moe_q3_down_paired_kernel"sv, "moe_fwht512_inter_kernel"sv}, opts);
 }
