@@ -1,26 +1,26 @@
 # Qwen4 A3B on M5 Pro
 
-Technical review for December 11, 2026. The current native Pi release is `fe673c3` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+Technical review for December 11, 2026. The latest native Pi check used `8f0e319` with the same production profile as `fe673c3` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Release assessment
 
-**Keep the native Kitani profile for Pi.** The [strict release](docs/reference/strict-fe673c3.csv) reached **175.64 wall tok/s**, **191.03 GPU tok/s** and **139.38 passing tok/s**. It matched all 36 previous replies and passed **31/36**, including **9/12** held out. SQLite accounts for four of the five failures. Metal runs the main model and draft. The Neural Engine handles Engram and draft-context projections.
+**Keep the native Kitani profile for Pi.** The [latest regular worker](docs/reference/draft-distill-control.csv) reached **180.59 wall tok/s**, **194.76 GPU tok/s** and **143.31 passing tok/s**. The [earlier strict run](docs/reference/strict-fe673c3.csv) reached 175.64 wall tok/s with the same profile. The latest run matched all 36 previous replies and passed **31/36**, including **9/12** held out. SQLite accounts for four of the five failures. Metal runs the main model and draft. The Neural Engine handles Engram and draft-context projections.
 
 The reference release at `17758c6` delivered **180.12 decode tok/s** and **142.94 passing tok/s** on 36 fresh coding tasks. It passed 31, including nine of the 12 held-out tasks. All replies matched the earlier **182.41 tok/s** DeltaNet run, which remains the highest recorded rate on this suite. The parallel mixer improved wall throughput by 1.70% in its paired comparison. The routed expert kernel added 0.99% in two further paired rounds. [Mixer comparison](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Expert comparison](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Per-task timings and reply hashes](docs/reference/experts-17758c6.csv)
 
-| Same 8,415 generated tokens | Earlier DeltaNet peak | Reference `17758c6` | Audit `9b6ad69` | Experts `717ed57` | Draft replay `aafb392`, first | Strict `fe673c3` |
-|---|---:|---:|---:|---:|---:|---:|
-| Wall decode time | 46.13 s | 46.72 s | 47.78 s | 46.99 s | 49.90 s | 47.91 s |
-| Measured GPU time | 43.56 s | 42.95 s | 43.86 s | 43.56 s | 46.78 s | 44.05 s |
-| Wall time outside measured GPU work | 2.58 s | 3.77 s | 3.92 s | 3.43 s | 3.12 s | 3.86 s |
-| GPU decode tok/s | 193.20 | 195.92 | 191.85 | 193.18 | 179.88 | 191.03 |
-| Held-out wall decode tok/s | 180.34 | 179.17 | 174.44 | 175.27 | 167.09 | 174.35 |
+| Same 8,415 generated tokens | Earlier DeltaNet peak | Reference `17758c6` | Audit `9b6ad69` | Experts `717ed57` | Draft replay `aafb392`, first | Strict `fe673c3` | Regular draft `8f0e319` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Wall decode time | 46.13 s | 46.72 s | 47.78 s | 46.99 s | 49.90 s | 47.91 s | 46.60 s |
+| Measured GPU time | 43.56 s | 42.95 s | 43.86 s | 43.56 s | 46.78 s | 44.05 s | 43.21 s |
+| Wall time outside measured GPU work | 2.58 s | 3.77 s | 3.92 s | 3.43 s | 3.12 s | 3.86 s | 3.39 s |
+| GPU decode tok/s | 193.20 | 195.92 | 191.85 | 193.18 | 179.88 | 191.03 | 194.76 |
+| Held-out wall decode tok/s | 180.34 | 179.17 | 174.44 | 175.27 | 167.09 | 174.35 | 178.70 |
 
-**The fastest full run is still the earlier DeltaNet build.** The current run was 3.71% below that peak. Of the 1.78 extra seconds of wall time, about 0.49 seconds were on the GPU and 1.28 seconds were outside measured GPU execution. These are separate sessions. The timing variation between the two `aafb392` runs was larger than the gap to the peak. The [paired comparison](docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding) isolates the effect of draft command reuse, which improved wall throughput by 0.57%.
+**The fastest full run is still the earlier DeltaNet build.** The current run was 1.00% below that peak. GPU execution was about 0.35 seconds shorter, but time outside measured GPU execution grew by about 0.81 seconds. The experimental draft reached 180.95 tok/s and needed more verification work than the regular draft. These are separate sessions. The timing variation between the two `aafb392` runs was larger than the gap to the peak. The [paired comparison](docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding) isolates the effect of draft command reuse, which improved wall throughput by 0.57%.
 
 The reference run took 0.58 seconds longer than the earlier peak, with 1.19 extra seconds outside measured GPU work. That interval includes CPU execution and waiting. Comparing separate sessions cannot isolate the effect of scheduling or memory pressure. The paired comparisons alternate request order and keep weights, prompts and output settings fixed. [Earlier run](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands)
 
-**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 19.86 seconds sooner than the current release run. GPU work alone exceeded that budget by 16.00 seconds. Reducing host overhead alone cannot close the gap.
+**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 18.55 seconds sooner than the latest regular run. GPU work alone exceeded that budget by 15.16 seconds. Reducing host overhead alone cannot close the gap.
 
 In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds across 1,973 verifier cycles. At that target cost, free drafting and rollback would still require at least 5.92 output tokens per cycle, up from 4.27. The 425 fully accepted eight-row cycles in that trace averaged 270.1 tok/s, 2.95 ms per cycle over budget. [Cost by verifier width](docs/BENCHMARKS.md#cost-of-fully-accepted-verifier-cycles)
 
@@ -232,6 +232,21 @@ The [two projection experiments](docs/BENCHMARKS.md#selective-fast-math-and-fp32
 The [new compilation API](include/qwen4/metal4_runtime.hpp) allows individual kernels in a shared Metal file to use fast math. The trial left ranking and recurrent state updates precise. It saved less than 0.1 ms on the average eight-row verifier call while adding 96 verifier cycles across the suite.
 
 In QSA, retaining FP32 bias and weight reconstruction reduced the [maximum projection error](docs/reference/qsa-matrix-precision.csv) by about 31 times. The order of accumulation still changed. The eight-row verifier took 0.46 ms less, but two replies ran to the cap. Only 23 answers passed. Passing throughput fell from 137.72 to 82.55 tok/s. Future projection changes should compare the first differing token and the cost of producing a working answer alongside the kernel latency.
+
+## Draft training and the cost of a second choice
+
+**The new fit changes which tokens the draft proposes without improving coding throughput reliably.** The [offline collector and training tools](tools/draft_distill/README.md) adapt the hidden projection, both token codebooks and the last MLP down projection. All parameters merge into the existing file layout. Only the separate collector build can record features. It checks the full prepared token sequence, seed and length limit. The regular worker returned to service at an idle boundary and passed all three direct Pi checks.
+
+The [training and validation results](docs/BENCHMARKS.md#joint-dflash2-selector-and-final-layer-fit) explain why the model stayed unchanged. The new training set used 64 prompts, and validation used 16 more. They cover programming and general writing separately from the coding benchmark. On fixed validation prefixes, the fit reduced conditional KL from 0.728 to 0.654 and gained four accepted tokens in 705 cycles. This replay cannot reproduce changes in future candidate lists and contexts.
+
+| Fresh 36-task run | Wall tok/s | GPU tok/s | Passing tok/s | Cycles | Checks | Held out |
+|---|---:|---:|---:|---:|---:|---:|
+| [Regular draft](docs/reference/draft-distill-control.csv) | 180.59 | 194.76 | 143.31 | 1,973 | 31/36 | 9/12 |
+| [Joint fit](docs/reference/draft-distill-trial.csv) | 180.95 | 193.58 | 143.60 | 1,991 | 31/36 | 9/12 |
+
+Both runs produced identical answers. Wall time fell by 91 ms across all 36 tasks, while GPU work increased by 263 ms. The 95% paired task interval for throughput change spans −1.10% to +1.61%. Only seven tasks needed fewer verification cycles. The next fit should account for the cost of every proposed row and evaluate fresh completions before deployment.
+
+The [second-choice replay](docs/BENCHMARKS.md#two-choices-at-a-confidence-cut) found another constraint. A tight top-two split triggered 58 times on the 705 validation cycles, but only 26 of those prefixes were correct up to the proposed fork. Eleven second choices matched the teacher. A branch implementation must also pay for the other 47 attempts and preserve causal state across both continuations. These counts measure opportunities, with no measured speedup yet.
 
 ## Remaining work
 

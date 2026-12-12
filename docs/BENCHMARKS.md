@@ -1697,3 +1697,54 @@ The parked run used the earlier engine at `e152353` with client traffic between 
 python3 -B tools/coding_suite/bench.py --csv docs/reference/audit-9b6ad69.csv --compare docs/reference/experts-17758c6.csv
 python3 -B tools/coding_suite/bench.py --csv docs/reference/parked-e152353.csv --compare docs/reference/experts-17758c6.csv
 ```
+
+### Joint DFlash2 selector and final layer fit
+
+**Keep the existing fitted draft.** The new fit reduced validation loss, but it needed 18 extra verification cycles on fresh coding tasks. The observed 0.20% wall throughput difference is too small to establish a benefit.
+
+The [offline tools and recipe](../tools/draft_distill/README.md) at `8f0e319` collect teacher states from the native Metal engine and fit all three selector tensors together with a rank-eight update to the fifth MLP down projection. The input factors tie 64 adjacent columns so the packer can merge the update into Q4 group biases. The inference path, target weights, shortlist, screen payload, Neural Engine packages and number of proposals are unchanged. No training callbacks are compiled into the standard worker.
+
+#### Training and validation
+
+The new [80 prompts](../tools/draft_distill/prompts.tsv) cover Python, JavaScript, SQLite and general writing. Each group supplied 16 fitting prompts and four validation prompts. Neither partition uses the 36 coding benchmark tasks. Both variants start from the [earlier fitted draft](#fitting-q4-group-biases-across-the-five-draft-layers), so the experiment measures the incremental effect of this new fit. Thirteen responses hit the 288-token collection limit. No answer quality filter was applied.
+
+The target teacher uses the captured final hidden state and the exact packed Kitani language head. Its conditional distribution covers the 16 draft candidates and the target's top token if missing. The reconstructed winner matched the native full-vocabulary argmax on 11,670 causal rows. The loss is the mean KL divergence from this restricted teacher to the student, in nats. It cannot estimate the probability mass outside that set. Training used 9,131 rows and validation used 2,539. Predictions in replay always select from the original 16, following the draft's previous guess even if wrong. All 3,574 baseline cycles matched both the native proposal lengths and accepted lengths.
+
+| Validation, 705 recorded cycles | KL at unit temperature | Accepted | Proposed | Emitted per cycle |
+|---|---:|---:|---:|---:|
+| Starting draft | 0.727934 | 1,954 | 2,629 | 3.7716 |
+| Epoch 1 | 0.653885 | 1,958 | 2,621 | 3.7773 |
+| Epoch 2 | 0.623408 | 1,950 | 2,621 | 3.7660 |
+| Epoch 3 | 0.626851 | 1,938 | 2,623 | 3.7489 |
+| Epoch 4 | 0.638410 | 1,917 | 2,605 | 3.7191 |
+| Sharpened teacher at 0.7, epoch 1 | 0.657600 | 1,958 | 2,630 | 3.7773 |
+| Sharpened teacher at 0.7, epoch 2 | 0.626195 | 1,950 | 2,624 | 3.7660 |
+| Sharpened teacher at 0.7, epoch 3 | 0.630478 | 1,942 | 2,634 | 3.7546 |
+| Sharpened teacher at 0.7, epoch 4 | 0.644436 | 1,917 | 2,623 | 3.7191 |
+
+The two first epochs tied on accepted tokens. The unit-temperature fit needed nine fewer proposals and had lower loss. We selected it before measuring fresh coding requests. It changed 2,355 predecessor rows, 16,627 successor rows, the hidden projection and 191,135 group biases. Refitting and repacking from the same records produced byte-identical draft and screen files with Python 3.12 and NumPy 2.5.3.
+
+#### Fresh coding results
+
+One control run followed by one candidate run on the same 24 GiB M5 Pro with separate native worker launches. Both used the [Pi coding flags](../tools/coding_suite/README.md#measure-the-running-profile) with seven proposals, threshold 0.45 and both Neural Engine packages. Each processed 2,677 new prompt tokens and decoded 8,415 tokens. Decode rates exclude prefill. All 36 reply digests, token counts, finish reasons and executable verdicts matched the [strict release](reference/strict-fe673c3.csv).
+
+| Native worker | Checks | Held out | Wall s | GPU s | Wall tok/s | GPU tok/s | Passing tok/s | Held-out wall tok/s | Cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Existing draft](reference/draft-distill-control.csv) | 31/36 | 9/12 | 46.60 | 43.21 | 180.59 | 194.76 | 143.31 | 178.70 | 1,973 |
+| [New fit](reference/draft-distill-trial.csv) | 31/36 | 9/12 | 46.51 | 43.47 | 180.95 | 193.58 | 143.60 | 179.44 | 1,991 |
+
+The fitted draft shortened decode by 91 ms overall while adding about 263 ms of GPU execution. Time outside measured GPU work fell by about 354 ms. The paired task bootstrap gives a 95% interval of −1.10% to +1.61% for wall throughput change (20,000 resamples of 36 paired tasks using NumPy default RNG seed 2407). That interval does not measure run-order or thermal effects. One run per variant cannot separate those effects from the change in weights.
+
+Each task had exactly one integer cycle count consistent with its decoded token count and the two-decimal native mean. Seven tasks took fewer cycles, 16 were unchanged and 13 needed more. Python went from 960 to 967 cycles, JavaScript from 602 to 603 and SQLite from 411 to 421. Held-out tasks alone went from 742 to 753. The acceptance advantage on fixed validation prefixes did not transfer to the live coding workload.
+
+#### Two choices at a confidence cut
+
+We also replayed the proposed branch rule on the starting draft. When cumulative confidence first drops below 0.45 after one to four proposals, the rule tests whether the best candidate has probability below 0.65 and the top two together exceed 0.85. It decides before the verifier reveals the correct prefix. The table separates branches that would have been computed from those that could still be useful.
+
+| Recorded windows | Cycles | Rule fires | Entire earlier prefix correct | First choice matches | Second choice matches |
+|---|---:|---:|---:|---:|---:|
+| Fitting prompts | 2,869 | 215 | 83 | 35 | 26 |
+| Validation prompts | 705 | 58 | 26 | 9 | 11 |
+| Total | 3,574 | 273 | 109 | 44 | 37 |
+
+The second choice covered 11 more next tokens across 705 validation cycles than extending the first branch alone. The normal verifier already emits the target correction or bonus. Matching that token with a proposal saves time only if subsequent work can advance the committed state. A live implementation still needs independent causal state for siblings and a measured benefit after including the 32 validation forks whose earlier prefix failed. No branch kernel ran in these two fresh coding measurements.

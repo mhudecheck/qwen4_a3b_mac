@@ -35,8 +35,10 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | [Native release at `aafb392`, first run](docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding) | 168.63 | 133.82 | 167.09 | 31/36 |
 | [Native release at `aafb392`, repeat](docs/reference/draft-aafb392-repeat.csv) | 175.58 | 139.34 | 171.70 | 31/36 |
 | [Strict release at `fe673c3`](docs/reference/strict-fe673c3.csv) | 175.64 | 139.38 | 174.35 | 31/36 |
+| [Regular Pi draft at `8f0e319`](docs/reference/draft-distill-control.csv) | 180.59 | 143.31 | 178.70 | 31/36 |
+| [Experimental joint fit](docs/reference/draft-distill-trial.csv) | 180.95 | 143.60 | 179.44 | 31/36 |
 
-The strict release matched all 36 answers. [Selective fast math and an FP32 QSA matrix trial](docs/BENCHMARKS.md#selective-fast-math-and-fp32-matrix-projections) both lost coding checks and remain experimental.
+The [joint selector fit](docs/BENCHMARKS.md#joint-dflash2-selector-and-final-layer-fit) reproduced all 36 replies but needed 18 extra verification cycles. The 0.20% wall difference was inconclusive. Pi keeps the regular draft. [Selective fast math and an FP32 QSA matrix trial](docs/BENCHMARKS.md#selective-fast-math-and-fp32-matrix-projections) both lost coding checks and remain experimental.
 
 The [first draft replay run](docs/reference/draft-aafb392.csv) and repeat reproduced all 36 replies, with a pooled rate of 172.04 wall tok/s. A cold 23,559-token coding check passed at 139.79 decode tok/s. Draft command reuse improved wall throughput by 0.57% in paired measurements (95% interval +0.12% to +0.97%). Rollback command reuse was slightly slower and remains experimental. The earlier DeltaNet run still holds the best standalone result. [Code review](wiki.md)
 
