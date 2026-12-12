@@ -482,6 +482,9 @@ int serve(std::span<char*> args) {
     std::size_t recovery_source_length = 0;
     std::size_t guarded_prompt_length = 0;
     auto request_sampling = cmd.sampling;
+    const bool compare_chain = std::getenv("QWEN4_CHAIN_COMPARE") != nullptr;
+    const bool enable_chain = std::getenv("QWEN4_CHAIN") != nullptr;
+    std::uint32_t trial_request = 0;
     qwen4::ThinkLoopGuard guard{cmd.think_loop_guard, cmd.max_think_tokens.value_or(0u)};
     std::string line;
     bool retry_without_parking = false;
@@ -647,6 +650,8 @@ int serve(std::span<char*> args) {
             const double prefill_wall_ms = result.wall_ms;
             std::vector<qwen4::TokenId> out_ids;
             out_ids.reserve(n);
+            const bool chain = compare_chain ? ((++trial_request & 2u) != 0) : enable_chain;
+            std::uint32_t chained = 0, reused = 0;
             std::uint32_t decoded = 0, spec_cycles = 0, spec_drafts = 0, spec_accepted = 0;
 #ifdef QWEN4_HOST_TIMING
             qwen4::host_timing::request = {};
@@ -690,7 +695,10 @@ int serve(std::span<char*> args) {
                         } else {
                             step_spec.draft_tokens = std::min(cmd.spec.draft_tokens, remaining - 1);
                         }
+                        if (chain) step_spec.pipeline_budget = remaining;
                         const auto step = engine.decode_speculative_step(cur_tok, step_spec);
+                        chained += step.chained;
+                        reused += step.reused_draft;
                         cached_tokens.push_back(cur_tok);
                         for (std::size_t k = 0; k + 1 < step.tokens.size(); ++k) {
                             cached_tokens.push_back(step.tokens[k]);
@@ -742,6 +750,7 @@ int serve(std::span<char*> args) {
             const double avg_toks = spec_cycles ? (static_cast<double>(decoded) / spec_cycles) : 1.0;
             std::cout << "STATS" << std::fixed << std::setprecision(2)
                       << " prefill_new=" << prefill_new
+                      << " chain_enabled=" << chain << " chained=" << chained << " reused=" << reused
                       << " context_parked=" << (parked ? 1 : 0)
                       << " prefill_tps=" << tps(prefill_new, prefill_wall_ms)
                       << " decode_wall_tps=" << tps(decoded, decode_wall)

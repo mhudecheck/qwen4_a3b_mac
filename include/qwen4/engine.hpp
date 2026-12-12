@@ -100,8 +100,11 @@ struct SpeculativeOptions {
     bool parallel_verify = false; // Faster batched target; may differ numerically from greedy M=1.
     float min_draft_confidence = 0.0f; // DFlash2 prefix probability threshold. Zero keeps all draft rows.
     std::uint32_t prompt_lookup_width = 0; // Greedy parallel DFlash2 may verify up to this many prompt-copy rows (<=128).
+    std::uint32_t pipeline_budget = 0; // Remaining decode tokens, including this step. Zero disables lookahead.
 };
 struct SpeculativeStepResult {
+    bool chained = false; // This step includes the cost of a completed next-step draft.
+    bool reused_draft = false;
     std::vector<TokenId> tokens; // Verified output including the target's bonus token.
     std::uint32_t draft_count = 0;
     std::uint32_t accepted_count = 0; // 0..draft_count

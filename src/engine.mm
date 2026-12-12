@@ -41,6 +41,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unistd.h>
+#include <utility>
 
 namespace qwen4 {
 namespace engine_detail {
@@ -1216,6 +1217,16 @@ struct Qwen4Engine::Impl {
         dp.shortlist_valid = true;
     }
 
+    Submission submit_draft(TokenId anchor, std::uint32_t length, std::uint32_t rows, std::uint32_t pitch,
+                            std::uint32_t start, bool screen) {
+        auto& dp = *dflash2_plan;
+        float* h = mapped<float>(rt, dp.h_buf);
+        write_embed_row(model_cache, anchor, h);
+        for (std::uint32_t m = 1; m < length; ++m)
+            std::memcpy(h + std::size_t{m} * H, dflash2_cache.mask_embed.data(), H * sizeof(float));
+        return submit_dflash2_draft(rt, model_cache, dflash2_cache, *sequence, dp, rows, pitch, length, start, screen);
+    }
+
     bool use_ane_draft_context(std::uint32_t count) const {
         return dflash2_cache.ane_context && count >= options.ane_draft_min_rows;
     }
@@ -2203,7 +2214,10 @@ std::size_t Qwen4Engine::restore_prefix_checkpoint(std::span<const TokenId> toke
 
 void Qwen4Engine::Impl::restore_state(const PrefixCheckpoint& cp) {
     auto& p = *this;
-    if (dflash2_plan) dflash2_plan->pending_projected_rows = 0;
+    if (dflash2_plan) {
+        dflash2_plan->pending_projected_rows = 0;
+        dflash2_plan->prepared = {};
+    }
     auto& s = *p.sequence;
     // Replaying a different suffix may overwrite KV used by later snapshots.
     for (auto& other : p.prefix_checkpoints)
@@ -3248,6 +3262,9 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         throw std::logic_error("DFlash2 speculative decode requires a Q4_G64 dense (Q4_G128 or Q3_G64 expert) base checkpoint");
 
     const auto step_start = Clock::now();
+    const auto prepared = dflash2_plan ? std::exchange(dflash2_plan->prepared, DFlash2Plan::PreparedDraft{})
+                                       : DFlash2Plan::PreparedDraft{};
+    bool reused = false;
     if (spec.prompt_lookup_width > 128) throw std::invalid_argument("prompt lookup width exceeds 128");
     if (spec.prompt_lookup_width >= 16 && spec.parallel_verify && spec.mode == SpeculativeMode::dflash2 &&
         !sampling.opts.active() && !logits_out) {
@@ -3432,21 +3449,17 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         const std::uint32_t C = s.dflash2_pending_count;
         const std::uint32_t ctx_start_pos = s.dflash2_kv_pos;
         const std::uint32_t Llen = K + 1u; // 1 anchor + K MASK slots (2..8)
-        float* h_dst = mapped<float>(rt, dp.h_buf);
-        write_embed_row(model_cache, current_token, h_dst);
-        for (std::uint32_t m = 1u; m < Llen; ++m) {
-            std::memcpy(h_dst + std::size_t{m} * H, dflash2_cache.mask_embed.data(), H * sizeof(float));
-        }
+        reused = !do_sample && !C && prepared.pos == pos && prepared.anchor == current_token &&
+                 prepared.length == Llen && prepared.shortlist == spec.shortlist_size;
         s.valid = false;
-        {
+        if (!reused) {
             const bool projected = use_ane_draft_context(C);
             if (!projected) materialize_draft_taps();
             const auto projected_rows = dp.pending_projected_rows;
             dp.pending_projected_rows = 0;
             if (projected && !projected_rows) project_draft_context(s.dflash2_pending_taps, C);
             const auto pitch = projected ? (projected_rows ? projected_rows : C) : 0u;
-            const auto dt = rt.wait(submit_dflash2_draft(rt, model_cache, dflash2_cache, s, dp,
-                                                         C, pitch, Llen, ctx_start_pos, !do_sample));
+            const auto dt = rt.wait(submit_draft(current_token, Llen, C, pitch, ctx_start_pos, !do_sample));
             if (dt.gpu_ms) draft_gpu_ms += *dt.gpu_ms;
 #ifdef QWEN4_HOST_TIMING
             host_timing::request.finish(0, Clock::now());
@@ -3801,7 +3814,28 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     const bool overlap_context = !early_context && need_rollback && spec.mode == SpeculativeMode::dflash2 &&
                                  dflash2_plan && s.dflash2_pending_count == 0 && s.dflash2_kv_pos == pos &&
                                  use_ane_draft_context(committed);
+    const auto stop = [](TokenId t) { return t == eos_token_id || t == 248046u; };
+    const bool prepare_next = need_rollback && early_context && !need_sync && !mtp_cache.loaded &&
+        rt.unified_residency() && K && prompt_drafts.empty() && !logits_out &&
+        spec.pipeline_budget >= committed + K + 1u && max_extra >= committed + K &&
+        !stop(bonus_token) && std::none_of(drafts.begin(), drafts.begin() + accepted, stop);
     const auto finish_rollback = [&](Batch& batch) {
+        if (prepare_next) {
+            // Target recovery and draft use separate buffers. Queue both before the
+            // first wait. Expose only committed context rows at the full ANE pitch.
+            const auto rollback = rt.submit();
+            Timing draft{};
+            try {
+                draft = rt.wait(submit_draft(bonus_token, K + 1u, committed, M, pos, true));
+            } catch (...) {
+                try { (void)rt.wait(rollback); } catch (...) {}
+                throw;
+            }
+            auto total = rt.wait(rollback);
+            if (total.gpu_ms && draft.gpu_ms) *total.gpu_ms += *draft.gpu_ms;
+            else total.gpu_ms.reset();
+            return total;
+        }
         if (!overlap_context) return batch.finish();
         const auto submission = rt.submit();
         try {
@@ -3861,7 +3895,12 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         s.has_last_trunk_h = true;
         if (spec.mode == SpeculativeMode::mtp || mixed_ngram_mtp_sync) s.mtp_pos = pos + accepted;
     }
-    if (early_context || overlap_context) {
+    if (prepare_next) {
+        s.dflash2_kv_pos = pos + committed;
+        s.dflash2_pending_count = 0;
+        dflash2_plan->pending_projected_rows = 0;
+        dflash2_plan->prepared = {pos + committed, bonus_token, K + 1u, spec.shortlist_size};
+    } else if (early_context || overlap_context) {
         // Both paths require an empty pending prefix. Retain the full projection
         // stride, but expose only the accepted prefix to the next draft.
         s.dflash2_pending_count = committed;
@@ -3875,6 +3914,8 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
 
     const double verify_ms = ms_since(verify_start);
     SpeculativeStepResult res{};
+    res.chained = prepare_next;
+    res.reused_draft = reused;
     res.tokens.reserve(committed);
     for (std::uint32_t i = 0; i < accepted; ++i) res.tokens.push_back(drafts[i]);
     res.tokens.push_back(bonus_token);

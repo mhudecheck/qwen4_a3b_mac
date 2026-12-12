@@ -77,6 +77,59 @@ void check(Qwen4Engine& engine) {
     engine.reset_sequence();
     if (engine.restore_prefix_checkpoint(requested) != 0 || engine.prefill(prompt).greedy_token != first_input)
         throw std::runtime_error("Sequence reset retained old draft state");
+
+    // Count all work on the originating step. Exercise a rejected prefix, a
+    // normal reuse, a width change and restoration over a newer cached result.
+    engine.save_prefix_checkpoint();
+    std::vector<SpeculativeStepResult> reference;
+    input = first_input;
+    for (unsigned i = 0; i < 10; ++i) {
+        reference.push_back(engine.decode_speculative_step(input, spec));
+        input = reference.back().tokens.back();
+    }
+    auto start = prompt;
+    start.push_back(first_input);
+    const auto rewind = [&] {
+        if (engine.restore_prefix_checkpoint(start) != prompt.size())
+            throw std::runtime_error("Failed to reset chained run");
+        input = first_input;
+    };
+    rewind();
+    spec.pipeline_budget = 128;
+    unsigned reused = 0;
+    bool ready = false;
+    for (const auto& normal : reference) {
+        const auto step = engine.decode_speculative_step(input, spec);
+        if (normal.tokens != step.tokens || normal.accepted_count != step.accepted_count ||
+            normal.draft_count != step.draft_count || step.reused_draft != ready)
+            throw std::runtime_error("Queued draft diverged");
+        ready = step.chained;
+        reused += step.reused_draft;
+        input = step.tokens.back();
+    }
+    if (!reused) throw std::runtime_error("Chained draft was never reused");
+    rewind();
+    const auto queue = [&] {
+        for (unsigned i = 0; i < 10; ++i) {
+            const auto step = engine.decode_speculative_step(input, spec);
+            input = step.tokens.back();
+            if (step.chained) return;
+        }
+        throw std::runtime_error("No draft to invalidate");
+    };
+    queue();
+    auto short_spec = spec;
+    short_spec.draft_tokens = 2;
+    short_spec.pipeline_budget = 3;
+    const auto short_step = engine.decode_speculative_step(input, short_spec);
+    if (short_step.chained || short_step.reused_draft)
+        throw std::runtime_error("Queued draft bypassed width or budget guard");
+    rewind();
+    queue();
+    rewind();
+    const auto restarted = engine.decode_speculative_step(input, spec);
+    if (restarted.reused_draft || restarted.tokens != reference.front().tokens)
+        throw std::runtime_error("Restored sequence reused an invalid draft");
 }
 } // namespace
 

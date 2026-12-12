@@ -152,6 +152,9 @@ struct DFlash2Plan {
     // Rows per K/V part in the pending ANE projection, including rejected rows.
     // Zero invalidates this scratch on append or restore.
     std::uint32_t pending_projected_rows = 0;
+    // Completed draft output in topk_out_* and proj_h. No outstanding submission.
+    struct PreparedDraft { std::uint32_t pos = 0, anchor = 0, length = 0, shortlist = 0; };
+    PreparedDraft prepared{};
     BufferSlice h_buf{}, h_norm{}, h_conv{}, dyn_buf{};
     BufferSlice q_buf{}, k_ctx{}, v_ctx{}, k_noise_f32{}, v_noise_f32{}, k_noise{}, v_noise{};
     BufferSlice attn_out{}, attn_partial_o{}, attn_partial_ml{};
