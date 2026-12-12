@@ -6,7 +6,7 @@ Technical review for December 11, 2026. The production comparison used `36f0864`
 
 **Pi keeps the production native engine and original Kitani weights.** The opt-in [single-block stop](#throughput-review-and-next-experiments) passed **32/36** with the original prompts. The default stayed at **31/36**. Both passed **9/12** held out. Two instrumented runs reached **178.93 and 176.11 wall tok/s** with identical replies. [Host time and memory comparison](#accounting-for-time-outside-the-gpu) · [BF16 conversion](#direct-bf16-weights-and-a-protected-precision-floor) · [Q2 kernels and causal drafting](#paired-q2-and-causal-drafting)
 
-The [restored worker at `36f0864`](docs/reference/precision-production.csv) ran at **145.75 wall tok/s**, **157.39 GPU tok/s** and **115.66 passing tok/s**. All 36 replies matched the release, with **31/36 passing and 9/12 held out**. The new checkpoint trials scored 24, 27 and 29 out of 36. [Full review of the mixed precision work](#real-checkpoint-trials-and-release-decision) · [Same-weight speed comparison](#same-weight-speed-check)
+The [restored worker at `36f0864`](docs/reference/precision-production.csv) ran at **145.75 wall tok/s**, **157.39 GPU tok/s** and **115.66 passing tok/s**. All 36 replies matched the release, with **31/36 passing and 9/12 held out**. The mixed and direct Q3/Q4 trials scored 24, 27 and 29 out of 36. The subsequent one-layer BF16 conversion scored 23. [Full review of the mixed precision work](#real-checkpoint-trials-and-release-decision) · [Same-weight speed comparison](#same-weight-speed-check)
 
 The [regular worker at `8f0e319`](docs/reference/draft-distill-control.csv) reached **180.59 wall tok/s**, **194.76 GPU tok/s** and **143.31 passing tok/s**. The [earlier strict run](docs/reference/strict-fe673c3.csv) reached 175.64 wall tok/s with the same profile. That run matched all 36 previous replies and passed **31/36**, including **9/12** held out. SQLite accounts for four of the five failures. Metal runs the main model and draft. The Neural Engine handles Engram and draft-context projections.
 
@@ -386,7 +386,9 @@ The [second-choice replay](docs/BENCHMARKS.md#two-choices-at-a-confidence-cut) f
 
 ## Verification after the throughput review
 
-The production host suite passed 68/68 with Python 3.12 and NumPy. The default environment passed 60 and skipped eight. Before integrating the host profiler the experimental suite passed 90/90 with NumPy, plus all three recurrent-selector tests. The experimental GPU passed 416 numerical checks over four seeds. The regular worker returned the expected marker, integer and compact JSON through Pi after the final idle-boundary restart. Neither the diagnostic engine nor experimental weights remain active.
+The production host suite passed 68/68 with Python 3.12 and NumPy. The default environment passed 60 and skipped eight. After integrating the host profiler the experimental suite passed 93/93 with NumPy, up from 90 tests before integration. The default environment passed 73 and skipped 20. All three recurrent-selector tests passed separately. The experimental GPU passed 416 numerical checks over four seeds and a final 104/104 on seed 0 after integration. The regular worker returned the expected marker, integer and compact JSON through Pi after the final idle-boundary restart. The listener uses the production executable and the original Kitani weights. Nine temporary checkpoint files totaling 144,496,263,168 bytes were removed after their comparisons.
+
+GitHub's macOS builds passed for the [production code and results](https://github.com/mhudecheck/qwen4_a3b_mac/actions/runs/48916095113) and the [integrated experimental branch](https://github.com/mhudecheck/qwen4_a3b_mac/actions/runs/48916095425). These hosted checks cover compilation and host tests. All GPU and checkpoint results above came from the local M5 Pro.
 
 ## Remaining work
 
