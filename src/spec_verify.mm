@@ -211,6 +211,44 @@ void encode_spec_batch_a(Metal4Runtime& rt, const ModelCache& model_cache, const
     encode_spec_moe(rt, pipes, plan, layer0.moe, M, norm_topk, interleaved_gate_up, 0u, false);
 }
 
+// Reuse the draft catalog and score scratch. Two equal slices fit all eight
+// target rows in the draft's seven-row allocation. The draft has completed.
+static void encode_screened_head(Metal4Runtime& rt, const ModelCache& model,
+                                 const SpecVerifyPlan& plan, std::uint32_t M) {
+    using W = DraftScreenWeights;
+    constexpr auto half_vocab = V / 2u;
+    constexpr auto parts = 1024u;
+    constexpr auto kept = 4u;
+    constexpr auto picks = parts * kept;
+    static_assert(V % 128u == 0u && half_vocab >= picks);
+    static_assert(max_spec_m <= 2u * (dflash2_block_size - 1u));
+    static_assert(2u * picks * max_spec_m <= max_spec_m * num_attention_heads *
+                  SpecVerifyPlan::qsa_partitions * head_dim);
+    struct ScreenParams { std::uint32_t rows, vocab, partitions, picks; };
+    const ScreenParams params{M, half_vocab, parts, kept};
+    const auto& pipes = model.pipes;
+    const auto& screen = plan.head_screen;
+    const auto projected = sub_slice(plan.dn_z, 0, M * W::rank * sizeof(float));
+    const auto rms = sub_slice(plan.moe_logits, 0, M * sizeof(float));
+    const auto list_bytes = M * picks * sizeof(TokenId);
+    const auto candidates = sub_slice(plan.qsa_partial_o, 0, 2u * list_bytes);
+    launch(rt, pipes.get<df2_sel_proj>(), DFlash2LinearParams{M, W::rank, H, 0u},
+           {W::rank / 16u, 1u}, tg128, groups, {plan.mixed, screen.basis, projected}, false);
+    launch(rt, pipes.get<df2_screen_rms>(), params, {M}, tg256, groups, {plan.mixed, rms});
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        const auto part = [i](BufferSlice s) { return sub_slice(s, i * (s.size_bytes / 2u), s.size_bytes / 2u); };
+        launch(rt, pipes.get_mpp<df2_screen_project>(), DFlash2LinearParams{M, half_vocab, W::rank, 0u},
+               {half_vocab / 64u, 1u}, tg128, groups, {projected, part(screen.catalog), plan.head_scores});
+        launch(rt, pipes.get<df2_screen_pick>(), params, {parts, M}, Grid{32}, groups,
+               {plan.head_scores, part(screen.bias), rms, part(screen.tokens), part(candidates)});
+    }
+    constexpr auto n = SpecVerifyPlan::lm_groups;
+    launch(rt, pipes.get<lm_screened_pairs>(), LmHeadParams{M, H, V, picks}, {n, M}, tg256, groups,
+           {plan.mixed, model.lm_head.slice, candidates, plan.lm_partial_vals, plan.lm_partial_idxs, plan.lm_partial_has_nan});
+    launch(rt, pipes.get<argmax2_safe_batch>(), n, {M}, tg256, groups,
+           {plan.lm_partial_vals, plan.lm_partial_idxs, plan.lm_partial_has_nan, plan.argmax_out}, false);
+}
+
 void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const Sequence& seq,
                          const SpecVerifyPlan& plan, BufferSlice engram_staged, DType engram_row_format,
                          std::uint32_t M, std::uint32_t state_bank, std::uint32_t max_context,
@@ -269,6 +307,8 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
         launch(rt, pipes.get<lm_topk_merge_batch>(), plan.topk_params, {M}, tg256, groups,
                {plan.topk_partial_vals, plan.topk_partial_ids, plan.topk_partial_has_nan,
                 plan.topk_out_vals, plan.topk_out_ids, plan.topk_out_has_nan}, false);
+    } else if (plan.head_scores.buffer.id) {
+        encode_screened_head(rt, model_cache, plan, M);
     } else {
         const LmHeadParams hp{M, H, V, 0};
         if (pipes.has_mpp) {

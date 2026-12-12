@@ -1414,6 +1414,14 @@ struct Qwen4Engine::Impl {
             plan->lm_partial_has_nan = mem.elements<std::uint32_t>(std::uint64_t{max_spec_m} * SpecVerifyPlan::lm_groups);
             plan->argmax_out = mem.elements<std::uint32_t>(std::uint64_t{max_spec_m} * 2);
             if (dflash2_cache.loaded) plan->dflash2_taps = mem.elements(std::uint64_t{max_spec_m} * dflash2_fc_in_dim);
+            const char* arm = std::getenv("QWEN4_PAIR_ARM");
+            if (arm && *arm == '1') {
+                if (!dflash2_cache.screen.basis.buffer.id || !options.consistent_verify)
+                    throw std::runtime_error("target head trial requires DFlash2 screening and consistent verification");
+                ensure_dflash2_plan();
+                plan->head_screen = dflash2_cache.screen;
+                plan->head_scores = dflash2_plan->screen.scores;
+            }
             spec_plan = std::move(plan);
         }
         rt.commit_residency(false);

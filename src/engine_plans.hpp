@@ -216,6 +216,8 @@ struct SpecVerifyPlan {
 
     Arena arena;
     bool matrix_delta_verify = false;
+    DraftScreenWeights head_screen{};
+    BufferSlice head_scores{};
     bool consistent_verify = false;
     BufferSlice step_state{}, dense_qsa_params{};
     BufferSlice qsa_union_keys{}, qsa_union_counts{};

@@ -37,7 +37,7 @@ def messages(task, code_only):
     return prefix + [{"role": "user", "content": task["prompt"]}]
 
 
-def complete(port, task, seed, code_only=False, *, stop_after_code_block=False):
+def complete(port, task, seed, code_only=False, *, stop_after_code_block=False, approx_head=False):
     body = {
         "model": MODEL,
         "messages": messages(task, code_only),
@@ -46,6 +46,8 @@ def complete(port, task, seed, code_only=False, *, stop_after_code_block=False):
         "max_tokens": MAX_TOKENS,
         "seed": seed,
     }
+    if approx_head:
+        body["bench_approx_head"] = True
     if stop_after_code_block:
         body["stop_after_code_block"] = True
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
@@ -100,7 +102,7 @@ def capture(port, log, out, code_only=False, *, paired_stat=None, candidate_out=
         writers = {}
         for i, task, arm in paired_order(paired_stat, reverse):
             stream.seek(0, 2)
-            response = complete(port, task, 836400 + i, code_only)
+            response = complete(port, task, 836400 + i, code_only, approx_head=bool(arm and paired_stat == "pair_trial"))
             # The adapter writes its timing line immediately after sending the JSON.
             raw = b""
             for _ in range(100):

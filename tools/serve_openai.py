@@ -627,6 +627,8 @@ class EngineBackend:
                 sent_tokens = False
                 try:
                     tag = f"REQUEST {control.number} " if control is not None else ""
+                    if sampling and sampling.get("bench_approx_head"):
+                        tag += "BENCH_APPROX_HEAD "
                     if retry_chunk is not None:
                         tag += f"PREFILL {retry_chunk} "
                     self.proc.stdin.write(sample + tag + generation)
@@ -1082,6 +1084,7 @@ def make_handler(backend):
                 "presence_penalty": float(option("presence_penalty", backend.args.presence_penalty)),
                 "repeat_penalty": float(option("repetition_penalty", option("repeat_penalty", backend.args.repeat_penalty))),
                 "seed": option("seed", backend.args.seed),
+                "bench_approx_head": req.get("bench_approx_head") is True,
             }
             if (type(sampling["top_k"]) is not int or not 0 <= sampling["top_k"] <= 0xFFFFFFFF
                     or type(sampling["seed"]) is not int):

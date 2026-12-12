@@ -520,6 +520,9 @@ int serve(std::span<char*> args) {
                 sv.remove_prefix(end + 1);
                 cancel.check();  // A disconnect can precede native admission.
             }
+            const bool trial = sv.starts_with("BENCH_APPROX_HEAD ");
+            if (trial) sv.remove_prefix(std::string_view("BENCH_APPROX_HEAD ").size());
+            ::setenv("QWEN4_PAIR_ARM", trial ? "1" : "0", 1);
             // A retry can lower the prefill limit without resizing this worker
             // or carrying the override into the following request.
             auto chunk_size = cmd.engine.prefill_chunk_tokens;
@@ -741,7 +744,7 @@ int serve(std::span<char*> args) {
             const double accept_rate = spec_drafts ? (100.0 * spec_accepted / spec_drafts) : 0.0;
             const double avg_toks = spec_cycles ? (static_cast<double>(decoded) / spec_cycles) : 1.0;
             std::cout << "STATS" << std::fixed << std::setprecision(2)
-                      << " prefill_new=" << prefill_new
+                      << " prefill_new=" << prefill_new << " pair_trial=" << trial
                       << " context_parked=" << (parked ? 1 : 0)
                       << " prefill_tps=" << tps(prefill_new, prefill_wall_ms)
                       << " decode_wall_tps=" << tps(decoded, decode_wall)

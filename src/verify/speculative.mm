@@ -489,6 +489,31 @@ void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             check.require(std::memcmp(scores.data(), actual.data(), rows * sizeof(float)) == 0 &&
                               std::equal(reference.begin(), reference.end(), ids),
                           "packing the vocabulary projection changed a winning score or token");
+            // Two separately stored vocabulary halves, shuffled per active row.
+            // This tests the rescoring arithmetic in isolation from retrieval recall.
+            constexpr auto picks = (vocab + 3u) / 4u * 2u;
+            std::vector<std::uint32_t> list(rows * picks * 2u);
+            for (std::uint32_t m = 0; m < rows; ++m)
+                for (std::uint32_t j = 0; j < 2u * picks; ++j)
+                    list[((j / picks) * rows + m) * picks + j % picks] = (j + m * 87u) % vocab;
+            const auto sl = mem.put(std::span<const std::uint32_t>(list));
+            const auto indices = mem.elements<std::uint32_t>(rows * groups_n);
+            const auto rescore = [&] {
+                Batch batch(rt, "Q4 target candidate verification");
+                launch(rt, pipes.get<lm_screened_pairs>(), LmHeadParams{rows, H, vocab, picks},
+                       {groups_n, rows}, tg256, groups, {input, weights.buffer, sl, vals, indices, flags});
+                launch(rt, pipes.get<argmax2_safe_batch>(), groups_n, {rows}, tg256, groups,
+                       {vals, indices, flags, token}, false);
+                (void)batch.finish();
+            };
+            rescore();
+            const auto rescored = winner_values();
+            check.require(std::memcmp(scores.data(), rescored.data(), rows * sizeof(float)) == 0 &&
+                              std::equal(reference.begin(), reference.end(), ids),
+                          "Q4 candidate verification differs with complete coverage");
+            mapped<std::uint32_t>(rt, sl)[rows * picks] = ~0u;
+            rescore();
+            check.require(ids[1] == 1u, "invalid candidate not flagged");
         }
     });
 
