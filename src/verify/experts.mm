@@ -484,6 +484,129 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
+    vr.test("Q2_G64 deduplicated MoE widths 1..8 vs FP32", [&](Comparison& check) {
+        Arena mem(rt);
+        auto fixture_rng = rng;
+        constexpr std::uint32_t experts = 16;
+        static_assert(max_spec_m == 8 && TopK == 8 && I == SI && I == 512);
+        const auto gu = affine_q2(mem, fixture_rng, experts * 2 * I, H, 0x1p-8f);
+        const auto down = affine_q2(mem, fixture_rng, experts * H, I, 0x1p-7f);
+        const auto sg = affine_q4(mem, fixture_rng, SI, H, 64, 0x1p-11f);
+        const auto su = affine_q4(mem, fixture_rng, SI, H, 64, 0x1p-11f);
+        const auto sd = affine_q4(mem, fixture_rng, H, SI, 64, 0x1p-10f);
+        const auto sw = affine_q4(mem, fixture_rng, 1, H, 64, 0x1p-11f);
+        const MoeReferenceWeights weights{gu.ref, down.ref, sg.ref, su.ref, sd.ref, sw.ref};
+        const auto hidden = floats(fixture_rng, max_spec_m * H, 0.5f);
+        const auto injection = floats(fixture_rng, max_spec_m * S, 0.9f);
+        const auto initial = floats(fixture_rng, max_spec_m * SH, 0.05f);
+        std::vector<float> router(max_spec_m * experts, -5.f), expected(max_spec_m * H);
+        std::array<std::int32_t, max_spec_m * TopK> selected{};
+        for (std::uint32_t row = 0; row < max_spec_m; ++row) {
+            // Expert zero covers every row. Each other pair splits the rows at
+            // a different boundary, exercising all eight sharing counts.
+            auto scores = std::span(router).subspan(row * experts, experts);
+            for (std::uint32_t j = 0; j < TopK; ++j) {
+                const auto expert = j == 0 || row < j ? j : j + TopK;
+                const auto slot = (j + 3 * row) % TopK;
+                scores[expert] = 1.f - 0.25f * slot;
+                selected[row * TopK + slot] = expert;
+            }
+            std::vector<float> y;
+            moe_reference_row(std::span(hidden).subspan(row * H, H), scores, weights, false, y);
+            std::copy(y.begin(), y.end(), expected.begin() + row * H);
+        }
+        auto result = initial;
+        cpu_ref::hyper_connection_inject(result, expected, injection, max_spec_m);
+        const auto x = upload(mem, hidden), logits = upload(mem, router), inject = upload(mem, injection);
+        const auto output = mem.elements(max_spec_m * SH), sq = mem.elements(max_spec_m * S);
+        const auto ids = mem.elements<std::int32_t>(max_spec_m * TopK), probs = mem.elements(max_spec_m * TopK);
+        const auto count = mem.elements<std::uint32_t>(1), unique = mem.elements<std::uint32_t>(experts);
+        const auto masks = mem.elements<std::uint32_t>(experts), slots = mem.elements<std::int32_t>(experts * max_spec_m);
+        const auto indirect = mem.elements<std::uint32_t>(3), shared = mem.elements(max_spec_m);
+        const auto inter = mem.elements<Half>(max_spec_m * (TopK + 1) * I);
+        const auto project = [&](MoEParams mp) {
+            mp.reserved = moe_flag_interleaved_gate_up;
+            launch(rt, pipes.get<moe_q2_gu_dedup>(), mp, {I / 16u, TopK * mp.rows + 1u}, tg256, groups,
+                   {x, count, unique, masks, slots, gu.buffer, sg.buffer, su.buffer, sw.buffer, inter, shared});
+            mp.reserved = moe_flag_fuse_hc_inject;
+            launch(rt, pipes.get<moe_q2_dr_dedup>(), mp, {H / 4u}, Grid{64}, groups,
+                   {inter, count, unique, masks, slots, probs, shared, down.buffer, sd.buffer, output, inject, sq}, false);
+        };
+        for (std::uint32_t rows = 1; rows <= max_spec_m; ++rows) {
+            std::copy(initial.begin(), initial.end(), mapped<float>(rt, output));
+            std::fill_n(mapped<Half>(rt, inter), rows * (TopK + 1) * I, Half(-123.f));
+            const MoEParams mp{rows, H, experts, TopK, I, SI, 1u, 0u};
+            Batch batch(rt, "Q2_G64 deduplicated gate, shared expert and down");
+            launch(rt, pipes.get<moe_dedup_plan>(), mp, {1}, tg256, groups,
+                   {logits, ids, probs, count, unique, masks, slots, indirect});
+            project(mp);
+            (void)batch.finish();
+            check.require(std::equal(selected.begin(), selected.begin() + rows * TopK, mapped<const std::int32_t>(rt, ids)),
+                          "Q2 deduplicated route mismatch");
+            check.compare(std::span(result).first(rows * SH), mapped<const float>(rt, output));
+            check.require(std::equal(initial.begin() + rows * SH, initial.end(), mapped<const float>(rt, output) + rows * SH),
+                          "Q2 down wrote beyond live rows");
+        }
+
+        // No valid routed experts. Compare against a shared-only dispatch.
+        // The invalid expert and slot still fit the backing allocations.
+        constexpr std::uint32_t rows = 3;
+        const MoEParams mp{rows, H, experts - 1, TopK, I, SI, 1u, 0u};
+        const auto activations = std::span(mapped<Half>(rt, inter), max_spec_m * (TopK + 1) * I);
+        const auto run = [&](std::uint32_t n) {
+            *mapped<std::uint32_t>(rt, count) = n;
+            std::fill(activations.begin(), activations.end(), Half(-123.f));
+            std::copy(initial.begin(), initial.end(), mapped<float>(rt, output));
+            Batch batch(rt, "Q2_G64 invalid routes");
+            project(mp);
+            (void)batch.finish();
+        };
+        run(0);
+        const std::vector<Half> guard(activations.begin(), activations.end());
+        const auto* values = mapped<const float>(rt, output);
+        const std::vector<float> shared_only(values, values + rows * SH);
+        auto* route = mapped<std::int32_t>(rt, slots);
+        std::fill_n(route, 2 * rows, 0);
+        route[0] = TopK + 1;
+        mapped<std::uint32_t>(rt, unique)[0] = 0;
+        mapped<std::uint32_t>(rt, unique)[1] = experts - 1;
+        mapped<std::uint32_t>(rt, masks)[0] = 1u | (1u << rows);
+        mapped<std::uint32_t>(rt, masks)[1] = 2u;
+        run(2);
+        check.require(std::equal(guard.begin(), guard.end(), activations.begin()), "Q2 gate accepted invalid route");
+        check.require(std::equal(shared_only.begin(), shared_only.end(), values), "Q2 down accepted invalid route");
+    });
+
+    vr.test("FWHT-512 routed and grouped MoE vs CPU with shared and padding guards", [&](Comparison& check) {
+        Arena mem(rt);
+        auto fixture_rng = rng;
+        for (const bool grouped : {false, true}) {
+            const auto rows = grouped ? 13u : max_spec_m;
+            const auto stride = (TopK + (grouped ? 0u : 1u)) * I;
+            auto inter = half_random(mem, fixture_rng, (rows + 1) * stride, 0.5f);
+            const MoEParams mp{rows, H, E, TopK, I, grouped ? 0u : SI, 1u, moe_flag_fwht_down};
+            Batch batch(rt, "FWHT-512 padded dispatch");
+            launch(rt, pipes.get<moe_fwht512_inter>(), mp, {TopK + 1, rows + 1}, tg256, groups, {inter.buffer}, false);
+            (void)batch.finish();
+            const auto* actual = mapped<const Half>(rt, inter.buffer);
+            for (std::uint32_t row = 0; row < rows; ++row) {
+                for (std::uint32_t slot = 0; slot < TopK; ++slot) {
+                    auto x = std::span(inter.ref).subspan(row * stride + slot * I, I);
+                    cpu_ref::fwht_512_normalized(x);
+                    for (auto& value : x) value = static_cast<Half>(value);
+                }
+                if (!grouped) {
+                    const auto shared = row * stride + TopK * I;
+                    check.require(std::equal(inter.ref.begin() + shared, inter.ref.begin() + shared + SI, actual + shared),
+                                  "FWHT changed shared expert");
+                }
+            }
+            check.require(std::equal(inter.ref.begin() + rows * stride, inter.ref.end(), actual + rows * stride),
+                          "FWHT wrote beyond live rows");
+            check.compare(inter.ref, actual);
+        }
+    });
+
     vr.test("Padded verifier grids leave output guards intact", [&](Comparison& check) {
         Arena mem(rt);
         constexpr auto padded = 10u * H;

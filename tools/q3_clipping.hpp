@@ -1,5 +1,6 @@
 #pragma once
 
+#include <arm_neon.h>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -63,6 +64,33 @@ template<class Encode>
 std::pair<float, float> clipped_q2(const char* packed, float scale, float bias,
                                    float lo, float hi, Encode encode) {
     return clipped_histogram<3>(packed, scale, bias, lo, hi, encode);
+}
+
+// The normalized Walsh-Hadamard transform produces arbitrary floats.
+// Score one clipping trial without writing out the quantized group. The
+// four-lane round-to-nearest-away matches the scalar encoder. Accumulate
+// errors in the original order to preserve ties and the exact wire bytes.
+template<unsigned MaxCode, unsigned Group>
+inline double rotated_group_error(const float* row, float s, float b) {
+#pragma clang fp contract(off)
+    static_assert(Group % 4 == 0);
+    const auto step = vdupq_n_f32(s == 0 ? 1.f : s);
+    const auto offset = vdupq_n_f32(b);
+    double error = 0;
+    for (unsigned i = 0; i < Group; i += 4) {
+        const auto x = vld1q_f32(row + i);
+        const auto q = vcvtaq_u32_f32(vdivq_f32(vsubq_f32(x, offset), step));
+        const auto clamped = vcvtq_f32_u32(vminq_u32(q, vdupq_n_u32(MaxCode)));
+        const auto decoded = vaddq_f32(vmulq_n_f32(clamped, s), offset);
+        const auto lo = vsubq_f64(vcvt_f64_f32(vget_low_f32(x)), vcvt_f64_f32(vget_low_f32(decoded)));
+        const auto hi = vsubq_f64(vcvt_high_f64_f32(x), vcvt_high_f64_f32(decoded));
+        const auto lo2 = vmulq_f64(lo, lo), hi2 = vmulq_f64(hi, hi);
+        error += lo2[0];
+        error += lo2[1];
+        error += hi2[0];
+        error += hi2[1];
+    }
+    return error;
 }
 
 // Four consecutive bytes make one LSB-first word on the wire.

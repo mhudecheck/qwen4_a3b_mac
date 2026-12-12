@@ -1085,13 +1085,8 @@ void encode_down_row(const float* row, char* dst, bool mse) {
             // Rotation destroys the Q4 histogram: score all FP32 weights directly.
             params = packing::clipped_range<max_code>(*lo, *hi, [&](float scale, float bias) {
 #pragma clang fp contract(off)
-                const auto [s, b] = encode(scale, bias);
-                double error = 0;
-                for (unsigned i = 0; i < group; ++i) {
-                    const double diff = double(row[i]) - double(codes[i] * s + b);
-                    error += diff * diff;
-                }
-                return error;
+                return packing::rotated_group_error<max_code, group>(
+                    row, to_finite_half(scale, "FWHT scale"), to_finite_half(bias, "FWHT bias"));
             });
         }
         const auto [s, b] = encode(params.first, params.second);

@@ -70,5 +70,6 @@ struct MappedChunk {
 bool is_hc_mix_up_tensor(std::string_view name) noexcept;
 bool should_skip_gpu_hc_up(const Q4M5File& file, const WeightSpec& w, std::uint64_t page);
 std::vector<MappedChunk> plan_mapped_chunks(const Q4M5File& file, const std::vector<WeightSpec>& specs,
-                                           std::uint64_t max_buffer_bytes, bool skip_q4_hc_up = false);
+                                           std::uint64_t max_buffer_bytes, bool skip_q4_hc_up = false,
+                                           bool isolate_experts = false);
 } // namespace qwen4::engine_detail

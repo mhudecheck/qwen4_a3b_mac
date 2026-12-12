@@ -9,6 +9,27 @@
 #include <tuple>
 
 namespace {
+template<unsigned MaxCode, unsigned Group>
+bool test_rotated_score() {
+#pragma clang fp contract(off)
+    std::mt19937 rng(17 + MaxCode);
+    std::array<float, Group> row;
+    for (unsigned trial = 0; trial < 1024; ++trial) {
+        const float s = static_cast<_Float16>(trial == 0 ? 0.f : trial == 1 ? 1.e-7f : (rng() % 256 + 1) / 8192.f);
+        const float b = static_cast<_Float16>((int(rng() % 128) - 64) / 512.f);
+        double scalar = 0;
+        for (unsigned i = 0; i < Group; ++i) {
+            // Include half-integer ties, both saturation directions and a zero scale.
+            row[i] = i < 16 ? b + (float(i) + .5f) * s : (int(rng() % 4096) - 2048) / 4096.f;
+            const float q = s == 0 ? 0.f : std::clamp(std::round((row[i] - b) / s), 0.f, float(MaxCode));
+            const double diff = double(row[i]) - double(q * s + b);
+            scalar += diff * diff;
+        }
+        if (qwen4::packing::rotated_group_error<MaxCode, Group>(row.data(), s, b) != scalar) return false;
+    }
+    return true;
+}
+
 bool test_q2_clipping() {
     std::mt19937 rng(73);
     double total = 0, optimized = 0;
@@ -163,5 +184,7 @@ int main() {
     }
     std::cout << "Q3 groups 2048, squared error " << total << " -> " << optimized << '\n';
     if (!test_q2_clipping() || !test_fwht() || !test_q2_wire()) return 1;
+    if (!test_rotated_score<3, 64>() || !test_rotated_score<7, 64>() || !test_rotated_score<15, 128>()) return 1;
+    std::cout << "Rotated Q2/Q3/Q4 scoring matched scalar error on 3072 groups\n";
     return optimized < total ? 0 : 1;
 }

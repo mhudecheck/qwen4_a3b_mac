@@ -12,6 +12,10 @@ import math
 from pathlib import Path
 
 MIB = 1 << 20
+# Q4M5's 971-entry, 16 KiB aligned MLX4 layout. Routed tensors are
+# multiples of 16 KiB in all three formats. The CPU embedding is last.
+MAPPED_DENSE = 1_340_669_952
+CPU_EMBEDDING = 248320 * (2048 // 2 + 2048 // 64 * 4)
 DENSE = 1850 * MIB
 SIZES = (240 * MIB, 336 * MIB, 408 * MIB)
 OPTIONS = ('q2', 'q3', 'q4')
@@ -159,6 +163,64 @@ def discretize_dp(losses, costs, byte_budget):
     return result[::-1]
 
 
+def discretize_joint(losses, costs, byte_budget, routes, active_budget):
+    """Exact per-layer storage and expected active-byte caps.
+
+    At each storage cost retain every useful tradeoff between traffic
+    and loss. Traffic prices alone can skip feasible discrete optima.
+    """
+    if len(routes) != len(costs) or not all(0 <= p <= 1 for p in routes):
+        raise ValueError('invalid routing probabilities')
+    if not math.isfinite(active_budget):
+        raise ValueError('invalid active bandwidth target')
+    choices = discretize_dp(losses, costs, byte_budget)
+
+    # Charge the minimum precision up front. Use integer numerators at
+    # one common binary denominator to avoid summation drift at a cap.
+    ratios = [float(p).as_integer_ratio() for p in routes]
+    denom = max(d for _, d in ratios)
+    weights = [p * (denom // d) for p, d in ratios]
+    minimum = list(map(min, costs))
+    storage = byte_budget - sum(minimum)
+    n, d = active_budget.as_integer_ratio()
+    cap = n * denom // d
+    if sum(c[OPTIONS.index(q)] * w for q, c, w in zip(choices, costs, weights)) <= cap:
+        return choices
+    traffic = cap - sum(b * w for b, w in zip(minimum, weights))
+    if traffic < 0:
+        raise ValueError('infeasible active bandwidth target')
+    states = {(0, 0): (0., 0)}
+    for row, sizes, base, weight in zip(losses, costs, minimum, weights):
+        candidates = {}
+        for (used, active), (score, code) in states.items():
+            for k, size in enumerate(sizes):
+                delta = size - base
+                key = (used + delta, active + weight * delta)
+                if key[0] <= storage and key[1] <= traffic:
+                    item = (score + row[k], code * 3 + k)
+                    if key not in candidates or item < candidates[key]:
+                        candidates[key] = item
+        # Visit in traffic order. A prefix-min tree over the (small)
+        # storage lattice detects dominance across both constraints.
+        rank = {x: i for i, x in enumerate(sorted({k[0] for k in candidates}), 1)}
+        best = [math.inf] * (len(rank) + 1)
+        states = {}
+        for key in sorted(candidates, key=lambda k: (k[1], k[0])):
+            score = candidates[key][0]
+            i = rank[key[0]]
+            while i and best[i] > score:
+                i -= i & -i
+            if i:
+                continue
+            states[key] = candidates[key]
+            i = rank[key[0]]
+            while i < len(best):
+                best[i] = min(best[i], score)
+                i += i & -i
+    _, code = min(states.values())
+    return [OPTIONS[code // 3**i % 3] for i in reversed(range(len(costs)))]
+
+
 def plan_dpa_tiers(buckets, active_budget_bytes, storage_budget_bytes=None,
                    losses=None, bw_weight=0.):
     """Eight contiguous 32-expert groups/layer. Estimate conditional router
@@ -207,7 +269,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--budget-gib', type=float, default=15.2)
     parser.add_argument('--bw-weight', type=float, default=0.)
-    parser.add_argument('--active-mib', type=float)
+    parser.add_argument('--active-mib', type=float, help='hard cap on expected routed MiB')
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--sensitivity-json', type=Path)
     source.add_argument('--demo-profile', action='store_true')
@@ -216,6 +278,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.bw_weight < math.inf:
         parser.error('invalid bandwidth weight')
+    if not 0 < args.budget_gib < math.inf or (args.active_mib is not None and not 0 <= args.active_mib < math.inf):
+        parser.error('invalid storage or bandwidth budget')
     budget = int(args.budget_gib * (1 << 30))
     cap = budget - DENSE
     if args.sensitivity_json:
@@ -231,15 +295,24 @@ def main():
     # Keep the hard storage constraint separate from the bandwidth price.
     priced = [[loss + args.bw_weight*r*c/(168*MIB) for loss, c in zip(row, SIZES)]
               for row, r in zip(losses, routes)]
-    choices = discretize_dp(priced, costs, cap)
+    try:
+        if args.mode == 'per-layer' and args.active_mib is not None:
+            choices = discretize_joint(priced, costs, cap, routes, args.active_mib * MIB)
+        else:
+            choices = discretize_dp(priced, costs, cap)
+    except ValueError as exc:
+        parser.error(str(exc))
     indices = [OPTIONS.index(q) for q in choices]
     allocated = sum(SIZES[k] for k in indices)
-    active = sum(SIZES[k]*r for k, r in zip(indices, routes))
+    active = math.fsum(SIZES[k]*r for k, r in zip(indices, routes))
     # Compare against the smooth relaxation at the same weighted spend.
     spend = math.fsum(SIZES[k]*(1 + args.bw_weight*r) for k, r in zip(indices, routes))
     p = solve_rco_continuous(losses, costs, spend,
                              routes, lambda_bw=args.bw_weight)
     meta = dict(budget_bytes=budget, allocated_expert_bytes=allocated,
+                mapped_weight_bytes=MAPPED_DENSE+allocated,
+                checkpoint_bytes=MAPPED_DENSE+CPU_EMBEDDING+allocated,
+                reserve_bytes=DENSE-MAPPED_DENSE,
                 estimated_total_gpu_bytes=DENSE+allocated, bw_weight=args.bw_weight,
                 expected_loss=sum(row[k] for row, k in zip(losses, indices)),
                 estimated_active_bytes=active, continuous_loss=_expected(p, losses))

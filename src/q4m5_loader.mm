@@ -290,7 +290,7 @@ bool should_skip_gpu_hc_up(const Q4M5File& file, const WeightSpec& w, std::uint6
 }
 
 std::vector<MappedChunk> plan_mapped_chunks(const Q4M5File& file, const std::vector<WeightSpec>& specs,
-                                           std::uint64_t max_buffer_bytes, bool skip_q4_hc_up) {
+                                           std::uint64_t max_buffer_bytes, bool skip_q4_hc_up, bool isolate_experts) {
     // On Apple Silicon this is 16 KiB. Use the VM page size rather than
     // confusing it with the checkpoint's minimum tensor alignment (256 B).
     const auto page = static_cast<std::uint64_t>(::getpagesize());
@@ -336,7 +336,8 @@ std::vector<MappedChunk> plan_mapped_chunks(const Q4M5File& file, const std::vec
             chunks.push_back({first, end, {w}, true});
             continue;
         }
-        if (chunks.empty() || chunks.back().is_shared || first > chunks.back().end || end - chunks.back().first > limit)
+        if (chunks.empty() || chunks.back().is_shared || first > chunks.back().end || end - chunks.back().first > limit ||
+            (isolate_experts && (w->expert || chunks.back().tensors.back()->expert)))
             chunks.push_back({first, end, {}, false});
         auto& chunk = chunks.back();
         chunk.end = std::max(chunk.end, end);

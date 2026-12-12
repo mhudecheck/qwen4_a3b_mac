@@ -1578,7 +1578,12 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
     for (const auto& w : specs) {
         if (should_skip_gpu_hc_up(file, w, page)) skipped_hc_up.emplace(w.name, &file.lookup(w));
     }
-    const auto chunks = plan_mapped_chunks(file, specs, p.rt.device_info().max_buffer_bytes, true);
+#ifdef QWEN4_LAYER_PROFILE
+    constexpr bool isolate_experts = true; // Swap one layer without wiring both versions.
+#else
+    constexpr bool isolate_experts = false;
+#endif
+    const auto chunks = plan_mapped_chunks(file, specs, p.rt.device_info().max_buffer_bytes, true, isolate_experts);
     std::uint64_t base_bytes = 0, lm_head_bytes = 0;
     std::vector<const WeightSpec*> copied;
     std::map<std::string_view, bool> will_wrap;
@@ -3069,6 +3074,12 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
             (*row_predictions)[row] = ids[2 * row];
         }
         result.greedy_token = row_predictions->back();
+#ifdef QWEN4_LAYER_PROFILE
+        // The calibration build compares the full distribution at each position.
+        if (!wide_lm) throw std::runtime_error("layer profiling requires the wide Q4 language head");
+        const auto* full = mapped<const float>(rt, logits);
+        result.logits.assign(full, full + std::size_t{t} * V);
+#endif
     } else if (greedy_only && argmax && !sampling.opts.active()) {
         result.greedy_token = *mapped<TokenId>(rt, argmax->token);
         if (result.greedy_token >= V) throw std::runtime_error("GPU argmax returned no valid token");
@@ -3987,6 +3998,9 @@ VerifyReport Qwen4Engine::Impl::verify(const VerifyOptions& opts) {
 
 // Read the requesting engine's live residency instead of a cached process snapshot.
 struct bench_detail::EngineDiagnostics {
+#ifdef QWEN4_LAYER_PROFILE
+    static auto& calibration_state(Qwen4Engine& engine) { return *engine.impl_; }
+#endif
     static const Metal4Runtime& runtime(const Qwen4Engine& engine) { return engine.impl_->rt; }
 };
 void print_run_memory_stats(const Qwen4Engine& engine, std::ostream& out) {
@@ -4056,3 +4070,10 @@ void bench_detail::bench_bandwidth(metal4::Metal4Runtime& rt) { bench_q4_bandwid
 void bench_detail::bench_expert_splits(metal4::Metal4Runtime& rt) { bench_moe(rt); }
 
 } // namespace qwen4
+
+#ifdef QWEN4_LAYER_PROFILE
+#include "precision/profile.hpp"
+int main(int argc, char** argv) {
+    return qwen4::precision::run(argc, argv);
+}
+#endif

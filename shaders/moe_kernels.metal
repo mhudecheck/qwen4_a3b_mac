@@ -2133,8 +2133,8 @@ kernel void moe_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
                                         uint sg [[simdgroup_index_in_threadgroup]],
                                         uint simd_count [[simdgroups_per_threadgroup]]) {
     const uint slot = group.y;
-    const uint U = unique_count[0];
-    if (slot > U || p.rows == 0 || p.rows > moe_max_batch || p.hidden_size == 0) return;
+    if (p.rows == 0 || p.rows > moe_max_batch || p.top_k > moe_max_topk || p.hidden_size == 0) return;
+    if (slot > min(unique_count[0], p.rows * p.top_k)) return;
 
     const bool is_shared = (slot == 0u);
     if (p.hidden_size % (is_shared || Q2 ? 64u : 128u) != 0u) return;
@@ -2167,7 +2167,7 @@ kernel void moe_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
 
     const uint u = slot - 1u;
     const uint expert = unique_expert_ids[u];
-    const uint mask = unique_token_mask[u];
+    const uint mask = unique_token_mask[u] & ((1u << p.rows) - 1u);
     if (expert >= p.num_experts || mask == 0u) return;
 
     uint toks[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -2176,11 +2176,15 @@ kernel void moe_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
     uint tmp = mask;
     while (tmp != 0u && cnt < moe_max_batch) {
         const uint m = ctz(tmp);
-        toks[cnt] = m;
-        slots_m[cnt] = unique_slot_map[u * p.rows + m];
-        ++cnt;
+        const int route = unique_slot_map[u * p.rows + m];
+        if (uint(route) < p.top_k) {
+            toks[cnt] = m;
+            slots_m[cnt] = route;
+            ++cnt;
+        }
         tmp &= (tmp - 1u);
     }
+    if (!cnt) return;
     const bool interleaved = (p.reserved & moe_flag_interleaved_gate_up) != 0u;
     switch (cnt) {
         case 1u: moe_gu_routed_dedup_batch<1, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
@@ -2222,24 +2226,29 @@ kernel void moe_fwht512_inter_kernel(constant MoEParams& p [[buffer(0)]],
     if (group.x >= p.top_k || group.y >= p.rows || p.intermediate_size != 512u) return;
     const uint slots = p.top_k + uint(p.shared_intermediate_size != 0u);
     auto x = inter_in + (ulong(group.y) * slots + group.x) * max(512u, p.shared_intermediate_size);
-    threadgroup float buf[512];
-    buf[tid] = float(x[tid]);
-    buf[tid + 256u] = float(x[tid + 256u]);
-    // Each lane exclusively owns one butterfly per stage. Insert a zero bit
-    // at the stage distance to enumerate all lower indices exactly once.
+    // A lane owns one element from each half. Keep the first five butterflies
+    // in registers, in the same increasing-distance order as the CPU packer.
+    float2 v = float2(x[tid], x[tid + 256u]);
     #pragma clang loop unroll(full)
-    for (uint d = 1u; d <= 128u; d <<= 1u) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint i = tid + (tid & ~(d - 1u));
-        const float a = buf[i], b = buf[i + d];
-        buf[i] = a + b;
-        buf[i + d] = a - b;
+    for (uint d = 1u; d < 32u; d <<= 1u) {
+        const float2 other = simd_shuffle_xor(v, d);
+        v = (tid & d) ? other - v : v + other;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float a = buf[tid], b = buf[tid + 256u];
+    // Transpose eight SIMD groups so XOR distances 1, 2 and 4 are now
+    // original distances 32, 64 and 128. Padding prevents a 32-wide stride.
+    threadgroup float2 tile[8][33];
+    tile[tid >> 5][tid & 31u] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    v = tile[tid & 7u][tid >> 3];
+    #pragma clang loop unroll(full)
+    for (uint d = 1u; d < 8u; d <<= 1u) {
+        const float2 other = simd_shuffle_xor(v, d);
+        v = (tid & d) ? other - v : v + other;
+    }
+    const uint i = (tid & 7u) * 32u + (tid >> 3);
     const float scale = 1.0f / sqrt(512.0f);
-    x[tid] = half((a + b) * scale);
-    x[tid + 256u] = half((a - b) * scale);
+    x[i] = half((v.x + v.y) * scale);
+    x[i + 256u] = half((v.x - v.y) * scale);
 }
 
 // Part C (P4): Unique-Expert Deduplicated Batched M=1..8 MoE Down Projection + HC Inject + stream_sq[M, 4].
@@ -2283,15 +2292,15 @@ kernel void moe_down_dedup(constant MoEParams& p [[buffer(0)]],
                                      uint sg [[simdgroup_index_in_threadgroup]],
                                      uint simd_count [[simdgroups_per_threadgroup]]) {
     const uint h = p.hidden_size, mid = p.intermediate_size, shared = p.shared_intermediate_size;
-    if (p.rows == 0 || p.rows > moe_max_batch || shared == 0 || shared % 64u != 0u ||
-        (p.top_k != 0 && (mid == 0 || mid % (Q2 ? 64u : 128u) != 0u))) return;
+    if (p.rows == 0 || p.rows > moe_max_batch || p.top_k > moe_max_topk || shared == 0 ||
+        shared % 64u != 0u || (p.top_k != 0 && (mid == 0 || mid % (Q2 ? 64u : 128u) != 0u))) return;
 
     const ulong base_col = ulong(group) * simd_count * 2ul;
     if (base_col >= h) return;
     const uint col0 = uint(base_col) + 2u * sg;
     const uint col1 = col0 + 1u;
 
-    const uint U = min(unique_count[0], moe_max_unique);
+    const uint U = min(unique_count[0], p.rows * p.top_k);
     threadgroup ushort tg_expert[moe_max_unique];
     threadgroup uchar tg_mask[moe_max_unique];
     threadgroup char tg_slot[moe_max_unique][moe_max_batch];

@@ -57,6 +57,32 @@ class TestAllocator(unittest.TestCase):
                               if sum(alloc.SIZES[k] for k in indices) <= budget)
                 self.assertEqual(score(chosen), optimum)
 
+    def test_joint_constraints_against_exhaustive_search(self):
+        losses = [(5, 2, 0), (7, 6, 0), (3, 1, 0), (8, 4, 1)]
+        routes = [.5, .125, .75, .25]
+        costs = [alloc.SIZES] * 4
+        plans = list(itertools.product(range(3), repeat=4))
+        for mib in (1100, 1300, 1700):
+            for active in (390, 420, 470, 520, 640):
+                with self.subTest(mib=mib, active=active):
+                    plan = alloc.discretize_joint(losses, costs, mib * alloc.MIB, routes, active * alloc.MIB)
+                    def valid(indices):
+                        size = [alloc.SIZES[k] for k in indices]
+                        return sum(size) <= mib * alloc.MIB and sum(x*r for x, r in zip(size, routes)) <= active * alloc.MIB
+                    def score(indices):
+                        return sum(row[k] for row, k in zip(losses, indices))
+                    chosen = [alloc.OPTIONS.index(q) for q in plan]
+                    self.assertTrue(valid(chosen))
+                    self.assertEqual(score(chosen), min(score(p) for p in plans if valid(p)))
+        with self.assertRaisesRegex(ValueError, 'infeasible active'):
+            alloc.discretize_joint(losses, costs, 1800 * alloc.MIB, routes, 390 * alloc.MIB - 1)
+
+    def test_model_sizes(self):
+        # Header lengths from the local MLX4 Q4_G128 and hybrid Q3_G64 packs.
+        for bits, size in ((3, 15_719_596_032), (4, 18_739_494_912)):
+            expected = alloc.MAPPED_DENSE + alloc.CPU_EMBEDDING + 40 * alloc.SIZES[bits-2]
+            self.assertEqual(expected, size)
+
     def test_dpa(self):
         buckets = [[.125]*8]
         target = 40*alloc.MIB
@@ -89,6 +115,14 @@ class TestAllocator(unittest.TestCase):
 
     def test_demo(self):
         self.cli('--demo-profile')
+
+    def test_active_limit(self):
+        cap = 330
+        plan = self.cli('--demo-profile', '--budget-gib', '18', '--active-mib', str(cap))
+        meta = plan['meta']
+        self.assertLessEqual(meta['estimated_active_bytes'], cap * alloc.MIB)
+        self.assertEqual(meta['mapped_weight_bytes'] + meta['reserve_bytes'], meta['estimated_total_gpu_bytes'])
+        self.assertEqual(meta['mapped_weight_bytes'] + alloc.CPU_EMBEDDING, meta['checkpoint_bytes'])
 
     def test_bandwidth_price(self):
         with tempfile.TemporaryDirectory() as tmp:
