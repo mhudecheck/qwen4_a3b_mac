@@ -1,10 +1,12 @@
 # Qwen4 A3B on M5 Pro
 
-Technical review for December 11, 2026. The latest native Pi check used `36f0864` with the same production profile as `fe673c3` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+Technical review for December 11, 2026. The production comparison used `36f0864` with the same production profile as `fe673c3` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Release assessment
 
-**Pi keeps the production native engine and original Kitani weights.** The [restored worker](docs/reference/precision-production.csv) ran at **145.75 wall tok/s**, **157.39 GPU tok/s** and **115.66 passing tok/s**. All 36 replies matched the release, with **31/36 passing and 9/12 held out**. The new checkpoint trials scored 24, 27 and 29 out of 36. [Full review of the mixed precision work](#real-checkpoint-trials-and-release-decision) · [Same-weight speed comparison](#same-weight-speed-check)
+**Pi keeps the production native engine and original Kitani weights.** The opt-in [single-block stop](#throughput-review-and-next-experiments) passed **32/36** with the original prompts. The default stayed at **31/36**. Both passed **9/12** held out. Two instrumented runs reached **178.93 and 176.11 wall tok/s** with identical replies. [Host time and memory comparison](#accounting-for-time-outside-the-gpu) · [BF16 conversion](#direct-bf16-weights-and-a-protected-precision-floor) · [Q2 kernels and causal drafting](#paired-q2-and-causal-drafting)
+
+The [restored worker at `36f0864`](docs/reference/precision-production.csv) ran at **145.75 wall tok/s**, **157.39 GPU tok/s** and **115.66 passing tok/s**. All 36 replies matched the release, with **31/36 passing and 9/12 held out**. The new checkpoint trials scored 24, 27 and 29 out of 36. [Full review of the mixed precision work](#real-checkpoint-trials-and-release-decision) · [Same-weight speed comparison](#same-weight-speed-check)
 
 The [regular worker at `8f0e319`](docs/reference/draft-distill-control.csv) reached **180.59 wall tok/s**, **194.76 GPU tok/s** and **143.31 passing tok/s**. The [earlier strict run](docs/reference/strict-fe673c3.csv) reached 175.64 wall tok/s with the same profile. That run matched all 36 previous replies and passed **31/36**, including **9/12** held out. SQLite accounts for four of the five failures. Metal runs the main model and draft. The Neural Engine handles Engram and draft-context projections.
 
@@ -29,6 +31,68 @@ In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds ac
 A second measure matters for coding. The reference suite spent 9.86 seconds generating 1,737 tokens in five failed answers. Even if those five answers had passed at the same length and speed, useful throughput would rise only to 180.12 tok/s. Getting 300 useful tokens per second at the current passing-token share would require about 378 raw tok/s. The stated decode target remains 300 raw tok/s.
 
 The earlier 578.77 tok/s result verified code already in the prompt. It measures an editing workload where most text can be copied. [Prompt copy](docs/BENCHMARKS.md#verifying-code-copied-from-the-prompt)
+
+## Throughput review and next experiments
+
+**The one-block response option improved the coding result to 32/36.** The original profile still scores 31/36. Both pass nine of 12 held-out tasks. The new option is explicit because Pi also handles explanations and multi-file edits. It is live on the local adapter and works with both streaming and ordinary JSON. The regular Metal executable rebuilt at `6140a2c` matches the prior production binary byte for byte. [Client options and timing instructions](tools/coding_suite/README.md#single-block-experiments)
+
+| Output policy or weight change | Python | JS | SQLite | Total | Held out | Length caps |
+|---|---:|---:|---:|---:|---:|---:|
+| [Regular answer](docs/reference/host-timing-a.csv) | 11 | 12 | 8 | 31 | 9 | 0 |
+| [Extra system instruction](docs/reference/code-only-prompt.csv) | 8 | 10 | 6 | 24 | 8 | 0 |
+| [Stop after one complete block](docs/reference/fence-stop.csv) | 12 | 12 | 8 | 32 | 9 | 0 |
+| [Layer 0 from BF16](docs/reference/precision-bf16-layer0.csv) | 7 | 10 | 6 | 23 | 8 | 4 |
+
+The system instruction asked for just the solution. Replies shortened to 5,662 decoded tokens but lost nine previous passes and recovered only two. With `"stop_after_code_block": true`, the adapter instead recognizes the complete closing line of a triple-backtick fence, sends it to the client and cancels further generation. The tests cover a split delimiter, CRLF, backticks inside code, cancellation, raw history and the default behavior. The original user prompts, seeds, tool settings and [answer checker](tools/coding_suite/validate.py) stayed fixed.
+
+The stop changed six replies. It rescued `exact_steps` and lost no passes. Both `required_skills` and `exact_tags` originally had four fence lines and still failed with two. The other remaining failures were `first_or_change` and `expand_bands`. The server reported 7,454 completion tokens versus 8,415, down 11.42%. The stop trial took 56.75 seconds of client time including prefill and transport. Some cancellations have no completed native timing record, so the trial has no comparable decode tok/s figure. Keep this result separate from the unmodified benchmark.
+
+### What limits decode
+
+At 300 tok/s, the 8,415-token run has 28.05 seconds. The [first instrumented run](docs/reference/host-timing-a.csv) and [repeat](docs/reference/host-timing-b.csv) spent 39.03 and 39.42 seconds executing the target on the GPU. Even a free draft and zero CPU overhead would leave a ceiling of about 216 tok/s at the earlier target cost. At the first run's 19.78 ms per target cycle, 5.5 output tokens per cycle would yield about 278 tok/s before paying for any draft, rollback or host work. Both throughput levers matter.
+
+The control's 4.44 tokens/cycle and 79.4% acceptance can be reproduced by weighting individual task rates by output length. That gives longer answers more influence. The new worker counts 8,415 tokens over 1,973 cycles, or **4.27 per cycle**, and 6,477 accepted proposals out of 8,187, or **79.11%**. Accepted tokens plus cycles can exceed the timed output count when a batch crosses EOS. The corresponding pooled tokens per cycle for direct, grouped and mixed weights were 3.86, 3.88 and 3.84.
+
+Small improvements are worth keeping when paired runs reproduce them. They do not add up to the 300 tok/s target. The historical peak and subsequent sessions were measured separately. A gap in measured GPU and wall time cannot by itself establish a thermal cause, codebook page faults, cache hit rates, GPU occupancy or register spills. The fast-math and single-read trials already failed on measured correctness or latency, independently of those hypotheses.
+
+### Accounting for time outside the GPU
+
+The [diagnostic worker](src/host_timing.hpp) records submission and feedback times on a common host clock. It counts overlapping submissions once and reports timing totals after each request. [The auditor](tools/coding_suite/host_profile.py) verifies complete cycle coverage and reconciles the phases against the worker's wall and GPU rates. Both sessions produced the same 36 replies. Values below are seconds across the suite.
+
+| Phase | First | Repeat | Interpretation |
+|---|---:|---:|---|
+| Draft setup | 0.177 | 0.184 | Input preparation before the first commit |
+| Draft submission to feedback less GPU | 0.321 | 0.341 | Includes scheduling and callback latency |
+| Draft resume | 0.015 | 0.017 | After the feedback callback |
+| Candidate selection | 0.862 | 0.583 | Includes readback, validation and confidence cuts |
+| Target setup | 0.865 | 0.843 | Includes 0.483 and 0.473 seconds obtaining reusable command slots |
+| Target submission to feedback less GPU | 0.861 | 1.445 | Largest increase, +0.584 seconds |
+| Target resume | 0.029 | 0.022 | Includes any exposed Neural Engine work |
+| Acceptance, rollback and state updates outside GPU | 0.180 | 0.193 | Setup, waits and resume combined |
+| **Total outside GPU** | **3.309** | **3.628** | Totals use unrounded components |
+| **Wall decode tok/s** | **178.93** | **176.11** | All 8,415 tokens reproduced |
+
+Neural Engine calls took 1.478 and 1.460 seconds in aggregate. Only 10.73 ms and 0.00 ms extended past final verifier feedback. The target queue interval grew by more than the total increase because candidate selection fell by 0.280 seconds. This accounting locates the variation in these runs. The old 2.58-second session lacked these counters, so it cannot identify what caused the historical gap.
+
+The [reserve](docs/reference/delta-reserve.csv) and [off](docs/reference/delta-off.csv) trials used the same unpacked DeltaNet kernels. The first populated the packed layout and held it resident without using it. The second skipped the allocation. Metal allocation fell from 17,823,072,256 to 17,396,187,136 bytes, exactly 407.11 MiB. Time outside GPU execution fell from 3.286 to 2.961 seconds. Of that 0.325-second difference, 0.228 seconds came from selection. GPU execution rose from 44.01 to 44.24 seconds, leaving 177.94 versus 178.29 wall tok/s. Both runs reproduced all 36 replies. The selector changed more between two regular runs than between these memory settings. One sequential comparison cannot establish a memory effect, so production keeps the packed path.
+
+### Direct BF16 weights and a protected precision floor
+
+[The BF16 conversion](https://github.com/mhudecheck/qwen4_a3b_mac/blob/2af6f8e6fb4521742ba7e85f08336e1db4516805/tools/precision/README.md#direct-activation-weighted-bf16-conversion) used both original Kitani expert tensors for layer 0. The 1,610,613,008-byte extraction from revision `850b985a8b6cdad6f2637dcffaa2f8d1dd6e8ce9` had SHA-256 `a4a47a23ced18ace112a8dcbec67ebb90eaf4b4e8c46a381c19c2dad232e91fe`. The native collector accumulated squared input activations across 64 training prefixes, 11,513 positions and 92,104 expert selections. Two experts had no usable measurements and used the layer aggregate. The optimizer used diagonal second moments and coordinate descent, without full cross-feature Hessian terms. The original MLX3 groups were preserved on layers 1–39. The trial used no rotation.
+
+All 971 metadata entries and every byte outside the two replacement tensors matched the original. An independent decoder checked every row against BF16. Gate/up mean row cosine increased from 0.97921 to 0.98228 and down cosine from 0.98080 to 0.98312. The training-weighted squared error fell 43.18% and 62.32% respectively. The 36-task score fell to 23, including eight held out. The run reached 176.58 wall tok/s but only 87.18 passing tok/s. Better weight reconstruction did not predict the resulting greedy answers. This is a one-layer trial. It cannot quantify a full BF16 conversion or establish that double quantization caused the earlier losses.
+
+The old mixed map used Q2 at 20, 23 and 27–37. That last interval covers 11 consecutive layers. Of the five tap indices 20, 24, 28, 32 and 36, four coincide with Q2 layers. The engine captures each tap before attention, so the current layer's expert projection cannot alter its own incoming tap. Earlier changes can propagate to later taps. The initial 178-position calibration neither measured these interactions nor established a universally optimal layer order.
+
+[The planner and BF16 packer](https://github.com/mhudecheck/qwen4_a3b_mac/blob/2af6f8e6fb4521742ba7e85f08336e1db4516805/tools/precision/policy.py) now default to at least Q3 and reject Q2 on layers 20–39. Earlier Q2 selections require the exact set of layers and joint verification evidence. This check validates a supplied report. It does not generate the evidence. The archived unconstrained mode is for reproduction. No new Q2 assignment qualified, and none of the new targets justified refitting the production draft.
+
+### Paired Q2 and causal drafting
+
+[Paired Q2 down projection](https://github.com/mhudecheck/qwen4_a3b_mac/commit/1188e28) reuses the input sums and reads weights across two verifier rows. At width eight, the median GPU time fell from **145.76 to 66.51 µs** including input sums, versus 79.40 µs for paired Q3. It was faster at each tested width from two through eight. The [seven measurements](docs/reference/q2-paired.csv) used four experts shared per row pair, 36 unique experts at width eight, three warmups and nine interleaved batches of 16 iterations. Run `QWEN4_Q2_PAIR_BENCH=1 build/qwen4_m5 verify --seed 0` on the experimental branch. Gate/up, FWHT and the rest of the model are excluded. The paired path uses the same FP32 shared-weight correction as single-token decode. The old path rounded those shared weights to FP16. All four seeds passed 104/104 numerical checks. There is no demonstrated full-model Q2 speedup.
+
+The [32-state causal selector](https://github.com/mhudecheck/qwen4_a3b_mac/blob/b2f64fe4a09389e1ff2aa4ec7c429df49d443866/tools/draft_distill/README.md#causal-selector-prototype) carries earlier token choices forward within each seven-token proposal. It trained on 8,514 causal examples from 64 prompts. On 705 separate validation windows the deployed selector accepted 1,954 of 2,629 proposed tokens. The recurrent selector accepted 1,945 of 2,648. It improved 27 prefixes and shortened 34. Mean emitted tokens fell from 3.7716 to 3.7589 and CPU replay rose from 3.49 to 9.82 µs/window. Native and NumPy replay agreed on all 4,932 choices and 705 widths per arm. This small recurrent head conditions selection on history while keeping the draft features and 16 candidates fixed. It cannot recover tokens missing from that set.
+
+The [experimental branch](https://github.com/mhudecheck/qwen4_a3b_mac/tree/perf/sota-integration) retains the packer, calibration, Q2 and selector work. Production keeps its original weights, Q3 kernels and draft. The new diagnostic binary is separate from ordinary serving. The remaining speed work needs a cheaper target or a proposal model that improves accepted prefixes enough to pay for its own execution.
 
 ## Real checkpoint trials and release decision
 
@@ -319,6 +383,10 @@ The [training and validation results](docs/BENCHMARKS.md#joint-dflash2-selector-
 Both runs produced identical answers. Wall time fell by 91 ms across all 36 tasks, while GPU work increased by 263 ms. The 95% paired task interval for throughput change spans −1.10% to +1.61%. Only seven tasks needed fewer verification cycles. The next fit should account for the cost of every proposed row and evaluate fresh completions before deployment.
 
 The [second-choice replay](docs/BENCHMARKS.md#two-choices-at-a-confidence-cut) found another constraint. A tight top-two split triggered 58 times on the 705 validation cycles, but only 26 of those prefixes were correct up to the proposed fork. Eleven second choices matched the teacher. A branch implementation must also pay for the other 47 attempts and preserve causal state across both continuations. These counts measure opportunities, with no measured speedup yet.
+
+## Verification after the throughput review
+
+The production host suite passed 68/68 with Python 3.12 and NumPy. The default environment passed 60 and skipped eight. Before integrating the host profiler the experimental suite passed 90/90 with NumPy, plus all three recurrent-selector tests. The experimental GPU passed 416 numerical checks over four seeds. The regular worker returned the expected marker, integer and compact JSON through Pi after the final idle-boundary restart. Neither the diagnostic engine nor experimental weights remain active.
 
 ## Remaining work
 
