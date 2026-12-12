@@ -1,0 +1,80 @@
+train	python	Implement winsorize(xs, lo, hi) to clip finite measurements without changing the original list. Reject reversed bounds.
+train	python	Write a context manager that calls a supplied callback on entry and again in a finally block with elapsed monotonic seconds.
+train	python	Write a stable insertion sort supporting an optional key function. Operate on a copy.
+train	python	Implement retry_read(reader, attempts) for a callable that may raise TimeoutError. Re-raise the last error on exhaustion.
+train	python	Write a small immutable dataclass describing a temperature in Celsius. Add a method returning its Fahrenheit equivalent.
+train	python	Implement a finite difference gradient for a function of a list of floats using symmetric perturbations.
+train	python	Create a generator that batches any iterator into tuples of size n with a final short tuple. Validate n.
+train	python	Show a minimal unittest for a function that opens a CSV file. Use mock_open and assert the file mode.
+train	python	Write an async helper with an asyncio semaphore that bounds concurrent calls to a supplied coroutine.
+train	python	Implement a thread-safe monotonic ticket dispenser with a starting value and no global variables.
+train	python	Write choose_weighted(items, weights, rng) using repeated exponential draws. Return one item with probability proportional to a positive weight.
+train	python	Write a decorator that records successful call durations into an injected list, preserving function metadata.
+train	python	Generate a temporary Markdown file with pathlib and read it back inside a context-managed temporary directory. Include a small runnable example.
+train	python	Write a bracketed root finder using bisection. Reject endpoints of the same sign and stop at an absolute tolerance.
+train	python	Write a reservoir sampler for an iterator of unknown length, with an injected random number generator.
+train	python	Write a reusable descriptor that restricts an instance attribute to positive integers. Include an example class.
+train	javascript	Write a debounce utility for UI updates that preserves the receiver and supports cancellation.
+train	javascript	Implement Promise.allSettled using only Promise.all and map. Accept plain values.
+train	javascript	Create a tiny browser component that toggles a button's aria-pressed attribute when activated by click.
+train	javascript	Write an async generator that reads successive pages from a supplied async function accepting an opaque cursor.
+train	javascript	Build a simple publish and subscribe class backed by a Set and return a function that unsubscribes.
+train	javascript	Show how to merge a list of AbortSignals using AbortController and remove listeners when done.
+train	javascript	Implement a Fisher-Yates shuffle that takes a random function and returns a new array.
+train	javascript	Write a comparator for ascending nullable numbers with nulls last. Show two calls to sort.
+train	javascript	Write a small functional compose helper that allows zero or more synchronous single-argument functions.
+train	javascript	Write a memoizer for functions whose sole input is an object. Avoid retaining unused keys indefinitely.
+train	javascript	Implement an animation loop that passes elapsed time in seconds to a supplied render callback. Include a cleanup function.
+train	javascript	Use the Web Audio API to play a quiet 440 Hz tone for half a second after a button click.
+train	javascript	Create a resize observer that keeps a canvas backing resolution in sync with its CSS dimensions and device pixel ratio.
+train	javascript	Implement a custom element that displays its title attribute in an open shadow root and updates on changes.
+train	javascript	Implement a function that races a promise against a timeout and always clears the timer.
+train	javascript	Write a function smooth(series, alpha) implementing exponential smoothing. Explain alpha in a single code comment.
+train	sql	Write CREATE TABLE statements for authors and books using an integer primary key, an author reference and a unique ISBN constraint.
+train	sql	Given albums(album_id,title) and tracks(track_id,album_id), select album titles with no tracks. Use a correlated subquery.
+train	sql	Create an index on tickets(project_id, state, assigned_to) supporting searches only for unresolved tickets with state open.
+train	sql	Create a view showing the sender and recipient names for transfers(from_id,to_id,amount) joined against members(id,name).
+train	sql	For inventory(sku, title, price), increase prices by 5 percent on titles beginning with Blue. Round to two decimals and return the changed rows.
+train	sql	Write an UPSERT into vocab(term, meaning, source) keyed by term. Keep the original meaning if the proposed one is blank.
+train	sql	Show how to create a temporary table from the first twenty rows of products(id, label) in label order with a deterministic tiebreaker.
+train	sql	Write a trigger that records deleted tasks(id, description) in trash(task_id, description).
+train	sql	Select the identifiers present in either blue(id) or green(id) but not both. Use set operators.
+train	sql	Find pairs of items with the same category and different identifiers from items(id, category). Return each pair only once.
+train	sql	Design a table for storing locales with a two-letter primary key, human readable name and a check on writing direction.
+train	sql	Write an update for the table notes(id, body, archived) that sets archived to zero for a given list of three IDs and returns those IDs.
+train	sql	Create a single-row settings table with a check on its key, default theme, and default page size.
+train	sql	Build a query that joins a virtual values table of priorities to tickets(id, priority_code) to produce human readable labels.
+train	sql	Show a transaction moving completed tasks from active(id, complete) to closed(id). Use INSERT SELECT, DELETE and COMMIT.
+train	sql	Use DENSE_RANK to rank runners by ascending elapsed time in trials(runner, heat, seconds) within each heat. Preserve ties.
+train	general	Explain how to use a kitchen scale to compare two ways of measuring flour. Give three clear steps.
+train	general	Write a short museum placard about how a mechanical clock keeps time.
+train	general	Explain why a photograph taken at sunrise may have long shadows. Use everyday language.
+train	general	Plan a small neighborhood book exchange with a single table and four volunteers.
+train	general	Describe the difference between a compiler and an interpreter for a new programmer.
+train	general	Summarize the main tradeoffs of a flat file and a database for recording a personal reading list.
+train	general	Give an intuitive explanation of why a spinning ice skater speeds up when pulling in their arms.
+train	general	Draft a friendly message inviting neighbors to a weekend park cleanup. Leave the exact date open.
+train	general	Create a packing checklist for a one-day watercolor workshop in a studio.
+train	general	Explain how animation frame rate changes the appearance of motion using a bouncing ball.
+train	general	Explain how a pencil sketch can suggest depth using two examples of shading.
+train	general	Describe the difference between a sample and a population using a classroom poll.
+train	general	Offer a short exercise for a writer practicing dialogue between two strangers on a bus.
+train	general	Suggest a simple plan for arranging a community orchestra rehearsal with two short breaks.
+train	general	Explain how a prism creates a rainbow and why different colors separate.
+train	general	Describe two ways to give feedback on a draft essay while respecting the writer's voice.
+validation	python	Implement an iterable arithmetic progression with a configurable stop, positive step and offset. Use a class with __iter__.
+validation	python	Write a deterministic train/test split for a list using random.Random and a supplied seed. Do not mutate the input.
+validation	python	Write a helper to create an equally spaced sequence of floating point samples including both endpoints. Validate the sample count.
+validation	python	Show how to write and read a small gzip-compressed text file with UTF-8 characters in a temporary workspace.
+validation	javascript	Build a lazy image loader with IntersectionObserver. Stop observing each image after its URL is assigned.
+validation	javascript	Write a function that returns a promise for the next click on a supplied element using a single-use listener.
+validation	javascript	Implement an immutable 3-component vector class with dot product and magnitude.
+validation	javascript	Create a browser progress bar updated by a supplied download fraction. Use native HTML progress and update its accessible label.
+validation	sql	Write a query that combines rows from backorders(id,sku) and shipments(id,sku) while labeling the source of each row. Preserve duplicates.
+validation	sql	Define a many-to-many tagging schema with tables for bookmarks, labels and a link table. Include foreign keys.
+validation	sql	Get the title of each movie with a running time longer than the mean for its genre in movies(id,title,minutes,genre).
+validation	sql	Write SQL to replace literal tab characters with four spaces in documents(id,content) only for documents containing tabs.
+validation	general	Explain the purpose of scale bars on maps. Include a one-sentence example with a distance.
+validation	general	Write a brief overview of stop-motion animation for a school art newsletter.
+validation	general	Describe how to run a rehearsal of a conference presentation with two teammates giving feedback.
+validation	general	Explain why a metal spoon can feel cooler than a wooden one in the same room.

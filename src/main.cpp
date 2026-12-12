@@ -1,3 +1,6 @@
+#ifdef QWEN4_DRAFT_COLLECTOR
+#include "draft_distill/capture.hpp"
+#endif
 #include "qwen4/engine.hpp"
 #include "serve_cancel.hpp"
 #include "think_loop_guard.hpp"
@@ -533,6 +536,9 @@ int serve(std::span<char*> args) {
                 while (!sv.empty() && sv.front() == ' ') sv.remove_prefix(1);
             }
             const auto tokens = token_list(sv);
+#ifdef QWEN4_DRAFT_COLLECTOR
+            draft_distill::Request capture(tokens, n, request_sampling.seed);
+#endif
             if (tokens.size() > cmd.engine.max_context_tokens)
                 throw std::invalid_argument("prompt exceeds max_context_tokens");
             // Prefill already predicts the first output, even at full capacity.

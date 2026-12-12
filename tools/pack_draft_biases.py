@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fold fitted DFlash2 group biases into a Q4M5 checkpoint and bind its vocabulary screen."""
+"""Fold fitted DFlash2 group biases and optional selector updates into a Q4M5 checkpoint and bind its vocabulary screen."""
 
 import argparse
 import hashlib
@@ -27,7 +27,36 @@ PROJECTIONS = {
 }
 
 
-def apply_offsets(checkpoint, offsets):
+def apply_selector(checkpoint, entries, offsets, start, end, draft_hash, head_hash):
+    keys = {"4d", "projection", "pred", "pred_ids", "succ", "succ_ids", "draft_sha256", "head_sha256"}
+    if set(offsets.files) != keys:
+        raise ValueError("incomplete joint selector fit")
+    for key, expected in (("draft_sha256", draft_hash), ("head_sha256", head_hash)):
+        actual = offsets[key]
+        if actual.dtype != np.uint8 or actual.shape != (32,) or actual.tobytes() != expected:
+            raise ValueError(f"selector binding mismatch for {key}")
+
+    for key, tensor, rows, cols in (("projection", "hidden_projection.weight", 256, HIDDEN),
+                                    ("pred", "predecessor_codebook", 248320, 256),
+                                    ("succ", "successor_codebook", 248320, 256)):
+        name = "candidate_selector." + tensor
+        entry = entries.get(name)
+        if (entry is None or entry[10] != 2 or entry[1:3] != (rows, cols) or entry[9] != 1
+                or entry[8] != rows * cols * 2 or entry[7] < start or entry[7] + entry[8] > end):
+            raise ValueError(f"invalid half tensor {name}")
+        ids = np.arange(rows) if key == "projection" else offsets[key + "_ids"]
+        values = offsets[key]
+        if (ids.ndim != 1 or not len(ids) or not np.issubdtype(ids.dtype, np.integer)
+                or np.any(ids[1:] <= ids[:-1]) or ids[0] < 0 or ids[-1] >= rows
+                or values.shape != (len(ids), cols) or values.dtype != np.dtype("<f2")
+                or not np.isfinite(values).all()):
+            raise ValueError(f"invalid selector rows for {name}")
+        for index, row in zip(ids, values):
+            checkpoint.seek(entry[7] + int(index) * cols * 2)
+            checkpoint.write(row)
+
+
+def apply_offsets(checkpoint, offsets, draft_hash=None, head_hash=None):
     checkpoint.seek(0)
     header = HEADER.unpack(read_exact(checkpoint, HEADER.size))
     if not header[0].startswith(b"Q4M5"):
@@ -39,11 +68,17 @@ def apply_offsets(checkpoint, offsets):
         entries[entry[0].split(b"\0", 1)[0].decode()] = entry
 
     keys = {f"{layer}{site}" for layer in range(5) for site in PROJECTIONS}
-    if not offsets.files or len(set(offsets.files)) != len(offsets.files) or set(offsets.files) - keys:
+    file_bytes = os.fstat(checkpoint.fileno()).st_size
+    if not offsets.files or len(set(offsets.files)) != len(offsets.files):
+        raise ValueError("expected unique, nonempty offsets")
+    if "projection" in offsets.files:
+        apply_selector(checkpoint, entries, offsets, checkpoint.tell(), file_bytes, draft_hash, head_hash)
+    elif set(offsets.files) - keys:
         raise ValueError("expected bias arrays named by layer (0–4) and projection (q, o, g, u, d)")
 
-    file_bytes = os.fstat(checkpoint.fileno()).st_size
     for key in offsets.files:
+        if key not in keys:
+            continue
         name, rows, cols = PROJECTIONS[key[1]]
         name = f"layers.{key[0]}.{name}"
         entry = entries.get(name)
@@ -92,7 +127,7 @@ def pack(draft, screen, offsets, output_draft, output_screen):
         source.seek(0)
         copyfileobj(source, patched)
         patched.flush()
-        apply_offsets(patched, deltas)
+        apply_offsets(patched, deltas, draft_hash, head_hash)
         patched.flush()
         os.fsync(patched.fileno())
         patched.seek(0)
@@ -114,7 +149,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--draft", type=Path, required=True, help="original Q4M5 DFlash2 checkpoint")
     parser.add_argument("--screen", type=Path, required=True, help="Q4DS projected vocabulary bound to the draft")
-    parser.add_argument("--offsets", type=Path, required=True, help="NPZ containing a bias offset for each Q4 group")
+    parser.add_argument("--offsets", type=Path, required=True, help="NPZ with Q4 group offsets or a joint draft_distill fit")
     parser.add_argument("--output-draft", type=Path, required=True)
     parser.add_argument("--output-screen", type=Path, required=True)
     args = parser.parse_args()

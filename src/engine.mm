@@ -1,3 +1,6 @@
+#ifdef QWEN4_DRAFT_COLLECTOR
+#include "draft_distill/capture.hpp"
+#endif
 #include "engine_sampling.hpp"
 #include "fused_layers.hpp"
 #include "mtp.hpp"
@@ -3690,6 +3693,18 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         bonus_token = pred[accepted];
     }
     const std::uint32_t committed = accepted + 1; // 1..M
+#ifdef QWEN4_DRAFT_COLLECTOR
+    if (draft_distill::tape && !do_sample && spec.mode == SpeculativeMode::dflash2 && prompt_drafts.empty()) {
+        static_assert(H == 2048 && max_spec_m == 8 && dflash2_intermediate_size == 6144 &&
+                      dflash2_conv_group_size == 16 && dflash2_selector_rank == 256 && dflash2_selector_top_k == 16);
+        const auto& dp = *dflash2_plan;
+        draft_distill::record(pos, current_token, K, M, committed, mapped<const std::uint32_t>(rt, sp.argmax_out),
+            mapped<const float>(rt, sp.mixed), mapped<const float>(rt, dp.h_buf),
+            mapped<const float>(rt, dp.mlp_inter), mapped<const float>(rt, dp.dyn_buf),
+            mapped<const float>(rt, dp.proj_h), mapped<const float>(rt, dp.topk_out_vals),
+            mapped<const std::uint32_t>(rt, dp.topk_out_ids));
+    }
+#endif
 
     // 4. Base rollback (only if committed < M) and MTP KV catchup (only if needed).
     // In unified single-residency mode, fuse both into ONE command buffer (disjoint buffers,

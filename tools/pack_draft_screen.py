@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-import mlx.core as mx
 import numpy as np
 
 from pack_qwen4 import ENTRY, HEADER, read_exact
@@ -47,6 +46,8 @@ def decode_rows(rows):
 
 
 def fit_basis(activations):
+    import mlx.core as mx
+
     data = np.load(activations, mmap_mode="r", allow_pickle=False)
     if data.ndim < 2 or data.shape[-1] != HIDDEN:
         raise ValueError(f"Expected an activation array ending in {HIDDEN} channels")
@@ -63,6 +64,8 @@ def fit_basis(activations):
 
 
 def pack(target, draft, activations, output):
+    import mlx.core as mx
+
     head = target_head(target)
     head_hash = hashlib.sha256(head).digest()
     with draft.open("rb") as stream:
