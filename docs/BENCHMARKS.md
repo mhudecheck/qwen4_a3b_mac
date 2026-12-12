@@ -737,6 +737,45 @@ Four cycles across the two rounds used full prompt proposals and needed no draft
 
 The repeat used 2.19 seconds less GPU time and 0.21 seconds more outside measured GPU work. The change between two runs of the same binary was larger than the gain from caching commands. A cold 23,559-token request also reproduced the passing 637-token solution at 970.69 prefill and 139.79 decode tok/s. The Neural Engine handled 23,552 Engram rows and 2,840 draft-context rows. [Recompute the paired and release results](../tools/coding_suite/README.md#audit-a-published-run)
 
+#### Selective fast math and FP32 matrix projections
+
+The [experiment branch](https://github.com/mhudecheck/qwen4_a3b_mac/blob/8375b5a/docs/PROJECTION_TRIALS.md) provides separate flags for these two changes. Neither is enabled in the Pi release. Both reduced GPU time per verifier cycle slightly. Both also changed answers, increased the number of cycles needed and failed the coding gate.
+
+Each trial used a separate 36-task comparison on the same M5 Pro. A diagnostic worker alternated order within task pairs and selected the trial only for matching benchmark requests. It cleared cached verifier and draft commands before either arm to avoid replaying commands recorded for the other arithmetic. Both controls matched all 36 prior answers at `aafb392`. Temperature was zero, contexts were fresh, reasoning was off and the output limit was 768 tokens. Each table records the actual lengths and hashes for that arm. The task count is small and there is only one round per experiment.
+
+| Native run | Wall tok/s | GPU tok/s | Passing tok/s | Passed | Held out | Tokens | Cycles | Tokens/cycle | Eight-row verifier GPU ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Fast math control](reference/selective-math-control.csv) | 181.14 | 194.52 | 143.75 | 31/36 | 9/12 | 8,415 | 1,973 | 4.265 | 25.44 |
+| [Nine fast kernels](reference/selective-math-trial.csv) | 174.24 | 187.66 | 125.08 | 28/36 | 9/12 | 8,447 | 2,069 | 4.083 | 25.38 |
+| [QSA control](reference/qsa-fp32-control.csv) | 173.54 | 190.46 | 137.72 | 31/36 | 9/12 | 8,415 | 1,973 | 4.265 | 25.95 |
+| [FP32 matrix QSA](reference/qsa-fp32-trial.csv) | 172.74 | 187.53 | 82.55 | 23/36 | 5/12 | 8,542 | 2,053 | 4.161 | 25.50 |
+
+The last column divides the sum of `m8_verify_gpu_ns` by the sum of `m8_cycles` and converts to milliseconds. It includes rollback when needed and excludes draft work. The width distribution and rejection positions changed with the answers. The stage differences therefore include changes in workload. The complete coding results determine release eligibility.
+
+**Selective fast math.** [The compiler](../src/metal4_runtime.mm) accepts a subset of the requested entry points. It compiles an additional library only where the source exports a selected kernel. All other entry points use the original library, including those from the same file. [The device regression](../tests/metal_compile.cpp) dispatches two neighboring functions and reads the compiler's math mode from each. It also checks conflicting options, duplicate names, invalid selections and recovery. Standard serving and verification use safe math and precise functions.
+
+An initial broad selection failed six native tests on seed 1. The failures covered hyperconnections, DeltaNet state, Q3 gate/up, Q3 down and two QSA paths. The narrower selection enabled both DeltaNet verifier input projections plus DFlash2 RMS normalization, Q4 linear and gated MLP projections, dynamic convolution and three attention kernels. Ranking and token selection stayed precise. All four seeds passed 101/101 native checks. In live coding, 29 replies changed. Four tasks regressed and one recovered. The JavaScript score fell from 12/12 to 9/12. The average eight-row draft GPU time was 2.165 ms on the control and 2.164 ms on the trial. The earlier isolated projection measurements do not predict a comparable whole-engine speedup.
+
+**FP32 QSA.** The earlier matrix prototype kept its activations and accumulator in FP32 but rounded the adjusted Q4 bias and reconstructed weights to FP16. The deployed packed projection performs both operations in FP32. The new matrix kernel preserves that precision while computing eight output channels across eight token positions. Unused input columns repeat the last live row and have no output stores. The order of addition still differs.
+
+The [isolated experiment](reference/qsa-matrix-precision.csv) compared layers 3, 19 and 39 on the real checkpoint at widths two through eight. Each median includes the input packing needed by its path. Each variant ran nine warmups and 27 timed calls in rotating order. Weight repacking ran before timing. All four projection buffers contribute to each fixture's error. Across 21 fixtures, the largest absolute difference from the deployed projection fell from 0.00015541 to 0.00000501. The median relative L2 error fell from 0.00000826 to 0.00000079. Repacking the FP32 variant's operands gave byte-identical results to the unpacked matrix path.
+
+| Rows | Deployed packed µs | Matrix with FP16 weights µs | Matrix with FP32 weights µs | Prepacked FP32 matrix µs |
+|---:|---:|---:|---:|---:|
+| 2 | 53.62 | 82.08 | 86.54 | 84.71 |
+| 3 | 58.17 | 70.33 | 74.17 | 72.71 |
+| 4 | 66.96 | 70.58 | 74.46 | 72.75 |
+| 5 | 76.33 | 70.75 | 74.38 | 73.08 |
+| 6 | 87.08 | 70.75 | 74.50 | 73.08 |
+| 7 | 97.46 | 71.42 | 74.79 | 73.04 |
+| 8 | 107.88 | 70.75 | 74.54 | 72.88 |
+
+The live trial used the FP32 matrix kernel without a second weight copy for six to eight rows. Narrower batches kept the installed packed projection. The branch passed all 101 checks on four seeds, including the direct comparison of query/gate, key, value and indexer projections with padded dispatches. In coding, 27 replies changed, ten previously passing answers failed and two previous failures recovered. Python dropped from 11/12 to 6/12, JavaScript from 12/12 to 8/12, and SQLite improved from 8/12 to 9/12. A smaller projection error does not guarantee the same decisions after quantized cache writes and subsequent layers.
+
+Two matrix answers reached the 768-token output cap. The first attempt exposed a counting error in the benchmark and was discarded. The [corrected runner](../tools/coding_suite/bench.py) requires exactly 767 timed decode tokens for these replies. Prefill predicts the first token and a capped reply has no final EOS. Both were counted as failures in the full rerun. The remaining replies use the original stop-token check.
+
+**Strict release.** The [uninstrumented worker at `fe673c3`](reference/strict-fe673c3.csv) completed the 36 fresh tasks in 47.91 decode seconds, with 44.05 seconds on the GPU. It matched every previous answer, length, finish reason and verdict, including the five known failures. Throughput was 175.64 wall, 191.03 GPU and 139.38 passing tok/s. The 12 held-out tasks ran at 174.35 wall tok/s. The per-kernel compilation interface leaves all the release arithmetic unchanged.
+
 #### Expanding only the active expert routes
 
 The Q3 gate/up projection counts the set bits in each expert's request mask and expands the routes inside the existing compile-time specialization. It visits active rows in ascending order and still looks up the destination slot separately for each row. The native regression checks an expert shared between rows 1 and 3, with two different output slots, and verifies that every other routed slot retains its sentinel value.

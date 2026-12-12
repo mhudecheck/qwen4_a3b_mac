@@ -1,26 +1,26 @@
 # Qwen4 A3B on M5 Pro
 
-Technical review for December 11, 2026. The current native Pi release is `aafb392` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+Technical review for December 11, 2026. The current native Pi release is `fe673c3` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Release assessment
 
-**Keep the native Kitani profile for Pi.** The [first run](docs/reference/draft-aafb392.csv) reached **168.63 wall tok/s** and the [repeat](docs/reference/draft-aafb392-repeat.csv) reached **175.58**. Across both runs, throughput was **172.04 wall tok/s**, **184.19 GPU tok/s** and **136.52 passing tok/s**. Each matched all 36 previous replies and passed 31 executable checks, including nine of the 12 held-out tasks. SQLite accounts for four of the five failures. Metal runs the main model and draft. The Neural Engine handles Engram and draft-context projections.
+**Keep the native Kitani profile for Pi.** The [strict release](docs/reference/strict-fe673c3.csv) reached **175.64 wall tok/s**, **191.03 GPU tok/s** and **139.38 passing tok/s**. It matched all 36 previous replies and passed **31/36**, including **9/12** held out. SQLite accounts for four of the five failures. Metal runs the main model and draft. The Neural Engine handles Engram and draft-context projections.
 
 The reference release at `17758c6` delivered **180.12 decode tok/s** and **142.94 passing tok/s** on 36 fresh coding tasks. It passed 31, including nine of the 12 held-out tasks. All replies matched the earlier **182.41 tok/s** DeltaNet run, which remains the highest recorded rate on this suite. The parallel mixer improved wall throughput by 1.70% in its paired comparison. The routed expert kernel added 0.99% in two further paired rounds. [Mixer comparison](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Expert comparison](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Per-task timings and reply hashes](docs/reference/experts-17758c6.csv)
 
-| Same 8,415 generated tokens | Earlier DeltaNet peak | Reference `17758c6` | Audit `9b6ad69` | Experts `717ed57` | Draft replay `aafb392`, first |
-|---|---:|---:|---:|---:|---:|
-| Wall decode time | 46.13 s | 46.72 s | 47.78 s | 46.99 s | 49.90 s |
-| Measured GPU time | 43.56 s | 42.95 s | 43.86 s | 43.56 s | 46.78 s |
-| Wall time outside measured GPU work | 2.58 s | 3.77 s | 3.92 s | 3.43 s | 3.12 s |
-| GPU decode tok/s | 193.20 | 195.92 | 191.85 | 193.18 | 179.88 |
-| Held-out wall decode tok/s | 180.34 | 179.17 | 174.44 | 175.27 | 167.09 |
+| Same 8,415 generated tokens | Earlier DeltaNet peak | Reference `17758c6` | Audit `9b6ad69` | Experts `717ed57` | Draft replay `aafb392`, first | Strict `fe673c3` |
+|---|---:|---:|---:|---:|---:|---:|
+| Wall decode time | 46.13 s | 46.72 s | 47.78 s | 46.99 s | 49.90 s | 47.91 s |
+| Measured GPU time | 43.56 s | 42.95 s | 43.86 s | 43.56 s | 46.78 s | 44.05 s |
+| Wall time outside measured GPU work | 2.58 s | 3.77 s | 3.92 s | 3.43 s | 3.12 s | 3.86 s |
+| GPU decode tok/s | 193.20 | 195.92 | 191.85 | 193.18 | 179.88 | 191.03 |
+| Held-out wall decode tok/s | 180.34 | 179.17 | 174.44 | 175.27 | 167.09 | 174.35 |
 
-**The fastest full run is still the earlier DeltaNet build.** The first run of `aafb392` was 7.56% below that peak. Compared with `717ed57`, GPU time increased by 3.22 seconds while the time outside measured GPU work fell by 0.31 seconds. In the [controlled comparison](docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding), changing only draft recording improved wall throughput by 0.57%. Control rates also shifted between sessions. These measurements locate the slowdown in GPU execution without identifying its cause.
+**The fastest full run is still the earlier DeltaNet build.** The current run was 3.71% below that peak. Of the 1.78 extra seconds of wall time, about 0.49 seconds were on the GPU and 1.28 seconds were outside measured GPU execution. These are separate sessions. The timing variation between the two `aafb392` runs was larger than the gap to the peak. The [paired comparison](docs/BENCHMARKS.md#replaying-metal-commands-during-speculative-decoding) isolates the effect of draft command reuse, which improved wall throughput by 0.57%.
 
 The reference run took 0.58 seconds longer than the earlier peak, with 1.19 extra seconds outside measured GPU work. That interval includes CPU execution and waiting. Comparing separate sessions cannot isolate the effect of scheduling or memory pressure. The paired comparisons alternate request order and keep weights, prompts and output settings fixed. [Earlier run](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands)
 
-**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 21.85 seconds sooner than the first release run. GPU work alone exceeded that budget by 18.73 seconds on the first run and 16.54 seconds on the repeat. Reducing host overhead alone cannot close the gap.
+**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 19.86 seconds sooner than the current release run. GPU work alone exceeded that budget by 16.00 seconds. Reducing host overhead alone cannot close the gap.
 
 In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds across 1,973 verifier cycles. At that target cost, free drafting and rollback would still require at least 5.92 output tokens per cycle, up from 4.27. The 425 fully accepted eight-row cycles in that trace averaged 270.1 tok/s, 2.95 ms per cycle over budget. [Cost by verifier width](docs/BENCHMARKS.md#cost-of-fully-accepted-verifier-cycles)
 
@@ -119,7 +119,7 @@ An older hybrid A3B profile measured 127.1–132.3 wall decode tok/s on a coding
 
 ### Independent audit of the release tables
 
-The [tracked runner](tools/coding_suite/README.md) recomputes every rate below from per-task measurements. Each release generated the same 8,415 tokens across 36 tasks. All 36 SHA-256 reply hashes, decoded lengths, finish reasons and verdicts matched across the seven tables. The local executable checker also reproduced all 36 verdicts from the saved replies for `17758c6`.
+The [tracked runner](tools/coding_suite/README.md) recomputes every rate below from per-task measurements. Each release generated the same 8,415 tokens across 36 tasks. All 36 SHA-256 reply hashes, decoded lengths, finish reasons and verdicts matched across the eight tables. The local executable checker also reproduced all 36 verdicts from the saved replies for `17758c6`.
 
 | Standard worker | Decode time | GPU time | Wall tok/s | Passing tok/s | Held-out tok/s |
 |---|---:|---:|---:|---:|---:|
@@ -130,6 +130,7 @@ The [tracked runner](tools/coding_suite/README.md) recomputes every rate below f
 | [Input reuse and wide gate/up](docs/reference/experts-717ed57.csv) | 46.99 s | 43.56 s | 179.08 | 142.12 | 175.27 |
 | [Draft replay](docs/reference/draft-aafb392.csv) | 49.90 s | 46.78 s | 168.63 | 133.82 | 167.09 |
 | [Same build, repeat](docs/reference/draft-aafb392-repeat.csv) | 47.93 s | 44.59 s | 175.58 | 139.34 | 171.70 |
+| [Strict math at `fe673c3`](docs/reference/strict-fe673c3.csv) | 47.91 s | 44.05 s | 175.64 | 139.38 | 174.35 |
 
 The measurements vary more across sessions than many of the kernel gains. For example, the standard worker at `17758c6` ran 6.4% faster than the preceding release in separate sessions. The controlled comparison found a 0.99% gain for the kernel. Use the paired comparison to estimate the change attributable to the code. GPU time is reconstructed from rounded per-task rates.
 
@@ -164,9 +165,9 @@ All three held-out failures were SQLite tasks. The highest-value quality check i
 
 | Check | Evidence and remaining scope |
 |---|---|
-| Host checks | Public header checks, bounds, reasoning guard, draft shortlist and packer output passed. Python 3.12 with NumPy passed 53/53 tests, including 39 serving tests. [Hosted build history](https://github.com/mhudecheck/qwen4_a3b_mac/actions/workflows/build.yml) |
+| Host checks | Public header checks, bounds, reasoning guard, draft shortlist and packer output passed. Python 3.12 with NumPy passed 54/54 tests, including 39 serving tests. [Hosted build history](https://github.com/mhudecheck/qwen4_a3b_mac/actions/workflows/build.yml) |
 | Coding fixtures | All 36 reference answers passed. The checker rejected 36 constant answers, 36 truncated answers and 12 targeted mistakes. The 114 fixed and 288 seeded function cases check outputs and input preservation. SQLite runs 74 queries with empty and reordered data. [Fixtures and restrictions](tools/coding_suite/README.md#check-the-fixtures-on-macos) |
-| Native Metal | All four seeds passed 101/101 checks on both `717ed57` and `aafb392`. The additional check compares gate/up output bytes and shared coefficients for every route count at widths two through eight. The old seed-2 rank reversal was in the serial FP32 reference. Accumulating the exactly representable fixture weights in double precision before rounding preserves the strict ID comparison. [Original scores and resolution](docs/RELEASE_CHECKS.md#seed-2-penalized-top-k) |
+| Native Metal | All four seeds passed 101/101 checks on `717ed57`, `aafb392` and `fe673c3`. The additional check compares gate/up output bytes and shared coefficients for every route count at widths two through eight. The old seed-2 rank reversal was in the serial FP32 reference. Accumulating the exactly representable fixture weights in double precision before rounding preserves the strict ID comparison. [Original scores and resolution](docs/RELEASE_CHECKS.md#seed-2-penalized-top-k) |
 | Verifier semantics | The default CLI verifier uses the canonical single-token target for greedy parity. Pi enables batched verification for speed. `--consistent-verify` aligns arithmetic across supported widths, and the paired checks establish parity between the specific release arms. Near-tie selections can still vary across verifier paths. [Parity investigation](docs/RELEASE_CHECKS.md#two-token-parity-finding-and-correction) |
 | Metal prefill failure | The reported timeout coincided with a second full-size worker on the 24 GiB machine. The serving fix splits long prefill submissions and retries once with a smaller chunk on a fresh worker before the first response token. A failure after streaming begins is reported to the client. After the update a new worker processed a 224,919-token prefill at 872.66 prompt tokens/s. This checks completion on one long input. It does not measure retrieval accuracy. Later runs completed at 20,558 and 23,559 input tokens. A 17,974-token record lookup completed but returned the adjacent value. [Timeout investigation](docs/BENCHMARKS.md#metal-prefill-timeout-recovery) |
 | Repetitive reasoning | The reported loop triggered the guard after 248 tokens in tokenizer replay. Live recovery returned the expected integer, JSON array and executable SQL statement. A structured tool call was truncated at 128 output tokens and passed at 192. Strict-format coverage has one remaining regex failure from a separate retry-instruction fixture. [Guard and retry results](docs/BENCHMARKS.md#reply-format-after-a-reasoning-retry) |
@@ -219,6 +220,19 @@ The target already reused commands. The draft still encoded five layers, the lan
 
 The cold recording cost matters. Reusing a rollback saved about 20 µs per warm step, but recording a new one added about 93 µs. Short coding requests barely broke even on that stage. Draft replay saved roughly 100 µs per warm step at a recording premium of 108 µs. Both paired rounds improved end to end. The separate timing of draft work explains only part of the total wall-time change. The [offline audit](tools/coding_suite/replay.py) reconstructs the rates and uncertainty intervals from the task tables.
 
+## Projection arithmetic and coding quality
+
+The [two projection experiments](docs/BENCHMARKS.md#selective-fast-math-and-fp32-matrix-projections) both passed the native numerical suite on four seeds. Both lost executable coding checks. The release uses safe arithmetic throughout. The [experimental branch](https://github.com/mhudecheck/qwen4_a3b_mac/blob/8375b5a/docs/PROJECTION_TRIALS.md) has the two trial options for reproduction.
+
+| Arithmetic change | Wall tok/s | Tokens per cycle | Coding checks | Held out | Replies changed |
+|---|---:|---:|---:|---:|---:|
+| Selective fast math | 181.14 → 174.24 | 4.27 → 4.08 | 31 → 28 | 9 → 9 | 29/36 |
+| FP32 matrix QSA for 6–8 rows | 173.54 → 172.74 | 4.27 → 4.16 | 31 → 23 | 9 → 5 | 27/36 |
+
+The [new compilation API](include/qwen4/metal4_runtime.hpp) allows individual kernels in a shared Metal file to use fast math. The trial left ranking and recurrent state updates precise. It saved less than 0.1 ms on the average eight-row verifier call while adding 96 verifier cycles across the suite.
+
+In QSA, retaining FP32 bias and weight reconstruction reduced the [maximum projection error](docs/reference/qsa-matrix-precision.csv) by about 31 times. The order of accumulation still changed. The eight-row verifier took 0.46 ms less, but two replies ran to the cap. Only 23 answers passed. Passing throughput fell from 137.72 to 82.55 tok/s. Future projection changes should compare the first differing token and the cost of producing a working answer alongside the kernel latency.
+
 ## Remaining work
 
 1. **Reduce target cost and improve accepted tokens per cycle together.** The instrumented stage profile makes routed experts the largest measured target block at eight rows. Packing another expert input layout increased isolated gate/up time by 2.20%, including the transpose. An earlier held-out replay capped out at an estimated 262.0 tok/s even with perfect proposals at the available widths and the costs used in that replay. Wider drafts, branch verification and learned suffix predictors need fresh trajectory benchmarks with executable checks before they can justify a release. [Stage profile](docs/BENCHMARKS.md#time-by-native-verifier-stage) · [DeltaNet and expert packing](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands) · [Held-out replay](docs/BENCHMARKS.md#direct-block-prediction-from-target-activations)
@@ -231,7 +245,7 @@ The cold recording cost matters. Reusing a rollback saved about 20 µs per warm 
 The first three commands audit the published results and test the fixtures without loading model weights. The remaining commands check the local listener, test strict responses with a fixed system prompt and open Pi. For a fresh 36-task run, see the [exact launch flags, artifacts and benchmark command](tools/coding_suite/README.md#measure-the-running-profile). Keep one full-size worker on this 24 GiB machine. Run checkpoint-backed tests separately from interactive inference. [Manual release gates](docs/RELEASE_CHECKS.md#manual-m5-gates)
 
 ```sh
-python3 -B tools/coding_suite/bench.py --csv docs/reference/draft-aafb392.csv --compare docs/reference/experts-17758c6.csv
+python3 -B tools/coding_suite/bench.py --csv docs/reference/strict-fe673c3.csv --compare docs/reference/experts-17758c6.csv
 python3 -B tools/coding_suite/replay.py
 make test-coding-suite
 curl -fsS http://127.0.0.1:8080/health
