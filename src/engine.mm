@@ -1148,6 +1148,13 @@ struct Qwen4Engine::Impl {
         return timing.gpu_ms;
     }
 
+    BufferSlice screen_scratch() {
+        auto& scores = sequence->screen_scores;
+        if (!scores.buffer.id)
+            scores = sequence->arena.elements(std::uint64_t{dflash2_block_size - 1u} * V);
+        return scores;
+    }
+
     void ensure_dflash2_plan() {
         if (dflash2_plan || !dflash2_cache.loaded || !sequence) return;
         auto plan = std::make_unique<DFlash2Plan>(rt);
@@ -1190,13 +1197,7 @@ struct Qwen4Engine::Impl {
         if (dflash2_cache.screen.basis.buffer.id) {
             using W = DraftScreenWeights;
             plan->screen.projected = mem.elements(max_k_drafts * W::rank);
-            if (options.approx_target_screen) {
-                auto& scores = sequence->screen_scores;
-                if (!scores.buffer.id) scores = sequence->arena.elements(max_k_drafts * V);
-                plan->screen.scores = scores;
-            } else {
-                plan->screen.scores = mem.elements(max_k_drafts * V);
-            }
+            plan->screen.scores = screen_scratch();
             plan->screen.rms = mem.elements(max_k_drafts);
             plan->screen.candidates = mem.elements<TokenId>(max_k_drafts * W::partitions * W::picks);
             plan->screen.ordered_vals = mem.elements(max_k_drafts * W::merge_groups * dflash2_selector_top_k);
@@ -1395,7 +1396,12 @@ struct Qwen4Engine::Impl {
             plan->qsa_query = mem.elements<Half>(std::uint64_t{max_spec_m} * Q);
             plan->qsa_gate = mem.elements<Half>(std::uint64_t{max_spec_m} * Q);
             plan->qsa_idx_q = mem.elements<Half>(std::uint64_t{max_spec_m} * indexer_n_heads * indexer_head_dim);
-            plan->qsa_idx_scores = mem.elements(std::uint64_t{max_spec_m} * group_cap);
+            // The draft has finished before target verification. All attention
+            // layers finish before an optional target screen uses these bytes.
+            const auto index_bytes = std::uint64_t{max_spec_m} * group_cap * sizeof(float);
+            const auto scores = dflash2_cache.screen.basis.buffer.id ? screen_scratch() : BufferSlice{};
+            plan->qsa_idx_scores = scores.size_bytes >= index_bytes
+                ? sub_slice(scores, 0, index_bytes) : mem.take(index_bytes, "QSA index scores");
             plan->qsa_selected = mem.elements<std::int32_t>(std::uint64_t{max_spec_m} * indexer_max_selected);
             plan->qsa_partial_o = mem.elements(
                 std::uint64_t{max_spec_m} * num_attention_heads * SpecVerifyPlan::qsa_partitions * head_dim);
@@ -1423,9 +1429,8 @@ struct Qwen4Engine::Impl {
             plan->argmax_out = mem.elements<std::uint32_t>(std::uint64_t{max_spec_m} * 2);
             if (dflash2_cache.loaded) plan->dflash2_taps = mem.elements(std::uint64_t{max_spec_m} * dflash2_fc_in_dim);
             if (options.approx_target_screen) {
-                ensure_dflash2_plan();
                 plan->head_screen = dflash2_cache.screen;
-                plan->head_scores = sequence->screen_scores;
+                plan->head_scores = scores;
             }
             spec_plan = std::move(plan);
         }
@@ -1720,9 +1725,17 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
             throw std::runtime_error("Q4_G64 DFlash2 checkpoint requires Metal 4 MPP support");
     }
 
-    // Account for P2.1 load-time repacked HC mix_up weights (81 base + 3 MTP).
-    const std::uint64_t hc_extra =
-        types.at(std::string(hf_keys::lm_head)) == DType::Q4_G64 ? (2 * num_hidden_layers + 1) * hc_repacked_up_bytes : 0;
+    // Keep the verifier working set flat. Only pack HC normalization when
+    // sharing the index scratch with draft scores saves at least that much.
+    constexpr auto mixers = 2u * num_hidden_layers + 1u;
+    constexpr auto norms_bytes = std::uint64_t{mixers} * SH * sizeof(Half);
+    constexpr auto draft_scores = std::uint64_t{dflash2_block_size - 1u} * V * sizeof(float);
+    const auto index_bytes = std::uint64_t{max_spec_m} *
+        ceil_div(p.options.max_context_tokens, indexer_compress_ratio) * sizeof(float);
+    const bool q4_head = types.at(std::string(hf_keys::lm_head)) == DType::Q4_G64;
+    const bool pack_norms = q4_head && !p.options.draft_screen.empty() && p.options.consistent_verify &&
+                            norms_bytes <= index_bytes && index_bytes <= draft_scores;
+    const auto hc_extra = (q4_head ? mixers * hc_repacked_up_bytes : 0u) + (pack_norms ? norms_bytes : 0u);
     const std::uint64_t mtp_extra = has_mtp ? 3 * hc_repacked_up_bytes : 0;
     const auto engram_stride = peek_engram_row_stride(files.engram);
     const auto screen_bytes = p.options.draft_screen.empty() ? 0u
@@ -1795,7 +1808,7 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
             return it == skipped_hc_up.end() ? nullptr : file.address(it->second->offset);
         };
         p.model_cache.resolve(p.weights, lookup, file.address(file.lookup(*embed).offset),
-                              p.streamer.get(), 0, host_hc_up);
+                              p.streamer.get(), 0, host_hc_up, pack_norms);
         if (pack_delta) p.model_cache.pack_delta_verifier_weights(p.weights);
 #ifdef QWEN4_HOST_TIMING
         if (delta_mode == "reserve") {

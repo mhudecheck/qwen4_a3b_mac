@@ -1,6 +1,6 @@
 # Direct hyperconnection output for attention
 
-Set `QWEN4_HC_DIRECT=1` before starting the native process to try the verifier path. The switch is read once when recording the first eligible batch. It defaults off. The experiment starts from `399ac47` and requires no model changes.
+The native verifier now emits attention inputs directly whenever the following projection uses a packed layout. Its coalesced normalization path runs when sharing score scratch saves at least the space the packed factors use. The original experiment used two process switches at `a62b764`. The production build selects these paths automatically.
 
 ## What changes
 
@@ -44,7 +44,7 @@ Seeds 0–3 passed the bitwise checks. The fixture cannot establish whole-model 
 
 ## Coalesced normalization factors
 
-`QWEN4_HC_NORM=1` enables a second independent experiment for all 81 verifier mixers. At load time it stores the same FP16 `1 + norm` used by the down projection in adjacent SIMD lanes. This costs 16 KiB per mixer, or 1,327,104 bytes total. A dedicated four-SIMD kernel reads those factors in contiguous vectors and retains the width-eight split into two four-row tiles. The up projection still uses the original norm for its FP32 addition. The new kernel also specializes dispatch for native dimensions, so the measurements include both changes.
+The second experiment used `QWEN4_HC_NORM=1` for all 81 verifier mixers. At load time it stores the same FP16 `1 + norm` used by the down projection in adjacent SIMD lanes. This costs 16 KiB per mixer, or 1,327,104 bytes total. A dedicated four-SIMD kernel reads those factors in contiguous vectors and retains the width-eight split into two four-row tiles. The up projection still uses the original norm for its FP32 addition. The new kernel also specializes dispatch for native dimensions, so the measurements include both changes.
 
 Enable **both** environment switches for the combined experiment. The standalone fixture selects variants explicitly. The `both` case exercises the two attention layouts and all five taps. The `mlp` and `final` cases exercise the down optimization with ordinary row-major output, with injection enabled and disabled respectively.
 

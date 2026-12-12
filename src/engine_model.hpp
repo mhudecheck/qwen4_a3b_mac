@@ -1,7 +1,6 @@
 #pragma once
 #include "engine_ops.hpp"
 #include "hc_norm.hpp"
-#include <cstdlib>
 #include "ane_ple.hpp"
 #include "ane_draft_context.hpp"
 #include "q4m5_loader.hpp"
@@ -95,7 +94,7 @@ struct ModelCache {
     template<class Lookup, class HostHcUp = std::nullptr_t>
     void resolve(Arena& weights, Lookup lookup, const std::byte* mapped_embed,
                  const engram::EngramStreamer* streamer, std::uint64_t seed,
-                 HostHcUp host_hc_up = nullptr) {
+                 HostHcUp host_hc_up = nullptr, bool pack_norms = false) {
         auto& rt = weights.rt;
         pipes.resolve(rt);
         embed = lookup(hf_keys::embed_tokens, "");
@@ -187,8 +186,7 @@ struct ModelCache {
             const auto repacked_all = weights.take(q4_mixers.size() * hc_repacked_up_bytes, "HC repacked mix_up");
             auto* dst_base = rt.map_shared(repacked_all).data();
             constexpr std::uint64_t norm_bytes = SH * sizeof(Half);
-            const auto* option = std::getenv("QWEN4_HC_NORM");
-            const auto norms = option && std::string_view(option) == "1"
+            const auto norms = pack_norms
                 ? weights.take(q4_mixers.size() * norm_bytes, "HC down normalization") : BufferSlice{};
             for (std::size_t idx = 0; idx < q4_mixers.size(); ++idx) {
                 auto* mw = q4_mixers[idx].first;
@@ -398,7 +396,7 @@ struct Sequence {
     // + pending target hidden taps [<=max_spec_m, 5*H]. Invariant: dflash2_kv_pos + dflash2_pending_count == tokens.size().
     std::array<BufferSlice, dflash2_num_layers> dflash2_k_cache{};
     std::array<BufferSlice, dflash2_num_layers> dflash2_v_cache{};
-    // A screened verifier and the draft share the catalog score scratch.
+    // Draft and target passes never need index scores and screen logits together.
     // Verifier commands can outlive the request-local draft plan.
     BufferSlice screen_scores{};
     BufferSlice dflash2_pending_taps{};
