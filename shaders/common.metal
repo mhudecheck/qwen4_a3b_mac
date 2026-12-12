@@ -3616,4 +3616,110 @@ kernel void logits_argmax_stripes_kernel(constant LmHeadParams& p [[buffer(0)]],
         nonfinite[index] = bad;
     }
 }
+// Each SIMD holds eight output rows by eight verifier positions in FP32.
+// A lane reads 16 contiguous nibbles from each Q4 group. The corresponding
+// activation fragment uses the same permutation of K, with no weight repack.
+inline uint hc_fragment_row(uint lane) { return ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u); }
+inline uint hc_fragment_col(uint lane) { return ((lane & 1u) << 1u) | ((lane >> 1u) & 4u); }
+
+template <bool Down>
+inline float2 hc_matrix_tile(device const float* input, device const uchar* weight,
+                             device const half* norm, uint first_block, uint rows, uint lane) {
+    constexpr uint k = Down ? 8192u : 256u;
+    const uint r = hc_fragment_row(lane), c = hc_fragment_col(lane);
+    const uint x0 = min(c, rows - 1u) * k, x1 = min(c + 1u, rows - 1u) * k;
+    auto acc = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (uint b = first_block; b < first_block + (Down ? 8u : 4u); ++b) {
+        const half2 meta = reinterpret_cast<device const half2*>(weight + k / 2u)[b];
+        const half bias = half(fma(8.0f, float(meta.x), float(meta.y)));
+        const uint2 codes = reinterpret_cast<device const uint2*>(weight)[4u * b + (c >> 1u)];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; ++i) {
+            const uint pair = ((i < 4u ? codes.x : codes.y) >> (8u * (i & 3u))) & 255u;
+            const uint bits = (pair & 15u) | ((pair & 240u) << 12);
+            const half2 q = as_type<half2>(bits | 0x64006400u) - half2(1032.0h);
+            half2 w = fma(q, half2(meta.x), half2(bias));
+            if constexpr (Down)
+                w *= half2(1.0h) + reinterpret_cast<device const half2*>(norm)[b * 32u + c * 4u + i];
+            const uint idx = b * 64u + (r >> 1u) * 16u + (r & 1u) + i * 2u;
+            simdgroup_matrix<float, 8, 8> wf, xf;
+            wf.thread_elements()[0] = float(w.x);
+            wf.thread_elements()[1] = float(w.y);
+            xf.thread_elements()[0] = input[x0 + idx];
+            xf.thread_elements()[1] = input[x1 + idx];
+            simdgroup_multiply_accumulate(acc, wf, xf, acc);
+        }
+    }
+    return float2(acc.thread_elements()[0], acc.thread_elements()[1]);
+}
+
+// 16 SIMDs cover four partial products for each of four streams. Reduce
+// within the tile before applying the stream's canonical inverse RMS.
+kernel void hc_matrix_down_kernel(constant HyperConnParams& p [[buffer(0)]],
+        device const float* streams [[buffer(1)]], device const half* norm [[buffer(2)]],
+        device const float* squares [[buffer(3)]], device const uchar* down [[buffer(4)]],
+        device const uchar* inject [[buffer(5)]], device float* low_out [[buffer(6)]],
+        device float* inject_out [[buffer(7)]], uint group [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+        uint simds [[simdgroups_per_threadgroup]]) {
+    const uint width = p.compute_injection ? 260u : 256u;
+    if (p.rows < 6u || p.rows > 8u || p.hidden_size != 2048u || p.hc_lowrank != 256u ||
+        p.hc_count != 4u || simds != 16u || group * 8u >= width) return;
+    const uint r = group * 8u + hc_fragment_row(lane), c = hc_fragment_col(lane);
+    const auto row = r < 256u ? down + r * 4608u : inject + (r & 3u) * 4608u;
+    threadgroup float2 partial[16][32];
+    partial[sg][lane] = hc_matrix_tile<true>(streams, row, norm, sg * 8u, p.rows, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u || r >= width || c >= p.rows) return;
+    float2 terms[4];
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 4u; ++s) {
+        const uint i = s * 4u;
+        const float2 x = (partial[i][lane] + partial[i + 1u][lane]) +
+                         (partial[i + 2u][lane] + partial[i + 3u][lane]);
+        const float2 sq(squares[c * 4u + s], squares[min(c + 1u, p.rows - 1u) * 4u + s]);
+        terms[s] = x * rsqrt(sq * (1.0f / 2048.0f) + p.eps);
+    }
+    const float2 z = ((terms[0] + terms[1]) + (terms[2] + terms[3])) * 0.25f;
+    for (uint m = 0u; m < 2u && c + m < p.rows; ++m) {
+        const float gate = qwen_sigmoid<true>(z[m]);
+        if (r < 256u) low_out[(c + m) * 256u + r] = z[m] * gate;
+        else inject_out[(c + m) * 4u + (r & 3u)] = 2.0f * gate;
+    }
+}
+
+// Each pair of output columns already has contiguous groups of four
+// stream rows in the M=1 repack. Keep gating and stream reduction in registers.
+kernel void hc_matrix_up_kernel(constant HyperConnParams& p [[buffer(0)]],
+        device const float* streams [[buffer(1)]], device const half* norm [[buffer(2)]],
+        device const float* squares [[buffer(3)]], device const float* low [[buffer(4)]],
+        device const uchar* weights [[buffer(5)]], device float* next [[buffer(6)]],
+        device float* mixed [[buffer(7)]], uint group [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+        uint simds [[simdgroups_per_threadgroup]]) {
+    const uint tile = group * simds + sg;
+    if (tile >= 1024u || p.rows < 6u || p.rows > 8u || p.hidden_size != 2048u ||
+        p.hc_count != 4u || p.hc_lowrank != 256u) return;
+    if (tile == 0u && p.compute_injection && lane < p.rows * 4u) next[lane] = 0.0f;
+    const uint r = tile * 8u + hc_fragment_row(lane), c = hc_fragment_col(lane);
+    const uint s = r & 3u, col = r >> 2u;
+    const float2 z = hc_matrix_tile<false>(low, weights + r * 144u, norm, 0u, p.rows, lane);
+    const uint idx = s * 2048u + col;
+    float2 value = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 2u; ++j) {
+        const uint m = min(c + j, p.rows - 1u);
+        const float sq = squares[m * 4u + s];
+        const float inv = (p.reserved[0] & hc_flag_packed_streams) ? sq : rsqrt(sq * (1.0f / 2048.0f) + p.eps);
+        const float x = streams[m * 8192u + idx];
+        value[j] = qwen_sigmoid<true>(z[j]) * ((x * inv) * (1.0f + float(norm[idx])));
+    }
+    value += simd_shuffle_xor(value, 2u);
+    value += simd_shuffle_xor(value, 4u);
+    if (s == 0u && c < p.rows) {
+        mixed[c * 2048u + col] = value.x * 0.25f;
+        if (c + 1u < p.rows) mixed[(c + 1u) * 2048u + col] = value.y * 0.25f;
+    }
+}
+
 #endif // QWEN4_Q4_HELPERS_ONLY

@@ -1,4 +1,5 @@
 #include "spec_verify.hpp"
+#include <cstdlib>
 
 namespace qwen4::engine_detail {
 // Batched target verification for two to eight rows using reusable Metal commands.
@@ -7,6 +8,24 @@ void encode_spec_hc(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVer
     HyperConnParams hp{M, H, S, R, rms_norm_eps, std::uint32_t(injection),
                              {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
     const std::uint32_t projections = R + (injection ? S : 0u);
+    // Explicit A/B experiment only. This changes the order of FP32 sums at
+    // widths 6..8 even if consistent routing and attention are requested.
+    static const bool matrix = [] {
+        const auto value = std::getenv("QWEN4_HC_MATRIX");
+        return value && std::string_view(value) == "1";
+    }();
+    if (matrix && M >= 6u && M <= 8u) {
+        static_assert(H == 2048u && S == 4u && R == 256u);
+        const auto squares = plan.stream_sq[sq_in_idx];
+        launch(rt, pipes.get<stream_sq_init>(), hp, {S, M}, tg256, groups, {plan.streams, squares});
+        launch(rt, pipes.get<hc_matrix_down>(), hp, {ceil_div(projections, 8u)}, Grid{512}, groups,
+               {plan.streams, w.norm.slice, squares, w.down.slice, injection ? w.inject.slice : plan.dummy,
+                plan.low, injection ? plan.inject : plan.dummy});
+        launch(rt, pipes.get<hc_matrix_up>(), hp, {H / 16u}, tg256, groups,
+               {plan.streams, w.norm.slice, squares, plan.low, w.up_repacked,
+                plan.stream_sq[sq_in_idx ^ 1u], plan.mixed});
+        return;
+    }
     auto down_input = plan.streams;
     auto norm_input = plan.stream_sq[sq_in_idx];
     if (M >= 6u) {

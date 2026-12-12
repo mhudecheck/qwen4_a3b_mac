@@ -74,6 +74,13 @@ check-headers:
 	        -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c++ -; \
 	done
 
+.PHONY: bench-hc-matrix
+bench-hc-matrix: build/hc_matrix
+	./build/hc_matrix
+
+build/hc_matrix: tests/hc_matrix.mm build/verify/fixtures.cpp.o build/metal4_runtime.mm.o $(HEADERS) $(wildcard src/*.hpp src/verify/*.hpp) Makefile | build
+	$(CXX) -Iinclude -Isrc $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) $(filter %.mm %.o,$^) -o $@ $(FRAMEWORKS) $(LDLIBS)
+
 .PHONY: test-q3-clipping
 test-q3-clipping: build/test-q3-clipping
 	./build/test-q3-clipping
@@ -148,6 +155,6 @@ bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/qwen4_host_timing $(HOST_TIMING_OBJECTS) $(HOST_TIMING_OBJECTS:.o=.d) build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/hc_matrix build/qwen4_host_timing $(HOST_TIMING_OBJECTS) $(HOST_TIMING_OBJECTS:.o=.d) build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include $(OBJECTS:.o=.d) $(HOST_TIMING_OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)
