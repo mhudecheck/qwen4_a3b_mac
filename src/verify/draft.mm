@@ -1290,7 +1290,15 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                     std::array<TokenId, 7> got_path{};
                     std::array<float, 7 * 16> got_scores{};
                     SelectorCodebook pred_rows(pred_cb.data(), 4), succ_rows(succ_cb.data(), 16);
-                    for (auto id : {7u, 7u, 23u, 7u}) {
+                    // The five rows map to the same four-way set. Touching
+                    // token 7 protects it when token 71 displaces token 23.
+                    const auto* hot = succ_rows.row(7);
+                    const auto* cold = succ_rows.row(23);
+                    (void)succ_rows.row(39);
+                    (void)succ_rows.row(55);
+                    check.require(succ_rows.row(7) == hot && succ_rows.row(71) == cold && succ_rows.row(7) == hot,
+                                  "selector cache failed to retain the recently used row");
+                    for (auto id : {7u, 23u, 39u, 55u, 71u, 7u}) {
                         const auto* source = succ_cb.data() + id * dflash2_selector_rank;
                         check.require(std::memcmp(succ_rows.row(id), source, dflash2_selector_rank * sizeof(Half)) == 0,
                                       "selector row cache returned the wrong token after a collision");
@@ -1307,7 +1315,7 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                                                  direct_path.data(), direct_scores.data());
                     check.require(got_path == direct_path && got_scores == direct_scores,
                                   "selector row cache changed scores or draft tokens");
-                    // Force all 16 candidates into one cache slot, plus a
+                    // Force all 16 candidates into one cache set, plus a
                     // duplicate and a masked tail, and compare every FP32 bit.
                     {
                         std::array<std::uint32_t, 16> ids;

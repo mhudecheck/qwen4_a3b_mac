@@ -17,12 +17,37 @@ class SelectorCodebook {
     static constexpr auto rank = dflash_shape::dflash2_selector_rank;
     static constexpr auto width = dflash_shape::dflash2_selector_top_k;
     using Half = _Float16;
-    struct Entry {
-        std::uint32_t token = ~0u;
-        std::array<Half, rank> values;
+    static constexpr unsigned ways = 4;
+    struct alignas(32) Set {
+        std::array<std::uint32_t, ways> tags{~0u, ~0u, ~0u, ~0u};
+        std::array<std::uint32_t, ways> last{};
     };
     const Half* source_ = nullptr;
-    std::vector<Entry> cache_;
+    std::vector<Set> sets_;
+    std::vector<std::array<Half, rank>> cache_;
+    std::uint32_t clock_ = 0;
+
+    // The four tags and ages fit in a single cache line. Keep the payloads
+    // separate so replacing a row only copies its 512 bytes of FP16 values.
+    const Half* lookup(std::uint32_t token, const std::uint32_t*& tag) {
+        const auto index = token % sets_.size();
+        auto& set = sets_[index];
+        const auto match = vceqq_u32(vld1q_u32(set.tags.data()), vdupq_n_u32(token));
+        // A zero result means a miss. Otherwise the lane is encoded as 1..4.
+        constexpr uint32x4_t lanes{1, 2, 3, 4};
+        auto way = vmaxvq_u32(vandq_u32(match, lanes)) - 1;
+        if (way >= ways) {
+            const auto age = vsubq_u32(vdupq_n_u32(clock_), vld1q_u32(set.last.data()));
+            const auto oldest = vceqq_u32(age, vdupq_n_u32(vmaxvq_u32(age)));
+            way = vmaxvq_u32(vandq_u32(oldest, lanes)) - 1;
+            auto& dst = cache_[index * ways + way];
+            std::memcpy(dst.data(), source(token), sizeof(dst));
+            set.tags[way] = token;
+        }
+        set.last[way] = ++clock_;
+        tag = &set.tags[way];
+        return cache_[index * ways + way].data();
+    }
 
     const Half* source(std::uint32_t token) const {
         return source_ + std::size_t{token} * rank;
@@ -36,16 +61,12 @@ class SelectorCodebook {
 
 public:
     SelectorCodebook() = default;
-    SelectorCodebook(const Half* source, std::size_t capacity) : source_(source), cache_(capacity) {}
+    SelectorCodebook(const Half* source, std::size_t capacity)
+        : source_(source), sets_(capacity / ways), cache_(sets_.size() * ways) {}
 
     const Half* row(std::uint32_t token) {
-        if (cache_.empty()) return source(token);
-        auto& entry = cache_[token % cache_.size()];
-        if (entry.token != token) {
-            std::memcpy(entry.values.data(), source(token), sizeof(entry.values));
-            entry.token = token;
-        }
-        return entry.values.data();
+        const std::uint32_t* tag = nullptr;
+        return sets_.empty() ? source(token) : lookup(token, tag);
     }
 
     // One lane per candidate. Transpose four half rows before conversion to
@@ -53,19 +74,16 @@ public:
     std::array<float, width> dots(const float* query, const std::uint32_t* ids) {
         static_assert(width == 16 && rank % 4 == 0);
         const Half* rows[width];
-        for (unsigned k = 0; k < width; ++k) {
-            if (k + 1 < width && ids[k + 1] < config::vocab_size) {
-                const auto next = ids[k + 1];
-                if (cache_.empty() || cache_[next % cache_.size()].token != next)
-                    __builtin_prefetch(source(next));
-            }
-            rows[k] = ids[k] < config::vocab_size ? row(ids[k]) : source_;
-        }
-        // Later lookups can evict earlier candidates from the same cache slot.
-        if (!cache_.empty()) {
+        if (sets_.empty()) {
             for (unsigned k = 0; k < width; ++k)
-                if (ids[k] < config::vocab_size && cache_[ids[k] % cache_.size()].token != ids[k])
-                    rows[k] = source(ids[k]);
+                rows[k] = ids[k] < config::vocab_size ? source(ids[k]) : source_;
+        } else {
+            const std::uint32_t* tags[width]{};
+            for (unsigned k = 0; k < width; ++k)
+                rows[k] = ids[k] < config::vocab_size ? lookup(ids[k], tags[k]) : source_;
+            // A later lookup may evict an earlier candidate in the same set.
+            for (unsigned k = 0; k < width; ++k)
+                if (ids[k] < config::vocab_size && *tags[k] != ids[k]) rows[k] = source(ids[k]);
         }
         float32x4_t sum[4]{};
         for (unsigned r = 0; r < rank; r += 4) {
