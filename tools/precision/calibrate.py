@@ -1,4 +1,4 @@
-"""Collect one layer's diagonal activation moments from training-only QDF1 records."""
+"""Collect one or all layers' activation moments in one pass over training-only QDF1 prefixes."""
 import argparse
 import json
 import os
@@ -35,31 +35,76 @@ def training_ids(tapes):
         yield ids[:256]
 
 
+LAYERS, EXPERTS, HIDDEN, INTERMEDIATE = 40, 256, 2048, 512
+
+
+def read_layer(stream, positions, layer):
+    values = EXPERTS * (HIDDEN + INTERMEDIATE)
+    size = 8 * (values + EXPERTS)
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError(f"truncated capture at layer {layer}")
+    moments = np.frombuffer(data, dtype="<f8", count=values)
+    counts = np.frombuffer(data, dtype="<u8", offset=8 * values)
+    if np.any(counts > positions) or counts.sum() != 8 * positions:
+        raise ValueError(f"incomplete grouped capture at layer {layer}")
+    if not np.isfinite(moments).all() or moments.min() < 0:
+        raise ValueError(f"invalid activation moments at layer {layer}")
+    offset = EXPERTS * HIDDEN
+    return moments[:offset].reshape(EXPERTS, HIDDEN), moments[offset:].reshape(EXPERTS, INTERMEDIATE), counts
+
+
+def capture(base, engram, tapes, output, layer):
+    layers = range(LAYERS) if layer is None else [layer]
+    output.mkdir(exist_ok=True, parents=True)
+    paths = [output / f"{index}.npz" for index in layers]
+    for dest in paths:
+        if os.path.lexists(dest):
+            raise FileExistsError(dest)
+    examples = list(training_ids(tapes))
+    positions = sum(map(len, examples))
+    if not positions:
+        raise ValueError("no training prefixes")
+    print(len(examples), "train prefixes,", positions, "tokens", flush=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        temp = Path(tmp)
+        prompts = temp / "prompts.ids"
+        prompts.write_text("".join(" ".join(map(str, seq)) + "\n" for seq in examples))
+        command = [ROOT / "build/collect_hessian", base.resolve(), engram.resolve(),
+                   "all" if layer is None else str(layer), prompts.resolve()]
+        # Drain one layer at a time. Keep the 200 MiB native accumulator out
+        # of Python's heap and publish nothing until the entire run succeeds.
+        with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE) as proc:
+            for index, dest in zip(layers, paths):
+                gate, down, counts = read_layer(proc.stdout, positions, index)
+                print(index, "routed counts (min, median, max)", counts.min(), np.median(counts), counts.max())
+                np.savez(temp / dest.name, gate=gate, down=down, counts=counts)
+            if proc.stdout.read(1):
+                raise ValueError("unexpected trailing calibration data")
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, command)
+
+        published = []
+        try:
+            for dest in paths:
+                os.link(temp / dest.name, dest)
+                published.append(dest)
+        except OSError:
+            for dest in published:
+                if dest.exists() and dest.samefile(temp / dest.name):
+                    dest.unlink()
+            raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("base", "engram", "tapes", "output"):
         parser.add_argument(arg, type=Path)
-    parser.add_argument("--layer", type=int, required=True, choices=range(40))
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--layer", type=int, choices=range(LAYERS))
+    mode.add_argument("--all-layers", action="store_true", help="write 0.npz through 39.npz")
     args = parser.parse_args()
-    args.output.mkdir(exist_ok=True, parents=True)
-    dest = args.output / f"{args.layer}.npz"
-    if dest.exists():
-        raise FileExistsError(dest)
-    examples = list(training_ids(args.tapes))
-    print(len(examples), "train prefixes,", sum(map(len, examples)), "tokens", flush=True)
-    with tempfile.TemporaryDirectory(dir=args.output) as temp:
-        prompts = Path(temp) / "prompts.ids"
-        prompts.write_text("".join(" ".join(map(str, seq)) + "\n" for seq in examples))
-        data = subprocess.check_output([ROOT / "build/collect_hessian", args.base.resolve(),
-                                        args.engram.resolve(), str(args.layer), prompts.resolve()], cwd=ROOT)
-        gate, down, counts = np.split(np.frombuffer(data, dtype="<f8"), [256*2048, 256*(2048+512)])
-        counts = counts.view("<u8")
-        if counts.size != 256 or counts.sum() != 8*sum(map(len, examples)):
-            raise ValueError("incomplete grouped capture")
-        print("Routed counts (min, median, max)", counts.min(), np.median(counts), counts.max())
-        partial = Path(temp) / "diag.npz"
-        np.savez(partial, gate=gate.reshape(256, 2048), down=down.reshape(256, 512), counts=counts)
-        os.link(partial, dest)
+    capture(args.base, args.engram, args.tapes, args.output, args.layer)
 
 
 if __name__ == "__main__":
