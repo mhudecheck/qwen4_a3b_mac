@@ -6,8 +6,11 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 | Check | Result |
 |---|---|
+| Native release `717ed57` | The [36-task table](reference/experts-717ed57.csv) matched every audit reply and passed 31/36 and 9/12 held out. Decode reached 179.08 wall, 193.18 GPU and 142.12 passing tok/s. Pi returned `PI_READY` after an idle-boundary restart. |
+| Expert kernels | All [84 fixtures](reference/q3-expert-routes.csv) and [72 wider gate/up repeats](reference/q3-gate-wide.csv) agreed byte for byte. The [paired comparison](BENCHMARKS.md#routing-and-input-reuse-at-717ed57) preserved all 72 answers and 3,946 verifier cycles per arm. |
+| Cold coding at `717ed57` | All 23,559 prompt tokens were new. The same 637-token answer passed at 146.41 decode tok/s with both Neural Engine projections active. Context parking, rollback, sequence reset and checkpoint replay passed before the worker loaded. |
 | Audit release `9b6ad69` | The [fresh coding table](reference/audit-9b6ad69.csv) passed 31/36 and 9/12 held out at 176.12 wall tok/s and 139.76 passing tok/s. All 36 digests, lengths, finish reasons and verdicts matched `17758c6`. [Separate parked measurement](BENCHMARKS.md#audit-release-on-the-m5-pro) |
-| Native Metal verification | Seeds 0, 1, 2 and 3 each passed 100/100. Tests cover over-dispatched grids, row-specific penalties, selector cache collisions and exact top-k IDs. [Seed 2 investigation](#seed-2-penalized-top-k) |
+| Native Metal verification | Seeds 0, 1, 2 and 3 each passed 101/101 on `717ed57`. Tests cover all route multiplicities at widths two through eight, over-dispatched grids, row-specific penalties, selector cache collisions and exact top-k IDs. [Seed 2 investigation](#seed-2-penalized-top-k) |
 | Python unit tests | Python 3.12 with NumPy passed 53/53, including all 39 serving tests. The default interpreter passed 50 and skipped three NumPy tests. |
 | Host and HTTP regressions | Public headers, reasoning guard, draft shortlist, bounds and packer checks passed. HTTP tests cover XML indentation, bounded chunked uploads, clean disconnects, cross-batch stops, retry scope and fast profile selection. |
 | Runtime and shader helpers | `build/test-metal-compile` passed compiler error ordering, failure recovery and stable pipeline IDs. All centered and uncentered Q4 nibbles matched, including signed extremes. Both sigmoid paths passed saturation and special-value checks. |
@@ -137,4 +140,4 @@ Measured post-calibration maxima for the combined five-layer DFlash2 case:
 
 ### Refactor boundary
 
-`src/verify/` owns shared fixtures, comparison policy, standalone indexer/ranking, LM Q4 and MPP matmul checks and CPU reference helpers. `src/bench/` owns benchmark sequencing, Engram overlap and the end-to-end driver. Engine-coupled GPU integration suites and microkernel launch helpers still live in `src/engine.mm`: extracting them by exporting sequence banks, pipeline tables, or private weight plans merely to reduce the line count would widen the interface. No `.mm` file is included by another translation unit. Further extraction should follow a stable private contract and preserve these gates.
+The [engine split](../wiki.md#engine-structure-and-routed-expert-review) at `6ac5b4e` passed a separate build and all 100 prior seed-one checks before the kernel changes. Checkpoint mapping, target verification, MTP and DFlash2 now compile independently. Five GPU integration suites live in `src/verify/` alongside shared fixtures and CPU reference helpers. The shared plans and pipeline declarations are private to `src/`. The public engine API stayed unchanged. No implementation file includes another implementation file.

@@ -26,9 +26,14 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | Two expert rounds, general kernel | 172.83 | 137.15 | 167.67 | 31/36 |
 | Two expert rounds, specialized at 2–6 rows | 174.54 | 138.51 | 170.31 | 31/36 |
 | Expert release at `17758c6` | 180.12 | 142.94 | 179.17 | 31/36 |
-| [**Audit release at `9b6ad69`**](docs/BENCHMARKS.md#audit-release-on-the-m5-pro) | **176.12** | **139.76** | **174.44** | **31/36** |
+| [Audit release at `9b6ad69`](docs/BENCHMARKS.md#audit-release-on-the-m5-pro) | 176.12 | 139.76 | 174.44 | 31/36 |
+| Paired input sums, control | 176.27 | 139.88 | 172.27 | 31/36 |
+| Paired input sums, candidate | 177.10 | 140.55 | 174.28 | 31/36 |
+| [**Native release at `717ed57`**](docs/BENCHMARKS.md#routing-and-input-reuse-at-717ed57) | **179.08** | **142.12** | **175.27** | **31/36** |
 
-Each optimization was tested against its own control. Packing QSA inputs improved wall throughput by 1.08%, caching selector rows by 1.34%, parallel hyperconnection mixing by 1.70% and the routed expert specialization by 0.99%. The gains came from separate comparisons with identical replies within each pair. Passing throughput includes time spent on failed replies. All profiles passed 9 of 12 held-out checks. [Expert results](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Mixer results](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Per-task results](docs/reference/experts-17758c6.csv)
+The [full release](docs/reference/experts-717ed57.csv) reproduced all 36 replies and passed the cold 23,559-token coding check at 146.41 decode tok/s. The paired input-sum comparison measured a 0.47% wall-rate increase. Its 95% interval includes zero. The release also enables native interleaved gate/up at seven and eight rows. [Code review](wiki.md)
+
+Each earlier optimization was tested against its own control. Packing QSA inputs improved wall throughput by 1.08%, caching selector rows by 1.34%, parallel hyperconnection mixing by 1.70% and the routed expert specialization by 0.99%. The gains came from separate comparisons with identical replies within each pair. Passing throughput includes time spent on failed replies. All profiles passed 9 of 12 held-out checks. [Expert results](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Mixer results](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Per-task results](docs/reference/experts-17758c6.csv)
 
 The expert release at `17758c6` passed the cold 23,559-token coding check at 147.21 decode tok/s with both Neural Engine projections active. Metal now reads committed draft rows directly from the original projection after a rejection. On complete 32-row calls, tiled transfers cut draft-context latency by 25.09% and Engram latency by 9.70%. The updated native suite passes 100/100 checks on each of seeds 0 through 3. The new rank reference uses double precision for the dot products and still requires exact token IDs. [Neural Engine results](docs/BENCHMARKS.md#tiled-neural-engine-transfers) · [Release checks](docs/RELEASE_CHECKS.md#current-m5-pro-results)
 
@@ -319,7 +324,7 @@ The native server loads Q4M5 checkpoints. The published mixed-format GSQ-RCO GGU
 ## Repository Layout
 
 - `include/qwen4/` — Core engine, Metal 4 runtime, Q4M5 checkpoint format, and Engram streamer headers
-- `src/` — Engine (`engine.mm`), Metal 4 runtime (`metal4_runtime.mm`), CLI (`main.cpp`), FP32 CPU reference (`cpu_ref.cpp`), NVMe Engram streamer (`engram_streamer.cpp`)
+- `src/` — Engine and sequence management (`engine.mm`), checkpoint loading (`q4m5_loader.mm`), target verification (`spec_verify.mm`), draft encoders (`dflash2.mm` and `mtp.mm`), Metal 4 runtime (`metal4_runtime.mm`), CLI (`main.cpp`), FP32 CPU reference (`cpu_ref.cpp`), NVMe Engram streamer (`engram_streamer.cpp`)
 - `shaders/` — Metal 4.0 compute shaders (`common.metal`, `deltanet_kernels.metal`, `qsa_kernels.metal`, `moe_kernels.metal`, `ple_engram_kernels.metal`, `dflash2_kernels.metal`)
 - `tools/` — Checkpoint packers (`pack_mlx_qwen4.cpp`, `pack_mtp_qwen4.cpp`, `pack_dflash2_qwen4.cpp`, `pack_qwen4.py`), CLI runner (`run_a3b.py`), OpenAI server (`serve_openai.py`)
 - `docs/` & `reference/` — Architecture references and design review notes

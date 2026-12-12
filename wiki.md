@@ -1,26 +1,26 @@
 # Qwen4 A3B on M5 Pro
 
-Technical review for December 11, 2026. The benchmark baseline is the native Pi worker at `17758c6` on a 24 GiB M5 Pro with macOS 26.6.2. This release parallelizes the hyperconnection mixer and routed expert projections, and reads the Neural Engine’s draft output in place after partial acceptance. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+Technical review for December 11, 2026. The current native Pi release is `717ed57` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Release assessment
 
-**Keep the native Kitani profile for Pi.** The [latest full coding run](docs/reference/audit-9b6ad69.csv) on `9b6ad69` reached **176.12 wall tok/s**, **191.85 GPU tok/s** and **139.76 passing tok/s**. All 36 responses matched `17758c6`, including the same five failures. The older DeltaNet run still holds the wall-clock record for fresh code. SQLite is the largest accuracy gap. The current data supports the two Neural Engine projections in production. The full draft and target still depend on Metal.
+**Keep the native Kitani profile for Pi.** The [deployed build](docs/reference/experts-717ed57.csv) reached **179.08 wall tok/s**, **193.18 GPU tok/s** and **142.12 passing tok/s**. It matched all 36 previous replies and passed 31 executable checks, including nine of the 12 held-out tasks. SQLite accounts for four of the five failures. Metal runs the main model and draft. The Neural Engine handles Engram and draft-context projections.
 
 The reference release at `17758c6` delivered **180.12 decode tok/s** and **142.94 passing tok/s** on 36 fresh coding tasks. It passed 31, including nine of the 12 held-out tasks. All replies matched the earlier **182.41 tok/s** DeltaNet run, which remains the highest recorded rate on this suite. The parallel mixer improved wall throughput by 1.70% in its paired comparison. The routed expert kernel added 0.99% in two further paired rounds. [Mixer comparison](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Expert comparison](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Per-task timings and reply hashes](docs/reference/experts-17758c6.csv)
 
-| Same 8,415 generated tokens | Earlier DeltaNet peak | Reference `17758c6` | Audit `9b6ad69` |
-|---|---:|---:|---:|
-| Wall decode time | 46.13 s | 46.72 s | 47.78 s |
-| Measured GPU time | 43.56 s | 42.95 s | 43.86 s |
-| Wall time outside measured GPU work | 2.58 s | 3.77 s | 3.92 s |
-| GPU decode tok/s | 193.20 | 195.92 | 191.85 |
-| Held-out wall decode tok/s | 180.34 | 179.17 | 174.44 |
+| Same 8,415 generated tokens | Earlier DeltaNet peak | Reference `17758c6` | Audit `9b6ad69` | Current `717ed57` |
+|---|---:|---:|---:|---:|
+| Wall decode time | 46.13 s | 46.72 s | 47.78 s | 46.99 s |
+| Measured GPU time | 43.56 s | 42.95 s | 43.86 s | 43.56 s |
+| Wall time outside measured GPU work | 2.58 s | 3.77 s | 3.92 s | 3.43 s |
+| GPU decode tok/s | 193.20 | 195.92 | 191.85 | 193.18 |
+| Held-out wall decode tok/s | 180.34 | 179.17 | 174.44 | 175.27 |
 
-The audit run was 2.22% slower than the reference. Of the 1.06 additional seconds, 0.91 were spent on the GPU and 0.15 outside measured GPU work. The measurements do not isolate the cause of that difference. The [separate live test](docs/BENCHMARKS.md#audit-release-on-the-m5-pro) reached 165.15 tok/s across the same 36 tasks, with Pi's longer conversation parked each time. Its 31 passes and all reply hashes matched the reference. Compare the fresh runs for speed.
+The latest rate is 1.68% above the audit run and 1.82% below the DeltaNet peak. The current build and the peak each spent about 43.56 seconds on the GPU. The difference is almost entirely outside measured GPU execution. Against `17758c6`, the current build saved about 0.34 seconds outside GPU work but used 0.61 seconds more on the GPU. These separate sessions show where the time went. Only the [paired comparison](docs/BENCHMARKS.md#routing-and-input-reuse-at-717ed57) isolates the effect of reusing input sums.
 
 The reference run took 0.58 seconds longer than the earlier peak, with 1.19 extra seconds outside measured GPU work. That interval includes CPU execution and waiting. Comparing separate sessions cannot isolate the effect of scheduling or memory pressure. The paired comparisons alternate request order and keep weights, prompts and output settings fixed. [Earlier run](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands)
 
-**300 tok/s remains open.** This workload would need to finish decoding in 28.05 seconds. The audit run spent 43.86 seconds on the GPU, leaving a 15.81-second gap even if every other cost disappeared.
+**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 18.94 seconds sooner. The current GPU work alone exceeds that budget by 15.51 seconds. Reducing host overhead alone cannot close the gap.
 
 In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds across 1,973 verifier cycles. At that target cost, free drafting and rollback would still require at least 5.92 output tokens per cycle, up from 4.27. The 425 fully accepted eight-row cycles in that trace averaged 270.1 tok/s, 2.95 ms per cycle over budget. [Cost by verifier width](docs/BENCHMARKS.md#cost-of-fully-accepted-verifier-cycles)
 
@@ -55,8 +55,8 @@ The release gate is a fresh, complete 36-task run with at least 31 executable pa
 | Shader math | [One Q4 decoder](shaders/q4_decode.h) handles both bias conventions. Target kernels pair centered nibbles with an adjusted bias. DFlash2 uses the original bias with unsigned nibbles. Blindly subtracting eight would alter draft logits. The [shared sigmoid](shaders/math_utils.h) bounds the exponential and preserves both established rounding orders. Metal tests cover all 16 nibble values, extreme inputs, infinities, zero and NaN. |
 | Compilation | [The runtime](src/metal4_runtime.mm) bounds simultaneous compilation to four tasks, waits for all of them, checks exports in a fixed order and publishes pipelines together. A failed batch leaves the existing IDs intact. Median setup for 135 already-cached entry points fell from 25.78 to 11.81 ms. The [comparison](docs/BENCHMARKS.md#preparing-cached-metal-pipelines) excludes weight loading and decode. |
 | Telemetry | [StepStats](include/qwen4/engine.hpp) travels with each decode result. Prefill sums Engram stalls across chunks. The CLI reads residency from the engine it is reporting. A later request on another engine can no longer replace these measurements. |
-| Q3 dispatch | The all-row down-projection kernel runs in verification fixtures. Production uses paired projection for even widths 4–8 and the general kernel for the other widths. Count actual shared expert visits per width before estimating savings. A one-read implementation still needs stream-level parity and complete coding measurements. |
-| Hyperconnections | At six or more rows the first kernel also packs streams for later reads. Eliminating that launch must preserve both the reduction and the packed layout. Removing just the sum of squares leaves the input transformation unaccounted for. |
+| Q3 dispatch | [The batched verifier](src/spec_verify.mm) reuses FP32 input sums across 2,048 outputs at widths two and four through eight. The single-row kernel stays faster at width three than computing sums for two pairs. The native gate/up path covers all interleaved widths two through eight. [Measured trade-offs](docs/BENCHMARKS.md#routing-and-input-reuse-at-717ed57) |
+| Hyperconnections | At six or more rows the first kernel packs streams and computes inverse norms. The [up projection](shaders/common.metal) clears the next square buffer when injection is enabled. Attention still adds squares at widths two and three. The [verifier](src/spec_verify.mm) skips the attention reduction at four or more rows. Any fusion must preserve the reduction order and the packed layout. |
 | Pipelining | The last target logits determine the next anchor. Early Neural Engine projection overlaps the tail of the verifier. Submitting the next draft before that decision requires explicit prediction or a device-side handoff, plus a way to discard rejected work. |
 
 ## Serving stack and model choice
@@ -84,7 +84,7 @@ The localhost health check and process inspection during this review showed the 
 | Prefill | Chunkwise WY DeltaNet, tiled QSA and indexer attention, and grouped MoE execute on Metal. Large prompt chunks submit groups of four transformer layers while keeping the token tile size. [Prefill benchmark](README.md#1-prefill-chunkwise-wy-parallel-deltanet--81-gqampp32-qsa--m5-mpp-densemoe---prefill-chunk-512) |
 | QSA verification | The native path shares Q4 key and value loads across neighboring queries and split boundaries, specializes dense attention for the native head shape, and projects pairs of QSA channels from transposed FP32 inputs. All 21 projection fixtures matched bit for bit. The packed projection cut median isolated GPU time by 22.99% and raised paired coding throughput by 1.08%. [Attention measurements](docs/BENCHMARKS.md#packing-qsa-projection-activations) |
 | Hyperconnection mixer | Each lane handles one row after the dot products finish. The complete mixer ran faster on 83/84 verifier fixtures, with a 7.71% median time reduction. [Mixer benchmark](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) |
-| Routed experts | For two to six verifier rows, participating tokens share the activation and scatter work across lanes. GPU routing and shared weight reads amortize Q3 expert work across verifier rows. In an earlier instrumented eight-row target pass, gate/up and down together took 11.69 ms against a 28.76 ms median target cycle, about 41%. [Stage timings](docs/BENCHMARKS.md#time-by-native-verifier-stage) |
+| Routed experts | For two to eight verifier rows, participating tokens share the activation and scatter work across lanes. GPU routing and shared weight reads amortize Q3 expert work across verifier rows. In an earlier instrumented eight-row target pass, gate/up and down together took 11.69 ms against a 28.76 ms median target cycle, about 41%. [Stage timings](docs/BENCHMARKS.md#time-by-native-verifier-stage) |
 | Vocabulary verification | Packed FP32 activations give adjacent SIMD lanes contiguous reads for the full-vocabulary Q4 projection. All 87 recorded rows preserved the winning ID and nonfinite status. [Vocabulary benchmark](docs/BENCHMARKS.md#packing-full-vocabulary-verifier-activations) |
 | DeltaNet verification | Packed matrix inputs and Q4-weight operands preserve the operation order through convolution and rollback. The resident copy uses 407.11 MiB and is gated by the estimated combined target and draft Metal working set. All 21 isolated fixtures matched bit for bit. Median projection and convolution time fell by 5.84%. [DeltaNet benchmark](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands) |
 | Draft selection | Two CPU caches hold exact FP16 codebook rows in about 10.08 MiB. They served 87.95% of predecessor lookups and 94.08% of successor lookups. Candidate selection time fell from 1.272 to 0.774 seconds over the full suite. [Selector measurements](docs/BENCHMARKS.md#caching-dflash2-selector-rows) |
@@ -109,6 +109,7 @@ Each row compares two arms on the same 36 tasks. The last comparison pools two r
 | DFlash2 selector row cache | 176.68 → 179.05 | 31/36 → 31/36 | 36/36 identical |
 | Parallel hyperconnection mixer | 172.21 → 175.15 | 31/36 → 31/36 | 36/36 identical |
 | Parallel Q3 gate/up at widths 2–6 | 172.83 → 174.54 | 31/36 → 31/36 each round | 72/72 identical |
+| Paired down projection with shared input sums | 176.27 → 177.10 | 31/36 → 31/36 each round | 72/72 identical |
 
 The packed QSA comparison covered the same 1,973 verifier cycles per arm. The 95% task-bootstrap interval for the wall throughput change was +0.02% to +2.00%. A second optimization of the shared attention output projection cut isolated GPU time by 13.84% but lost 0.36% on pooled live wall throughput across two rounds. The release kept the original output projection. [QSA comparison](docs/BENCHMARKS.md#packing-qsa-projection-activations) · [Attention output trial](docs/BENCHMARKS.md#specializing-the-attention-output-projection)
 
@@ -124,6 +125,7 @@ The [tracked runner](tools/coding_suite/README.md) recomputes every rate below f
 | [Mixer and strided draft output](docs/reference/mixer-63d6486.csv) | 49.69 s | 44.17 s | 169.35 | 134.39 | 170.21 |
 | [Parallel expert activation](docs/reference/experts-17758c6.csv) | 46.72 s | 42.95 s | 180.12 | 142.94 | 179.17 |
 | [Audit release](docs/reference/audit-9b6ad69.csv) | 47.78 s | 43.86 s | 176.12 | 139.76 | 174.44 |
+| [Input reuse and wide gate/up](docs/reference/experts-717ed57.csv) | 46.99 s | 43.56 s | 179.08 | 142.12 | 175.27 |
 
 The measurements vary more across sessions than many of the kernel gains. For example, the standard worker at `17758c6` ran 6.4% faster than the preceding release in separate sessions. The controlled comparison found a 0.99% gain for the kernel. Use the paired comparison to estimate the change attributable to the code. GPU time is reconstructed from rounded per-task rates.
 
@@ -160,13 +162,14 @@ All three held-out failures were SQLite tasks. The highest-value quality check i
 |---|---|
 | Host checks | Public header checks, bounds, reasoning guard, draft shortlist and packer output passed. Python 3.12 with NumPy passed 53/53 tests, including 39 serving tests. [Hosted build history](https://github.com/mhudecheck/qwen4_a3b_mac/actions/workflows/build.yml) |
 | Coding fixtures | All 36 reference answers passed. The checker rejected 36 constant answers, 36 truncated answers and 12 targeted mistakes. The 114 fixed and 288 seeded function cases check outputs and input preservation. SQLite runs 74 queries with empty and reordered data. [Fixtures and restrictions](tools/coding_suite/README.md#check-the-fixtures-on-macos) |
-| Native Metal | All four seeds passed 100/100 checks on both `e152353` and `9b6ad69`. The old seed-2 rank reversal was in the serial FP32 reference. Accumulating the exactly representable fixture weights in double precision before rounding preserves the strict ID comparison. [Original scores and resolution](docs/RELEASE_CHECKS.md#seed-2-penalized-top-k) |
+| Native Metal | All four seeds passed 101/101 checks on `717ed57`. The additional check compares gate/up output bytes and shared coefficients for every route count at widths two through eight. The old seed-2 rank reversal was in the serial FP32 reference. Accumulating the exactly representable fixture weights in double precision before rounding preserves the strict ID comparison. [Original scores and resolution](docs/RELEASE_CHECKS.md#seed-2-penalized-top-k) |
 | Verifier semantics | The default CLI verifier uses the canonical single-token target for greedy parity. Pi enables batched verification for speed. `--consistent-verify` aligns arithmetic across supported widths, and the paired checks establish parity between the specific release arms. Near-tie selections can still vary across verifier paths. [Parity investigation](docs/RELEASE_CHECKS.md#two-token-parity-finding-and-correction) |
 | Metal prefill failure | The reported timeout coincided with a second full-size worker on the 24 GiB machine. The serving fix splits long prefill submissions and retries once with a smaller chunk on a fresh worker before the first response token. A failure after streaming begins is reported to the client. After the update a new worker processed a 224,919-token prefill at 872.66 prompt tokens/s. This checks completion on one long input. It does not measure retrieval accuracy. Later runs completed at 20,558 and 23,559 input tokens. A 17,974-token record lookup completed but returned the adjacent value. [Timeout investigation](docs/BENCHMARKS.md#metal-prefill-timeout-recovery) |
 | Repetitive reasoning | The reported loop triggered the guard after 248 tokens in tokenizer replay. Live recovery returned the expected integer, JSON array and executable SQL statement. A structured tool call was truncated at 128 output tokens and passed at 192. Strict-format coverage has one remaining regex failure from a separate retry-instruction fixture. [Guard and retry results](docs/BENCHMARKS.md#reply-format-after-a-reasoning-retry) |
 | Latest Pi check | The standard adapter returned HTTP success and Pi printed `PI_READY`. A live stop returned only the requested prefix. Two sampled requests with the same seed and active penalties returned the same 12 integers. |
 | Restored prefill | Capped and default schedules each reproduced their own fresh logits and sampled token exactly. Fresh widths 4 and 8 differed by up to 0.000402018 on synthetic weights. A smaller retry chunk can change near-tie decisions. |
 | Earlier cold check at `17758c6` | After the request-boundary restart, the cold 23,559-token request returned the same 637-token passing implementation at 147.21 decode tok/s. The Neural Engine processed 23,552 Engram and 2,840 draft-context rows. Pi streaming passed. [Cold restart result](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) |
+| Cold check at `717ed57` | All 23,559 input tokens were new. Prefill reached 819.31 tok/s and the same passing 637-token answer decoded at 146.41 tok/s. The Neural Engine processed 23,552 Engram rows and 2,840 draft-context rows. |
 
 ## Code review
 
@@ -176,7 +179,7 @@ All three held-out failures were SQLite tasks. The highest-value quality check i
 | Speculative state | [The native engine](src/engine.mm) reuses scratch buffers across projection stages. Partial acceptance must restore the DeltaNet state, QSA ring and Engram history at the same committed position. | Keep raw projection comparisons and rollback tests together. A test of only the final winning token can miss corruption that affects the next request. |
 | Neural Engine boundary | [Package validation](src/ane_model.hpp) checks compute-plan placement and weight digests. Row counters show submitted work. Neither is a measurement of hardware utilization. | Keep the checkpoint-specific [context](tests/ane_draft_context.cpp) and [Engram](tests/ane_ple.cpp) tests. Compare total latency including copies before extending offload. |
 | Conversation state | [The worker](src/main.cpp) can preserve a long conversation while serving a short, unrelated request. [The engine](src/engine.mm) checks the available working set before allocating the temporary state. | Log the parked flag and newly processed prompt tokens in local performance work. A missed prefix can cost more than a complete short answer. [Context measurements](docs/BENCHMARKS.md#pi-conversation-replay) |
-| Verification and release tooling | The roughly 12,000-line `src/engine.mm` combines dispatch, state management, fixtures and CPU references. The [coding suite](tools/coding_suite/README.md) now tracks its prompts, fixtures, runner and table auditor. | Move fixture generation out of the inference translation unit first. Keep the measured model and package identities with future performance tables so a passing run can be attributed to the exact binaries and weights. |
+| Verification and release tooling | [Five GPU suites](src/verify/) now compile separately from request handling. The [coding suite](tools/coding_suite/README.md) tracks prompts, fixtures, runner and table auditor. | Keep the measured model and package identities with future performance tables. Recheck the released executable independently of instrumented comparisons. |
 
 ## Weight quality and deployment status
 
@@ -184,9 +187,21 @@ The audit attributed some coding failures to converting expert weights twice. Th
 
 The listener now reserves its port before loading weights. This prevents a duplicate launch on the same address from consuming another model's working set. A second process using a different port or a standalone engine still needs separate scheduling. During the update the old worker drained at a request boundary. A temporary launch script failed, interrupting availability for about a minute. Restarting with the standard adapter restored service. The real Kitani checkpoint passed DFlash2 partial rejection, checkpoint replay, continuation from both borrowed and restored taps, and sequence reset. The new listener reported the original model, 512-token prompt chunk, Q4 KV and 262,144-token capacity.
 
-## Candidate under review
+## Engine structure and routed expert review
 
-The [Q3 input-sum experiment](docs/BENCHMARKS.md#reusing-q3-input-sums-across-expert-output-channels) reuses a sum across 2,048 output channels. It preserved every FP32 stream on 84 routed-expert fixtures. At the selected widths it reduced median projection time by 10.83%. Three-row batches were 9.11% slower, so the candidate retains their original path. All 11 complete Python pairs in the partial live run matched, including 916 verification cycles. Interactive traffic interrupted the comparison before the other languages ran. The [experimental commit](https://github.com/mhudecheck/qwen4_a3b_mac/commit/1ed86f513730e053b1033f0d15114fd0fea54e20) is separate from the qualified `main` release.
+The [refactor at `6ac5b4e`](https://github.com/mhudecheck/qwen4_a3b_mac/commit/6ac5b4e) reduced [engine.mm](src/engine.mm) from 12,309 to 4,048 lines. The public engine API stayed unchanged. The main file still owns sequence state, prefill, decoding, cancellation boundaries and the order of speculative steps. Private headers share plan layouts and buffer contracts. Each implementation compiles independently.
+
+| Area | Responsibility and review focus |
+|---|---|
+| [Q4M5 loader](src/q4m5_loader.mm) | Validates mapped directory entries and tensor extents, resolves formats and plans GPU-visible chunks. Metal views borrow the mapping, which must remain alive until the buffers are released. |
+| [Target verifier](src/spec_verify.mm) | Records the two verifier batches and rollback. The logits buffer becomes scratch only after the router finishes reading it. The exact tests cover sparse masks and an extra dispatch row. |
+| [DFlash2](src/dflash2.mm) and [MTP](src/mtp.mm) | Keep the parallel drafter and the single-layer predictor separate. Both rely on committed sequence positions. The live release used DFlash2. |
+| [Sampling](src/engine_sampling.mm) and [GPU operators](src/engine_ops.mm) | Share sampling distributions, penalty history and dispatch helpers across the production paths and their tests. |
+| [GPU checks](src/verify/engine_checks.hpp) | The operator, fused, speculative, expert and draft suites keep the original seed order. The split alone passed all 100 prior checks on seed one before the added coverage. |
+
+The [two-round input reuse test](docs/BENCHMARKS.md#routing-and-input-reuse-at-717ed57) cut 0.45 seconds from 95.48 seconds of wall decode. Both rounds improved, but the 95% interval for the wall-rate change ran from −0.25% to +1.35%. The GPU interval was positive. All 72 pairs matched on text, token count, finish reason, check outcome and verifier decisions.
+
+The [single-read prototype](docs/reference/q3-expert-routes.csv) cut logical expert visits at eight rows from 54.42 to 37.17. It took 92.11 µs, close to the prior 92.85 µs. Pairing rows and sharing input sums took 82.29 µs. The proposed four-row gate/up loader also preserved the outputs but increased latency. The [existing native path](docs/reference/q3-gate-wide.csv) won 59 of 72 repeated seven- and eight-row measurements. The shipped configuration combines that wider path with paired sums. The full release comparison includes both changes and the file split.
 
 ## Remaining work
 
@@ -200,7 +215,7 @@ The [Q3 input-sum experiment](docs/BENCHMARKS.md#reusing-q3-input-sums-across-ex
 The first two commands audit the published results and test the fixtures without loading model weights. The remaining commands check the local listener and open Pi. For a fresh 36-task run, see the [exact launch flags, artifacts and benchmark command](tools/coding_suite/README.md#measure-the-running-profile). Keep one full-size worker on this 24 GiB machine. Run checkpoint-backed tests separately from interactive inference. [Manual release gates](docs/RELEASE_CHECKS.md#manual-m5-gates)
 
 ```sh
-python3 -B tools/coding_suite/bench.py --csv docs/reference/audit-9b6ad69.csv --compare docs/reference/experts-17758c6.csv
+python3 -B tools/coding_suite/bench.py --csv docs/reference/experts-717ed57.csv --compare docs/reference/experts-17758c6.csv
 make test-coding-suite
 curl -fsS http://127.0.0.1:8080/health
 pi --provider local-qwen4 --model qwen4-35b-a3b-kitani-uncensored

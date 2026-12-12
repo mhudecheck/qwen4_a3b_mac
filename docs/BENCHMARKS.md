@@ -619,7 +619,61 @@ The [84 routing fixtures](reference/q3-down-sums.csv) used recorded expert IDs f
 
 Three-row batches stay on the single-row kernel. At the selected widths, 68 of 72 fixtures ran faster and the median paired reduction was 10.83%. The table measures only the expert down projection. Its percentage column is the median of the paired time reductions across the 12 fixtures at each width.
 
-An instrumented worker containing both implementations passed all 99 seed-1 native checks. The expanded regression covers widths two through eight, missing experts, empty rows and writes beyond the final live row. During a partial live comparison, the first 11 complete Python pairs matched on text, usage, finish, verdict and 916 verifier cycles. Ten tasks passed on both kernels. Other Pi requests were active, so the partial run supplies no release throughput estimate. A complete comparison covering JavaScript and SQLite is still required to justify changing the default.
+An instrumented worker containing both implementations passed all 99 seed-1 native checks. The expanded regression covers widths two through eight, missing experts, empty rows and writes beyond the final live row. During a partial live comparison, the first 11 complete Python pairs matched on text, usage, finish, verdict and 916 verifier cycles. Ten tasks passed on both kernels. Other Pi requests were active, so the partial run supplies no release throughput estimate. The subsequent complete comparison below includes all three languages.
+
+#### Routing and input reuse at `717ed57`
+
+The release uses the native interleaved gate/up kernel at widths two through eight. It computes one FP32 affine input sum per 64 activations and shares it across 2,048 down-projection outputs at widths two and four through eight. With three rows the second pair would be half empty. Keeping the single-row down projection there was faster. The sums reuse the router logits buffer after route selection. Four seeds passed the exact tests for every sharing count, partially filled rows, empty routes and padded dispatches.
+
+**How much does reading each weight once help?** The [84 routing fixtures](reference/q3-expert-routes.csv) replayed the same top-eight expert IDs on Kitani layers 0, 9 and 21. In the all-row prototype, eight lanes load a full block using a packed four-word load and a packed three-word load. Each lane unpacks its 64 centered codes once, then visits the active rows by clearing one mask bit at a time. Two accumulators per row preserve the parity of the ordered FP32 reduction. This measures valid, complete routes. The prototype never writes stream squares.
+
+| Rows | Mean unique experts | Mean expert visits in pairs | Prior down µs | All rows, 128 threads µs | Paired with sums µs | Selected down path |
+|---:|---:|---:|---:|---:|---:|---|
+| 2 | 13.25 | 13.25 | 29.46 | 30.00 | 27.62 | Paired with sums |
+| 3 | 17.75 | 21.33 | 41.12 | 40.39 | 44.69 | Single row |
+| 4 | 22.67 | 27.50 | 50.91 | 51.55 | 45.21 | Paired with sums |
+| 5 | 26.58 | 35.25 | 64.35 | 61.56 | 54.34 | Paired with sums |
+| 6 | 29.67 | 40.92 | 71.06 | 73.48 | 63.38 | Paired with sums |
+| 7 | 34.25 | 48.92 | 88.81 | 91.84 | 76.16 | Paired with sums |
+| 8 | 37.17 | 54.42 | 92.85 | 92.11 | 82.29 | Paired with sums |
+
+Down timings are medians across 12 fixtures per width, each with six warmups and 19 measured calls. The control used row pairs at widths four, six and eight. Both sum variants include the extra launch and buffer barrier. The 64-thread and 128-thread all-row variants matched every FP32 output byte. The eight-row logical visit count fell 32% from 54.42 to 37.17, but total projection latency changed by less than 1%. Branching across masks and keeping more row accumulators live can offset saved loads. These timings cannot establish the physical DRAM read count or isolate the limiting resource. The three-row gain was 0.73 µs on complete routes, too small to justify adding a separate incomplete-route implementation.
+
+**Gate and up projection.** A four-row loader read two adjacent gate/up pairs and shared the hidden input across both pairs. Neighboring lanes exchanged half-blocks to keep the original order of the FP32 products. The benchmark used four warmups and 13 shuffled calls per variant. All 84 outputs and shared coefficients matched byte for byte. At eight rows, 83.2% of experts served one or two tokens. Specializing both counts took 261.52 µs against 170.65 µs for the general kernel. Restricting it to just one or two tokens took 235.02 and 214.75 µs respectively. A half-block variant took 214.73 µs. The four-row versions stayed out of the release.
+
+The existing native path splits activation and scatter work across lanes. In [three additional rounds](reference/q3-gate-wide.csv), each fixture used eight warmups and 31 timed calls per implementation. All output bytes agreed. Each round used the same 24 route sets, so the 72 comparisons represent repeated measurements.
+
+| Rows | General median µs | Native median µs | Median paired time reduction | Native faster |
+|---:|---:|---:|---:|---:|
+| 7 | 150.69 | 147.63 | 1.21% | 28/36 |
+| 8 | 169.88 | 168.98 | 1.27% | 31/36 |
+
+**Controlled coding comparison.** Two rounds alternated the order within task pairs, then reversed it. Only the down-projection dispatch and sum reuse changed between arms. Both arms kept the earlier gate/up cutoff of six rows. All 72 pairs matched in text, length, finish reason, verdict and verifier decisions across 3,946 cycles per arm. Each round used the new down path for 1,737 of 1,973 cycles. All runs used fresh coding prompts at temperature zero, reasoning disabled and a cap of 768 tokens.
+
+| Metric | Previous down path | Paired with sums |
+|---|---:|---:|
+| First round wall tok/s | 178.23 | 179.62 |
+| Second round wall tok/s | 174.34 | 174.65 |
+| Pooled wall tok/s | 176.27 | 177.10 |
+| Pooled GPU tok/s | 188.93 | 189.94 |
+| Passing tok/s | 139.88 | 140.55 |
+| Held-out wall tok/s | 172.27 | 174.28 |
+| Executable checks per round | 31/36 | 31/36 |
+| Held-out checks per round | 9/12 | 9/12 |
+
+For 16,830 tokens per arm, wall decode fell from 95.48 to 95.03 seconds. Resampling 36 tasks 10,000 times with both rounds kept together gave a wall speed change of **+0.47%** with a 95% interval of **−0.25% to +1.35%**. The GPU speed change was **+0.54%** with an interval of **+0.08% to +1.13%**. The wall interval includes zero. This small full-workload change puts the isolated kernel gains in perspective.
+
+**Deployed release.** The [per-task table](reference/experts-717ed57.csv) adds an uninstrumented run after the engine split, the paired sums change and the wider gate/up cutoff. It reproduced all 36 prior replies and generated 8,415 tokens in 46.99 seconds. Only the paired columns isolate the down-projection change.
+
+| Release workload | Passed | Wall tok/s | GPU tok/s | Passing tok/s |
+|---|---:|---:|---:|---:|
+| All coding tasks | 31/36 | 179.08 | 193.18 | 142.12 |
+| Held-out tasks | 9/12 | 175.27 | 189.67 | 122.93 |
+| Python | 11/12 | 169.26 | 181.26 | 136.14 |
+| JavaScript | 12/12 | 199.79 | 215.71 | 199.79 |
+| SQLite | 8/12 | 169.14 | 184.99 | 70.46 |
+
+The cold coding request processed all 23,559 input tokens from scratch. It processed 819.31 prompt tokens/s, then returned the same passing 637-token answer at 146.41 decode tok/s. The Neural Engine handled 23,552 Engram rows and 2,840 draft-context rows.
 
 #### Expanding only the active expert routes
 
