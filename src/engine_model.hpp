@@ -325,6 +325,7 @@ struct DFlash2Cache {
     };
     WeightSlice fc{}, hidden_norm{}, norm{}, hidden_proj{};
     std::array<Layer, dflash2_num_layers> layers{};
+    DirectCodebook base_pred, base_succ;
     SelectorCodebook pred_cb_cpu, succ_cb_cpu;
     std::array<float, H> mask_embed{};
     std::uint64_t gpu_prefix_bytes = 0;
@@ -362,6 +363,8 @@ struct DFlash2Cache {
         const auto codebook = [&](std::string_view name, std::size_t rows) {
             return SelectorCodebook(reinterpret_cast<const Half*>(df.address(df.entry(name).offset)), rows);
         };
+        base_pred = DirectCodebook(reinterpret_cast<const Half*>(df.address(df.entry("candidate_selector.predecessor_codebook").offset)),4096);
+        base_succ = DirectCodebook(reinterpret_cast<const Half*>(df.address(df.entry("candidate_selector.successor_codebook").offset)),16384);
         pred_cb_cpu = codebook("candidate_selector.predecessor_codebook", 4096);
         succ_cb_cpu = codebook("candidate_selector.successor_codebook", 16384);
         gpu_prefix_bytes = gpu_prefix;

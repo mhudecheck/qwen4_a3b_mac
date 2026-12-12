@@ -482,6 +482,7 @@ int serve(std::span<char*> args) {
     std::size_t recovery_source_length = 0;
     std::size_t guarded_prompt_length = 0;
     auto request_sampling = cmd.sampling;
+    unsigned trial_count = 0;
     qwen4::ThinkLoopGuard guard{cmd.think_loop_guard, cmd.max_think_tokens.value_or(0u)};
     std::string line;
     bool retry_without_parking = false;
@@ -505,6 +506,9 @@ int serve(std::span<char*> args) {
         bool short_request = false;
         bool response_started = false;
         try {
+            // Diagnostics only. Each request must start with a fresh prefill.
+            const bool trial = (++trial_count & 2u) != 0;
+            ::setenv("QWEN4_PAIR_ARM", trial ? "1" : "0", 1);
             const auto previous_draft_rows = engine.ane_draft_rows();
             const auto previous_ane_rows = engine.ane_ple_rows();
             std::uint32_t n = def_n;
@@ -741,7 +745,7 @@ int serve(std::span<char*> args) {
             const double accept_rate = spec_drafts ? (100.0 * spec_accepted / spec_drafts) : 0.0;
             const double avg_toks = spec_cycles ? (static_cast<double>(decoded) / spec_cycles) : 1.0;
             std::cout << "STATS" << std::fixed << std::setprecision(2)
-                      << " prefill_new=" << prefill_new
+                      << " prefill_new=" << prefill_new << " pair_trial=" << trial
                       << " context_parked=" << (parked ? 1 : 0)
                       << " prefill_tps=" << tps(prefill_new, prefill_wall_ms)
                       << " decode_wall_tps=" << tps(decoded, decode_wall)

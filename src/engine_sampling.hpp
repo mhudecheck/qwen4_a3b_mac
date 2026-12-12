@@ -183,6 +183,11 @@ public:
 
 TokenId sample_from_full_logits(std::span<const float> logits, SamplingTracker& sampling, Metal4Runtime& rt);
 
+void control_select(DirectCodebook& pred_cb, DirectCodebook& succ_cb,
+                                  const float* proj_h, const float* unary,
+                                  const std::uint32_t* cand_ids, std::uint32_t anchor_id,
+                                  std::uint32_t k_drafts, TokenId* out_path,
+                                  float* out_scores);
 void dflash2_cpu_candidate_select_sampled(SelectorCodebook& pred_cb, SelectorCodebook& succ_cb,
                                           const float* proj_h, const float* unary,
                                           const std::uint32_t* cand_ids, std::uint32_t anchor_id,

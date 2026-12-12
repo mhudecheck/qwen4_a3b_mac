@@ -3472,6 +3472,11 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
                                                  sampling.opts, sampling.seen_ptr(rt), sampling,
                                                  drafts.data(), proposals.data(), cutoff > 0.0f ? scores.data() : nullptr);
             if (cutoff > 0.0f) drafts.resize(dflash2_prefix_length(scores.data(), K, cutoff));
+        } else if (std::getenv("QWEN4_PAIR_ARM") && *std::getenv("QWEN4_PAIR_ARM") == '0') {
+            std::array<float, max_spec_m * dflash2_selector_top_k> scores;
+            control_select(dflash2_cache.base_pred, dflash2_cache.base_succ, proj_h, topk_vals,
+                           topk_ids, current_token, K, drafts.data(), cutoff > 0 ? scores.data() : nullptr);
+            if (cutoff > 0.0f) drafts.resize(dflash2_prefix_length(scores.data(), K, cutoff));
         } else {
             drafts.resize(dflash2_cpu_candidate_select(dflash2_cache.pred_cb_cpu, dflash2_cache.succ_cb_cpu,
                                                        proj_h, topk_vals, topk_ids, current_token, K,
