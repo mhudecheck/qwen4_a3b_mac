@@ -104,7 +104,7 @@ class PrefillRecoveryTests(unittest.TestCase):
     def backend(self, first, second):
         backend = server.EngineBackend.__new__(server.EngineBackend)
         backend.max_context = 1024
-        backend.prefill_chunk = 512
+        backend.default_prefill_chunk = backend.prefill_chunk = 512
         backend.lock = threading.Lock()
         backend.proc = first
 
@@ -157,6 +157,16 @@ class PrefillRecoveryTests(unittest.TestCase):
         self.assertIn("--matrix-delta-verify", command)
         self.assertIn("--parallel-verify", command)
         self.assertEqual(backend.args.prefill_chunk, 512)
+
+    def test_short_retry_does_not_limit_next_prefill(self):
+        second = self.worker("DONE\nSTATS ok\nDONE\nSTATS next\n")
+        backend = self.backend(self.worker(self.timeout), second)
+        with patch.object(sys, "stderr", io.StringIO()):
+            list(backend.generate_stream(list(range(20)), 1))
+        self.assertTrue(second.stdin.write.call_args.args[0].startswith("PREFILL 10 "))
+        self.assertEqual(backend.prefill_chunk, backend.default_prefill_chunk)
+        list(backend.generate_stream(list(range(512)), 1))
+        self.assertNotIn("PREFILL", second.stdin.write.call_args.args[0])
 
     def test_second_timeout_reaps_worker_and_ends_request(self):
         first, second = self.worker(self.timeout), self.worker(self.timeout)
@@ -294,6 +304,7 @@ class CancellationTests(unittest.TestCase):
         completion = server.Completion(backend, [], ["STOP"])
         parts = [value for kind, value in completion.generate([1], 32, {}) if kind == "content"]
         self.assertEqual("".join(parts), "answer ")
+        self.assertTrue(completion.hit_text_stop)
         self.assertTrue(completion.cancellation.event.is_set())
         self.assertTrue(cancelled.wait(1))
 
@@ -385,6 +396,19 @@ class ServingTests(unittest.TestCase):
         for value in ("", "    ", "true", "null", "[]", " 42\n"):
             self.assertEqual(server._coerce_param_value("\n" + value + "\n", {"type": "string"}), value)
 
+    def test_string_parameter_newline_framing(self):
+        schema = {"type": "string"}
+        self.assertEqual(server._coerce_param_value("\r\ntext\r\n", schema), "text")
+        self.assertEqual(server._coerce_param_value("\ntext\r\n", schema), "text\r")
+
+    def test_xml_python_patch_preserves_indentation(self):
+        patch_text = "    if x:\n        return y"
+        for nl in ("\n", "\r\n"):
+            xml = (f"<tool_call><function=edit><parameter=old_text>{nl}{patch_text}{nl}"
+                   "</parameter></function></tool_call>")
+            calls, _ = server.parse_tool_calls(xml)
+            self.assertEqual(json.loads(calls[0]["function"]["arguments"])["old_text"], patch_text)
+
     def test_body_limits_and_chunked_framing(self):
         headers = HTTPMessage()
         headers["Transfer-Encoding"] = "chunked"
@@ -411,7 +435,9 @@ class ServingTests(unittest.TestCase):
         handler.rfile = io.BytesIO(head.encode() + b"unread")
         handler.wfile = io.BytesIO()
         handler.handle_one_request()
-        self.assertIn(b" 413 ", handler.wfile.getvalue().splitlines()[0])
+        headers, body = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+        self.assertIn(b" 413 ", headers.splitlines()[0])
+        self.assertEqual(json.loads(body)["error"]["message"], "request body too large")
         self.assertTrue(handler.close_connection)
         self.assertEqual(handler.rfile.read(), b"unread")
 

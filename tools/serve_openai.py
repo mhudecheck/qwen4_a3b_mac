@@ -283,9 +283,9 @@ def format_qwen_prompt(messages, tools=None, disable_thinking=False, raw_assista
 
 
 def _coerce_param_value(raw_val, prop_schema=None):
-    # The chat template adds one LF on either side of the argument. Any other
-    # whitespace belongs to the value (including blank lines in source patches).
-    value = raw_val.removeprefix("\n").removesuffix("\n")
+    # Remove only the template delimiters, preserving blank lines in patches.
+    delimiter = "\r\n" if raw_val.startswith("\r\n") and raw_val.endswith("\r\n") else "\n"
+    value = raw_val.removeprefix(delimiter).removesuffix(delimiter)
     expected = (prop_schema or {}).get("type") if isinstance(prop_schema, dict) else None
     if expected == "string" or (isinstance(expected, list) and "string" in expected):
         return value
@@ -428,7 +428,8 @@ class EngineBackend:
         self.think_end_id = self.tokenizer.added.get("</think>")
         self.tool_start_id = self.tokenizer.added.get("<tool_call>")
         self.max_context = args.max_context
-        self.prefill_chunk = args.prefill_chunk
+        self.default_prefill_chunk = args.prefill_chunk
+        self.prefill_chunk = self.default_prefill_chunk  # PREFILL overrides only the retry command.
         self.model_id = args.model_id
         self.raw_assistant_cache = ByteLimitedCache(16 << 20)
         self.turn_tokens = ByteLimitedCache(4 << 20)
