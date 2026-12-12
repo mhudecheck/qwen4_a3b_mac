@@ -7,8 +7,56 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#if defined(__aarch64__) && !defined(BF16_GSQ_SCALAR)
+#include <arm_neon.h>
+#endif
 
 namespace {
+#if defined(__aarch64__) && !defined(BF16_GSQ_SCALAR)
+constexpr unsigned candidate_count = 1 + 7 + 24; // RTN, symmetric and asymmetric clips
+
+// Each SIMD lane scores a distinct clipping candidate. Keep the FP64
+// reduction in original channel order and break ties by candidate index.
+unsigned q3_clipping(const float* w, const float* h, const float* slopes, const float* offsets) {
+    double scores[candidate_count];
+    constexpr unsigned vectors = 4;
+    static_assert(candidate_count % (4 * vectors) == 0);
+    for (unsigned base = 0; base < candidate_count; base += 4 * vectors) {
+        float32x4_t s[vectors], b[vectors], divisor[vectors];
+        float64x2_t lo[vectors]{}, hi[vectors]{};
+        #pragma clang loop unroll(full)
+        for (unsigned n = 0; n < vectors; ++n) {
+            s[n] = vld1q_f32(slopes + base + 4 * n);
+            b[n] = vld1q_f32(offsets + base + 4 * n);
+            // A stored zero scale always reconstructs the bias.
+            divisor[n] = vbslq_f32(vceqzq_f32(s[n]), vdupq_n_f32(1.f), s[n]);
+        }
+        for (unsigned j = 0; j < 64; ++j) {
+            const auto weight = vdupq_n_f32(w[j]);
+            const auto x = vdupq_n_f64(w[j]);
+            const auto mass = vdupq_n_f64(h[j]);
+            #pragma clang loop unroll(full)
+            for (unsigned n = 0; n < vectors; ++n) {
+                const auto value = vdivq_f32(vsubq_f32(weight, b[n]), divisor[n]);
+                // Saturating round-to-nearest, ties away from zero, just as in trial().
+                const auto q = vcvtq_f32_u32(vminq_u32(vcvtaq_u32_f32(value), vdupq_n_u32(7u)));
+                const auto fit = vaddq_f32(vmulq_f32(q, s[n]), b[n]);
+                const auto a = vsubq_f64(x, vcvt_f64_f32(vget_low_f32(fit)));
+                const auto c = vsubq_f64(x, vcvt_high_f64_f32(fit));
+                lo[n] = vaddq_f64(lo[n], vmulq_f64(vmulq_f64(mass, a), a));
+                hi[n] = vaddq_f64(hi[n], vmulq_f64(vmulq_f64(mass, c), c));
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (unsigned n = 0; n < vectors; ++n) {
+            vst1q_f64(scores + base + 4 * n, lo[n]);
+            vst1q_f64(scores + base + 4 * n + 2, hi[n]);
+        }
+    }
+    return std::min_element(scores, scores + candidate_count) - scores;
+}
+#endif
+
 template<unsigned Bits>
 bool group(const float* w, const float* h, std::uint8_t* payload, std::uint8_t* meta) {
     constexpr unsigned width = Bits == 4 ? 128 : 64;
@@ -49,14 +97,34 @@ bool group(const float* w, const float* h, std::uint8_t* payload, std::uint8_t* 
     // Include min/max RTN and evaluate the stored FP16 parameters. The
     // coordinate updates below can never increase the weighted objective.
     const float span = hi - lo;
-    trial(span / top, lo);
-    if (error > 0) {
+    const auto candidates = [&](auto&& score) {
+        score(span / top, lo);
         const float radius = std::max(std::abs(lo), std::abs(hi));
         for (float ratio : {1.f, .95f, .9f, .85f, .8f, .75f, .7f})
-            trial(2 * ratio * radius / top, -ratio * radius);
+            score(2 * ratio * radius / top, -ratio * radius);
         for (unsigned left = 0; left <= 4; ++left)
             for (unsigned right = 0; right <= 4; ++right)
-                if (left || right) trial(span * (1. - .04 * (left + right)) / top, lo + .04 * span * left);
+                if (left || right) score(span * (1. - .04 * (left + right)) / top, lo + .04 * span * left);
+    };
+#if defined(__aarch64__) && !defined(BF16_GSQ_SCALAR)
+    if constexpr (Bits == 3) {
+        float slopes[candidate_count], offsets[candidate_count];
+        unsigned i = 0;
+        candidates([&](double slope, double offset) {
+            const unsigned slot = i++;
+            if (slot >= candidate_count) return;
+            slopes[slot] = static_cast<_Float16>(std::clamp(slope, 0., 65504.));
+            offsets[slot] = static_cast<_Float16>(std::clamp(offset, -65504., 65504.));
+        });
+        if (i != candidate_count) return false;
+        const unsigned winner = q3_clipping(w, h, slopes, offsets);
+        trial(slopes[winner], offsets[winner]);
+    } else
+#endif
+    {
+        candidates([&](double slope, double offset) {
+            if (error > 0) trial(slope, offset);
+        });
     }
     for (unsigned iter = 0; iter < 6 && error > 0; ++iter) {
         double mq = 0;

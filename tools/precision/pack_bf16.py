@@ -2,6 +2,7 @@
 """Replace selected routed layers directly from BF16 and real activation diagonals."""
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -38,9 +39,11 @@ def row_bytes(cols, bits):
     return cols * bits // 8 + cols // group * 4
 
 
-def kernel(tmp):
-    library = tmp / "bf16_gsq.dylib"
+def kernel(tmp, *, scalar=False):
+    library = tmp / ("bf16_gsq_scalar.dylib" if scalar else "bf16_gsq.dylib")
     flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
+    if scalar:
+        flags.append("-DBF16_GSQ_SCALAR")
     if sys.platform == "darwin":
         sdk = Path(subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip())
         current = sdk.parent / "MacOSX.sdk"
@@ -65,6 +68,29 @@ def quantize(fn, src, diag, bits, gate_up):
     if not fn(src.ctypes.data, weights.ctypes.data, out.ctypes.data, rows, cols, bits, gate_up):
         raise ValueError("invalid BF16 weight, Hessian mass or gate/up shape")
     return out
+
+
+def quantized_experts(pool, jobs, fn, shard, offset, shape, diag, bits, gate_up):
+    """Stream packed experts in index order with at most 2*jobs queued."""
+    experts, rows, cols = shape
+    stride = 2 * rows * cols
+
+    def convert(i):
+        # Scope each mapping to one conversion. A full gate/up mapping can
+        # otherwise keep 1 GiB in the packer's resident set until the last ID.
+        data = np.memmap(shard, dtype="<u2", mode="r", offset=offset + i * stride, shape=(rows, cols))
+        return quantize(fn, data, diag[i], bits, gate_up)
+
+    # Refill the queue continuously. Waiting for the slowest worker at every
+    # batch boundary leaves the faster cores idle on mixed-core CPUs.
+    window = min(experts, 2 * jobs)
+    pending = deque(pool.submit(convert, i) for i in range(window))
+    for i in range(window, experts):
+        chunk = pending.popleft().result()
+        pending.append(pool.submit(convert, i))
+        yield chunk
+    while pending:
+        yield pending.popleft().result()
 
 
 def tensors(path, expected):
@@ -159,6 +185,7 @@ def pack(base, source, hessian, layers, output, jobs, verification=None, *, geom
                 dst.seek(hdr[5])
                 for name in entries:
                     dst.write(ENTRY.pack(*layout[name]))
+                cached_layer = None
                 for name, record in layout.items():
                     dst.seek(record[7])
                     if name not in replace:
@@ -168,17 +195,16 @@ def pack(base, source, hessian, layers, output, jobs, verification=None, *, geom
                     else:
                         layer, index, shard, offset = replace[name]
                         bits = layers[layer]
-                        diag = hessians(hessian / f"{layer}.npz", experts, hidden, intermediate, bits)[index]
-                        raw = np.memmap(shard, dtype="<u2", mode="r", offset=offset, shape=tuple(record[1:4]))
+                        # The two tensors are adjacent in normal Q4M5 files.
+                        # Retain only the most recent layer's diagonals.
+                        if layer != cached_layer:
+                            diagonals = hessians(hessian / f"{layer}.npz", experts, hidden, intermediate, bits)
+                            cached_layer = layer
                         digest = hashlib.sha256()
-                        def convert(i):
-                            return quantize(fn, raw[i], diag[i], bits, index == 0)
-                        # Bound completed futures and preserve expert ID order.
-                        for start in range(0, experts, 2 * jobs):
-                            for chunk in pool.map(convert, range(start, min(experts, start + 2 * jobs))):
-                                dst.write(chunk)
-                                digest.update(chunk)
-                        del raw
+                        for chunk in quantized_experts(pool, jobs, fn, shard, offset, record[1:4],
+                                                       diagonals[index], bits, index == 0):
+                            dst.write(chunk)
+                            digest.update(chunk)
                         print(f"{name} BF16 -> Q{bits} {digest.hexdigest()}", flush=True)
                     if dst.tell() != record[7] + record[8]:
                         raise ValueError(f"wrong output length for {name}")
