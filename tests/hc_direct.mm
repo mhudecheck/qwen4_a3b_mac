@@ -1,6 +1,7 @@
 // Compare the actual attention inputs produced by the regular pack kernels
 // and the direct HC epilogue. All tensors are synthetic. No model is loaded.
 #include "engine_pipelines.hpp"
+#include "hc_norm.hpp"
 #include "verify/fixtures.hpp"
 #include <bit>
 #include <cmath>
@@ -15,14 +16,21 @@ int main(int argc, char** argv) try {
     const bool bench = stream || mode_arg == "--bench";
     if (!bench && mode_arg != "--verify") throw std::runtime_error("expected --verify, --bench or --stream");
     const uint64_t seed = argc > 2 ? std::stoull(argv[2]) : 20261211ull;
+    const std::string_view variant = argc > 3 ? argv[3] : "direct";
+    const bool coalesced = variant != "direct";
+    const bool attention = variant == "direct" || variant == "both";
+    const bool final = variant == "final";
+    if (!attention && !final && variant != "mlp") throw std::runtime_error("expected direct, both, mlp or final");
     Metal4Runtime rt;
     const std::array entries{stream_sq_init, hc_pack_streams, hc_q4_down_fused_batch, hc_q4_up_repacked_batch,
-                             hc_q4_up_attention, dn_pack_verify_fragments, lm_head_pack_input};
+                             hc_q4_up_attention, hc_q4_down_coalesced, dn_pack_verify_fragments, lm_head_pack_input};
     rt.compile_shaders(entries);
     Random rng{seed};
     Arena mem(rt);
     const auto streams = upload(mem, floats(rng, 8u * SH, .3f));
     const auto norm = half_random(mem, rng, SH, .05f);
+    const auto packed_norm = mem.elements<Half>(SH);
+    pack_hc_down_norm(mapped<const Half>(rt, norm.buffer), mapped<Half>(rt, packed_norm));
     const auto down = affine_q4(mem, rng, R, SH, 64, 0x1p-12f);
     const auto inject = affine_q4(mem, rng, S, SH, 64, 0x1p-12f);
     const auto up = affine_q4(mem, rng, SH, R, 64, 0x1p-11f);
@@ -50,8 +58,11 @@ int main(int argc, char** argv) try {
     const std::array cols{R, S, S, H, 5 * H, H};
     constexpr auto sentinel = -123.0f;
     for (uint rows = 2; rows <= 8; ++rows) for (bool qsa : {false, true}) {
-        const auto run = [&](bool direct, unsigned loops, unsigned tap = 0u) {
-            HyperConnParams hp{rows, H, S, R, rms_norm_eps, 1, {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
+        if (qsa && !attention) continue;
+        const auto run = [&](bool trial, unsigned loops, unsigned tap = 0u) {
+            const bool direct = trial && attention;
+            const bool use_norm = trial && coalesced;
+            HyperConnParams hp{rows, H, S, R, rms_norm_eps, unsigned(!final), {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
             if (rows >= 6u) hp.reserved[0] |= hc_flag_packed_streams;
             auto attn = hp;
             if (qsa) attn.reserved[0] |= hc_flag_qsa_projection;
@@ -62,21 +73,24 @@ int main(int argc, char** argv) try {
             // The timed paths use the same scratch alias as the live verifier.
             // Parity checks also exercise disjoint output storage for guard tests.
             const auto destination = (loops > 1 || tap == 5) ? packed : output;
-            Batch batch(rt,"HC direct");
+            Batch batch(rt, "HC direct");
             for (unsigned i = 0; i < loops; ++i) {
                 if (rows >= 6u)
                     launch(rt, rt.pipeline(hc_pack_streams), hp, {S, rows}, tg256, groups, {streams, inverse, packed, squares});
                 else
                     launch(rt, rt.pipeline(stream_sq_init), hp, {S, rows}, tg256, groups, {streams, squares});
                 const auto sq = rows >= 6u ? inverse : squares;
-                launch(rt, rt.pipeline(hc_q4_down_fused_batch), hp, {(R + S) / 2, rows==8 ? 2u : 1u}, tg128, groups,
-                       {rows >= 6u ? packed : streams, norm.buffer, sq, down_w[i], inject.buffer, low, gates});
+                launch(rt, rt.pipeline(use_norm ? hc_q4_down_coalesced : hc_q4_down_fused_batch), hp,
+                       {(R + (final ? 0u : S)) / 2, rows == 8 ? 2u : 1u}, tg128, groups,
+                       {rows >= 6u ? packed : streams, use_norm ? packed_norm : norm.buffer,
+                        sq, down_w[i], inject.buffer, low, gates});
                 if (direct) {
                     launch(rt, rt.pipeline(hc_q4_up_attention), attn, {H / 16}, tg256, groups,
                            {streams, norm.buffer, sq, low, up_w[i], next, destination, taps});
                 } else {
                     launch(rt, rt.pipeline(hc_q4_up_repacked_batch), hp, {H / 16}, tg256, groups,
                            {streams, norm.buffer, sq, low, up_w[i], next, mixed});
+                    if (!attention) continue;
                     if (qsa)
                         launch(rt, rt.pipeline(lm_head_pack_input), LmHeadParams{rows, H, 0, 0}, {H / 4u, rows}, tg256, threads,
                                {mixed, destination});
@@ -89,7 +103,7 @@ int main(int argc, char** argv) try {
             return *gpu_ms * 1000 / loops;
         };
         std::array<std::vector<float>, Count> baseline;
-        for (int mode = -1; mode <= 5; ++mode) {
+        for (int mode = -1; mode <= (attention ? 5 : 0); ++mode) {
             for (unsigned i = 0; i < out.size(); ++i) std::fill_n(mapped<float>(rt, out[i]), 9 * cols[i], sentinel);
             run(mode >= 0, 1, mode < 0 ? 0 : mode);
             for (unsigned i = 0; i < out.size(); ++i) {
@@ -105,7 +119,9 @@ int main(int argc, char** argv) try {
                         live &= mode > 0 && (j / H) % 5u == unsigned(mode - 1);
                         if (live) expected = baseline[Mixed][row * H + j % H];
                     }
-                    if (i == Mixed && mode >= 0) live = false;
+                    if (i == Mixed && mode >= 0 && attention) live = false;
+                    if (i == Projection && !attention) live = false;
+                    if ((i == Gates || i == Next) && final) live = false;
                     if (i == Next) expected = 0.0f;
                     if (!live) expected = sentinel;
                     if (!std::isfinite(actual[j]) || (live && actual[j] == sentinel) ||
@@ -127,7 +143,7 @@ int main(int argc, char** argv) try {
             if (r >= warmups) times[mode][r - warmups] = t;
         }
         for (auto& samples : times) std::ranges::sort(samples);
-        std::cout << (stream ? "stream" : "warm") << ',' << seed << ',' << rows << ',' << (qsa ? "qsa" : "delta") << ','
+        std::cout << (stream ? "stream" : "warm") << ',' << seed << ',' << rows << ',' << (attention ? (qsa ? "qsa" : "delta") : variant) << ','
                   << times[0][rounds / 2] << ',' << times[1][rounds / 2] << std::endl;
     }
     std::cerr << "Bitwise parity including padding, taps and guards, seed " << seed << '\n';

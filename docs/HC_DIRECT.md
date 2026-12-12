@@ -41,3 +41,32 @@ All 112 matched trials were faster. The median paired reduction across 56 warm c
 | 8 | 46.10 | 43.51 | 45.89 | 43.76 |
 
 Seeds 0–3 passed the bitwise checks. The fixture cannot establish whole-model greedy parity, coding accuracy or wall throughput. Those require a matched native run on the same checkpoint and prompts.
+
+## Coalesced normalization factors
+
+`QWEN4_HC_NORM=1` enables a second independent experiment for all 81 verifier mixers. At load time it stores the same FP16 `1 + norm` used by the down projection in adjacent SIMD lanes. This costs 16 KiB per mixer, or 1,327,104 bytes total. A dedicated four-SIMD kernel reads those factors in contiguous vectors and retains the width-eight split into two four-row tiles. The up projection still uses the original norm for its FP32 addition. The new kernel also specializes dispatch for native dimensions, so the measurements include both changes.
+
+Enable **both** environment switches for the combined experiment. The standalone fixture selects variants explicitly. The `both` case exercises the two attention layouts and all five taps. The `mlp` and `final` cases exercise the down optimization with ordinary row-major output, with injection enabled and disabled respectively.
+
+```sh
+for seed in 0 1 2 3
+do
+    for variant in both mlp final
+    do
+        ./build/hc_direct --bench "$seed" "$variant"
+        ./build/hc_direct --stream "$seed" "$variant"
+    done
+done
+```
+
+[Combined measurements](reference/hc-direct-norm.csv) against the original control passed bitwise parity and reduced the median time in each of the 224 matched trials. Median paired reductions across widths, seeds and mixer types were 16.74% warm and 15.01% streaming. The table shows streaming medians across seeds in microseconds, control → trial. Each mixer type has equal weight in these summary statistics.
+
+| Rows | DeltaNet | QSA | MLP | Final |
+|---:|---:|---:|---:|---:|
+| 2 | 24.09 → 20.01 | 23.77 → 19.94 | 22.51 → 20.77 | 22.31 → 20.71 |
+| 3 | 26.14 → 21.99 | 25.87 → 21.94 | 24.61 → 22.67 | 24.35 → 22.27 |
+| 4 | 29.43 → 24.44 | 29.14 → 24.44 | 27.84 → 25.47 | 27.13 → 25.24 |
+| 5 | 35.09 → 27.02 | 34.70 → 27.08 | 33.36 → 28.12 | 31.67 → 27.40 |
+| 6 | 32.96 → 28.50 | 32.72 → 28.55 | 31.38 → 28.63 | 29.72 → 27.43 |
+| 7 | 39.00 → 31.55 | 38.73 → 31.66 | 37.34 → 31.81 | 34.42 → 30.20 |
+| 8 | 45.68 → 36.79 | 45.49 → 37.05 | 43.97 → 37.46 | 43.60 → 37.24 |

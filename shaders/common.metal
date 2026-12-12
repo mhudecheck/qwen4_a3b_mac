@@ -1991,7 +1991,7 @@ inline void linear_q4_g64_hc_inject_batch(constant LmHeadParams& p, device const
 
 // 2-row batched stream-slice Q4_G64 dot for HC mix_down: reads weights, streams, and hc_norm_w ONCE
 // across all M tokens. Factors (1 + norm_w) into half4 decoded weights ONCE (zero spill, 13 bit-ops!).
-template <uint M, bool Pair, bool Packed = false>
+template <uint M, bool Pair, bool Packed = false, bool PackedNorm = false>
 inline void hc_mix_down_slice_batch_aligned(device const float4* streams_s, uint row_vecs,
                                             device const half4* norm_w_s,
                                             device const uchar* w0_pack, device const half2* w0_meta,
@@ -2025,8 +2025,9 @@ inline void hc_mix_down_slice_batch_aligned(device const float4* streams_s, uint
             const uint u0 = (word == 0u) ? p0.x : ((word == 1u) ? p0.y : ((word == 2u) ? p0.z : p0.w));
             const uint u1 = Pair ? ((word == 0u) ? p1.x : ((word == 1u) ? p1.y : ((word == 2u) ? p1.z : p1.w))) : 0u;
             const uint j = i * 8u + 2u * word;
-            const half4 nwa = half4(1.0h) + norm_w_s[j];
-            const half4 nwb = half4(1.0h) + norm_w_s[j + 1u];
+            const uint ni = (i / 32u) * 256u + word * 64u + lane;
+            const half4 nwa = PackedNorm ? norm_w_s[ni] : half4(1.0h) + norm_w_s[j];
+            const half4 nwb = PackedNorm ? norm_w_s[ni + 32u] : half4(1.0h) + norm_w_s[j + 1u];
             half4 w0a, w0b, w1a, w1b;
             q4_decode_word_f16(u0, s0, bias0, w0a, w0b);
             w0a *= nwa;
@@ -2107,7 +2108,7 @@ inline void hc_mix_down_slice_batch_fallback(device const float* streams_s, ulon
     }
 }
 
-template <uint M, bool Packed = false>
+template <uint M, bool Packed = false, bool PackedNorm = false>
 inline void hc_mix_down_batch_4stream_chunk(constant HyperConnParams& p,
                                             device const float* streams,
                                             device const half* hc_norm_w,
@@ -2146,17 +2147,17 @@ inline void hc_mix_down_batch_4stream_chunk(constant HyperConnParams& p,
                              ((reinterpret_cast<ulong>(norm_w_s) & 7ul) == 0ul) &&
                              ((reinterpret_cast<ulong>(w0_pack) & 15ul) == 0ul) &&
                              (!has_r1 || (reinterpret_cast<ulong>(w1_pack) & 15ul) == 0ul);
-        if (Packed || aligned) {
+        if (Packed || PackedNorm || aligned) {
             auto s4 = Packed ? reinterpret_cast<device const float4*>(streams) + (ulong(s) * 16u * p.rows + base_row) * 32u
                              : reinterpret_cast<device const float4*>(streams_s);
             const uint stride = Packed ? p.rows : k / 4u;
             auto nw4 = reinterpret_cast<device const half4*>(norm_w_s);
             float out0[M], out1[M];
             if (has_r1) {
-                hc_mix_down_slice_batch_aligned<M, true, Packed>(s4, stride, nw4,
+                hc_mix_down_slice_batch_aligned<M, true, Packed, PackedNorm>(s4, stride, nw4,
                                                          w0_pack, w0_meta, w1_pack, w1_meta, h, lane, out0, out1);
             } else {
-                hc_mix_down_slice_batch_aligned<M, false, Packed>(s4, stride, nw4,
+                hc_mix_down_slice_batch_aligned<M, false, Packed, PackedNorm>(s4, stride, nw4,
                                                           w0_pack, w0_meta, nullptr, nullptr, h, lane, out0, out1);
             }
             if (lane == 0) {
@@ -2696,6 +2697,51 @@ kernel void hc_mix_up_attention_kernel(constant HyperConnParams& p [[buffer(0)]]
             squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
         case 8u: hc_mix_up_repacked_batch_chunk_fast<8, true, true>(p, streams, norm,
             squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
+    }
+}
+
+// Native verifier only, four SIMDs per group. Same buffers as HC down
+// above, except slot 2 contains the transposed FP16 factors from hc_norm.hpp.
+// Width eight retains two independent four-row tiles.
+kernel void hc_mix_down_coalesced_kernel(constant HyperConnParams& p [[buffer(0)]],
+                                         device const float* streams [[buffer(1)]],
+                                         device const half* hc_norm_w [[buffer(2)]],
+                                         device const float* stream_sq [[buffer(3)]],
+                                         device const uchar* mix_down_q4_g64 [[buffer(4)]],
+                                         device const uchar* block_inject_q4_g64 [[buffer(5)]],
+                                         device float* low_out [[buffer(6)]],
+                                         device float* inject_out [[buffer(7)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint simd_count [[simdgroups_per_threadgroup]]) {
+    if (simd_count != 4u || p.hidden_size != 2048u || p.hc_count != 4u || p.hc_lowrank != 256u ||
+        group.x >= (p.compute_injection ? 130u : 128u) || group.y >= (p.rows == 8u ? 2u : 1u)) return;
+    threadgroup float2 parts[8][4][8];
+    const uint r0 = 2u * group.x;
+    const uint rows = p.rows == 8u ? 4u : p.rows;
+    switch (p.rows) {
+        case 2u: hc_mix_down_batch_4stream_chunk<2, false, true>(
+            p, streams, hc_norm_w, stream_sq, mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, parts,
+            group.y * rows, r0, r0 + 1u, 0, sg, lane); break;
+        case 3u: hc_mix_down_batch_4stream_chunk<3, false, true>(
+            p, streams, hc_norm_w, stream_sq, mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, parts,
+            group.y * rows, r0, r0 + 1u, 0, sg, lane); break;
+        case 4u: hc_mix_down_batch_4stream_chunk<4, false, true>(
+            p, streams, hc_norm_w, stream_sq, mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, parts,
+            group.y * rows, r0, r0 + 1u, 0, sg, lane); break;
+        case 5u: hc_mix_down_batch_4stream_chunk<5, false, true>(
+            p, streams, hc_norm_w, stream_sq, mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, parts,
+            group.y * rows, r0, r0 + 1u, 0, sg, lane); break;
+        case 6u: hc_mix_down_batch_4stream_chunk<6, true, true>(
+            p, streams, hc_norm_w, stream_sq, mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, parts,
+            group.y * rows, r0, r0 + 1u, 0, sg, lane); break;
+        case 7u: hc_mix_down_batch_4stream_chunk<7, true, true>(
+            p, streams, hc_norm_w, stream_sq, mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, parts,
+            group.y * rows, r0, r0 + 1u, 0, sg, lane); break;
+        case 8u: hc_mix_down_batch_4stream_chunk<4, true, true>(
+            p, streams, hc_norm_w, stream_sq, mix_down_q4_g64, block_inject_q4_g64, low_out, inject_out, parts,
+            group.y * rows, r0, r0 + 1u, 0, sg, lane); break;
     }
 }
 

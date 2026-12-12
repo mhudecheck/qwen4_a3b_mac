@@ -38,8 +38,10 @@ void encode_spec_hc(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVer
         launch(rt, pipes.get<stream_sq_init>(), hp, {S, M}, tg256, groups, {plan.streams, norm_input});
     }
     // Separate the two four-row tiles of a full verifier batch to shorten the live accumulator set.
-    launch(rt, pipes.get<hc_q4_down_fused_batch>(), hp, {ceil_div(projections, 2u), M == 8u ? 2u : 1u}, tg128, groups,
-           {down_input, w.norm.slice, norm_input, w.down.slice,
+    const bool coalesced = w.down_norm.buffer.id != 0;
+    const auto& down = coalesced ? pipes.get<hc_q4_down_coalesced>() : pipes.get<hc_q4_down_fused_batch>();
+    launch(rt, down, hp, {ceil_div(projections, 2u), M == 8u ? 2u : 1u}, tg128, groups,
+           {down_input, coalesced ? w.down_norm : w.norm.slice, norm_input, w.down.slice,
             injection ? w.inject.slice : plan.dummy, plan.low, injection ? plan.inject : plan.dummy});
     if (output != MixOutput::rows) {
         static_assert(dflash2_tap_layers.size() == 5u && dflash2_fc_in_dim == H * 5u);

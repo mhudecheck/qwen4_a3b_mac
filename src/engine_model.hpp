@@ -1,5 +1,7 @@
 #pragma once
 #include "engine_ops.hpp"
+#include "hc_norm.hpp"
+#include <cstdlib>
 #include "ane_ple.hpp"
 #include "ane_draft_context.hpp"
 #include "q4m5_loader.hpp"
@@ -9,7 +11,7 @@ namespace qwen4::engine_detail {
 struct MixerWeights {
     WeightSlice norm;
     LinearWeight down, up, inject;
-    BufferSlice up_repacked{};
+    BufferSlice up_repacked{}, down_norm{};
     bool affine_q4 = false, fp16 = false;
 };
 
@@ -184,8 +186,16 @@ struct ModelCache {
         if (!q4_mixers.empty()) {
             const auto repacked_all = weights.take(q4_mixers.size() * hc_repacked_up_bytes, "HC repacked mix_up");
             auto* dst_base = rt.map_shared(repacked_all).data();
+            constexpr std::uint64_t norm_bytes = SH * sizeof(Half);
+            const auto* option = std::getenv("QWEN4_HC_NORM");
+            const auto norms = option && std::string_view(option) == "1"
+                ? weights.take(q4_mixers.size() * norm_bytes, "HC down normalization") : BufferSlice{};
             for (std::size_t idx = 0; idx < q4_mixers.size(); ++idx) {
                 auto* mw = q4_mixers[idx].first;
+                if (norms.buffer.id && mw->norm.type == DType::FP16 && mw->norm.slice.size_bytes >= norm_bytes) {
+                    mw->down_norm = sub_slice(norms, idx * norm_bytes, norm_bytes);
+                    pack_hc_down_norm(mapped<const Half>(rt, mw->norm.slice), mapped<Half>(rt, mw->down_norm));
+                }
                 const auto off = idx * hc_repacked_up_bytes;
                 mw->up_repacked = sub_slice(repacked_all, off, hc_repacked_up_bytes);
                 const std::byte* src = nullptr;

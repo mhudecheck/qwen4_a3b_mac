@@ -57,6 +57,7 @@ inline constexpr auto linear_q4_batch = "linear_q4_g64_batch_kernel"sv;
 inline constexpr auto linear_q4_half_inject_batch = "linear_q4_g64_half_hc_inject_batch_kernel"sv;
 inline constexpr auto linear_q4_half_inject_sq_batch = "linear_q4_g64_half_hc_inject_sq_batch_kernel"sv;
 inline constexpr auto linear_q4_inject_sq_batch = "linear_q4_g64_hc_inject_sq_batch_kernel"sv;
+inline constexpr auto hc_q4_down_coalesced = "hc_mix_down_coalesced_kernel"sv;
 inline constexpr auto hc_q4_down_fused_batch = "hc_mix_down_fused_q4_g64_batch_kernel"sv;
 inline constexpr auto hc_q4_up_attention = "hc_mix_up_attention_kernel"sv;
 inline constexpr auto hc_q4_up_repacked_batch = "hc_mix_up_repacked_q4_g64_batch_kernel"sv;
@@ -165,8 +166,8 @@ inline constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2
     qsa_qkv_idx_proj, qsa_norm_rope_fused, qsa_idx_score_decode, qsa_idx_topk_fast,
     qsa_sparse_flash, qsa_sparse_combine, ple_fp32,
     linear_q4_batch, linear_q4_half_inject_batch, linear_q4_half_inject_sq_batch, linear_q4_inject_sq_batch,
-    hc_pack_streams, hc_q4_down_fused_batch, hc_q4_up_repacked_batch, hc_q4_up_attention, lm_q4_g64_argmax_batch, lm_head_pack_input, lm_q4_g64_argmax_packed, argmax2_safe_batch, logits_argmax_stripes,
     lm_screened_pairs,
+    hc_pack_streams, hc_q4_down_coalesced, hc_q4_down_fused_batch, hc_q4_up_repacked_batch, hc_q4_up_attention, lm_q4_g64_argmax_batch, lm_head_pack_input, lm_q4_g64_argmax_packed, argmax2_safe_batch, logits_argmax_stripes,
     lm_q4_g64_shortlist_argmax, mtp_pre_fc_norm, mtp_fc_proj_sq,
     moe_router_proj_batch, moe_dedup_plan, moe_q4_gu_dedup, moe_q4_dr_dedup,
     dn_in_proj_conv_batch, dn_pack_verify_fragments, dn_in_proj_conv_packed, dn_conv_rollback, dn_regtiled_verify, dn_regtiled_commit, dn_verify_rows, dn_commit_rows,
