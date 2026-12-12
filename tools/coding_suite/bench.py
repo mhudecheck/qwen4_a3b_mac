@@ -102,7 +102,10 @@ def capture(port, log, out, code_only=False, *, paired_stat=None, candidate_out=
         writers = {}
         for i, task, arm in paired_order(paired_stat, reverse):
             stream.seek(0, 2)
-            response = complete(port, task, 836400 + i, code_only, approx_head=bool(arm and paired_stat == "pair_trial"))
+            if arm and paired_stat == "pair_trial":
+                response = complete(port, task, 836400 + i, code_only, approx_head=True)
+            else:
+                response = complete(port, task, 836400 + i, code_only)
             # The adapter writes its timing line immediately after sending the JSON.
             raw = b""
             for _ in range(100):
