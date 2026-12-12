@@ -676,14 +676,38 @@ class EngineBackend:
 
 
 
+class CodeFenceStop:
+    """Recognize a complete closing line even across streamed token boundaries."""
+
+    def __init__(self):
+        self.open = False
+        self.line = ""
+
+    def consume(self, text):
+        end = 0
+        for part in text.splitlines(keepends=True):
+            end += len(part)
+            self.line += part
+            if not part.endswith("\n"):
+                continue
+            line, self.line = self.line.rstrip("\r\n"), ""
+            if self.open:
+                if re.fullmatch(r" {0,3}```[ \t]*", line):
+                    return end
+            elif re.fullmatch(r" {0,3}```[^`]*", line):
+                self.open = True
+        return None
+
+
 class Completion:
     """Decode each generated token once and keep the same stop rules for both response formats."""
 
-    def __init__(self, backend, tools, stops):
+    def __init__(self, backend, tools, stops, stop_after_code_block=False):
         self.backend = backend
         self.tools = tools
         self.cancellation = RequestCancellation()
         self.stops = stops
+        self.code_fence = CodeFenceStop() if stop_after_code_block else None
         self.ids = []
         self.tool_ids = []
         self.content = []
@@ -724,6 +748,12 @@ class Completion:
                         break
             self.pending = text[cut:]
             text = text[:cut]
+        if self.code_fence is not None:
+            end = self.code_fence.consume(text)
+            if end is not None:
+                text = text[:end]
+                self.hit_text_stop = True
+                self.cancellation.disconnect()
         if text:
             self.content.append(text)
             yield "content", text
@@ -1074,7 +1104,10 @@ def make_handler(backend):
                                                      reserve_gen=max_tokens, with_cache_key=True,
                                                      guard_tool_plans=backend.args.think_loop_guard)
             max_tokens = min(max_tokens, backend.max_context - len(prompt) + 1)
-            return (prompt, max_tokens, sampling, Completion(backend, tools, stops), prefix, disable_thinking,
+            single_block = req.get("stop_after_code_block", False)
+            if type(single_block) is not bool:
+                raise ValueError("stop_after_code_block must be a boolean")
+            return (prompt, max_tokens, sampling, Completion(backend, tools, stops, single_block), prefix, disable_thinking,
                     backend.model_id, bool(req.get("stream")),
                     bool(stream_options.get("include_usage", True)))
 

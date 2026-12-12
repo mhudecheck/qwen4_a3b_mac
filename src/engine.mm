@@ -1,3 +1,6 @@
+#ifdef QWEN4_HOST_TIMING
+#include "host_timing.hpp"
+#endif
 #ifdef QWEN4_DRAFT_COLLECTOR
 #include "draft_distill/capture.hpp"
 #endif
@@ -1675,7 +1678,16 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
     const auto draft_bytes = dflash2_layout.gpu_prefix_bytes + screen_bytes;
     // Retain a second layout only when it fits the unified target and draft working set.
     const auto& gpu = p.rt.device_info();
+#ifdef QWEN4_HOST_TIMING
+    const char* mode = std::getenv("QWEN4_PROFILE_DELTA");
+    const std::string_view delta_mode = mode ? mode : "packed";
+    if (delta_mode != "packed" && delta_mode != "reserve" && delta_mode != "off")
+        throw std::invalid_argument("expected QWEN4_PROFILE_DELTA=packed, reserve or off");
+#endif
     const bool pack_delta = has_dflash2 && (p.options.consistent_verify || p.options.matrix_delta_verify) &&
+#ifdef QWEN4_HOST_TIMING
+        delta_mode != "off" &&
+#endif
         gpu.supports_mpp_matmul && packed_delta_bytes <= gpu.max_buffer_bytes &&
         can_use_unified_residency(p.rt, base_bytes, p.options, engram_stride, hc_extra + packed_delta_bytes,
                                   has_mtp, mtp_bytes, mtp_extra, has_dflash2, draft_bytes);
@@ -1733,6 +1745,16 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
         p.model_cache.resolve(p.weights, lookup, file.address(file.lookup(*embed).offset),
                               p.streamer.get(), 0, host_hc_up);
         if (pack_delta) p.model_cache.pack_delta_verifier_weights(p.weights);
+#ifdef QWEN4_HOST_TIMING
+        if (delta_mode == "reserve") {
+            if (!pack_delta || !p.model_cache.all_q4)
+                throw std::runtime_error("cannot reserve packed DeltaNet weights for this checkpoint");
+            // The arena stays resident. Clear only the references used for dispatch.
+            for (auto& layer : p.model_cache.layers) layer.delta.packed_proj = {};
+        }
+        std::cerr << "DeltaNet profile " << delta_mode << " packed_bytes="
+                  << (pack_delta ? packed_delta_bytes : 0) << '\n';
+#endif
         if (!p.options.ane_ple_model.empty()) {
             if (p.options.ane_min_rows == 0) throw std::invalid_argument("ane_min_rows must be positive");
             p.model_cache.ane_min_rows = p.options.ane_min_rows;
@@ -3246,6 +3268,9 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     // The canonical verifier draws every output from the target. Greedy proposals
     // leave its seeded random stream identical to ordinary single-token decoding.
     const bool sample_drafts = do_sample && spec.parallel_verify && !logits_out;
+#ifdef QWEN4_HOST_TIMING
+    host_timing::request.start(step_start);
+#endif
     const auto draft_start = Clock::now();
     double draft_gpu_ms = 0.0;
     std::vector<TokenId> drafts;
@@ -3423,6 +3448,9 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
             const auto dt = rt.wait(submit_dflash2_draft(rt, model_cache, dflash2_cache, s, dp,
                                                          C, pitch, Llen, ctx_start_pos, !do_sample));
             if (dt.gpu_ms) draft_gpu_ms += *dt.gpu_ms;
+#ifdef QWEN4_HOST_TIMING
+            host_timing::request.finish(0, Clock::now());
+#endif
         }
         s.dflash2_kv_pos = pos;
         s.dflash2_pending_count = 0u;
@@ -3454,6 +3482,11 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         }
     }
     const double draft_ms = ms_since(draft_start);
+#ifdef QWEN4_HOST_TIMING
+    const auto selector_end = Clock::now();
+    host_timing::request.selector += host_timing::ms(host_timing::request.mark, selector_end);
+    host_timing::request.start(selector_end);
+#endif
     if (first_draft_out && !drafts.empty()) *first_draft_out = drafts[0];
 
     // Only the canonical one-token target has the same reduction order as greedy
@@ -3577,6 +3610,9 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     }
 
     s.valid = false;
+#ifdef QWEN4_HOST_TIMING
+    Clock::time_point ane_start{}, ane_end{};
+#endif
     Submission sub_a{}, sub_b{}, sub_tail{};
     Timing timing_a{}, timing_b{}, timing_tail{};
     try {
@@ -3594,7 +3630,13 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         sub_b = {};
         if (early_context) {
             // The last target layers and LM head can finish while the ANE projects the taps.
+#ifdef QWEN4_HOST_TIMING
+            ane_start = Clock::now();
+#endif
             project_draft_context(sp.dflash2_taps, M);
+#ifdef QWEN4_HOST_TIMING
+            ane_end = Clock::now();
+#endif
             timing_tail = rt.wait(sub_tail);
             sub_tail = {};
         }
@@ -3612,6 +3654,11 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         eng_wait_ms += ms_since(wait_start);
     }
 
+#ifdef QWEN4_HOST_TIMING
+    if (early_context) host_timing::request.record_ane(ane_start, ane_end);
+    host_timing::request.slots += slot_ms;
+    host_timing::request.finish(1, Clock::now());
+#endif
     double verify_gpu_ms = 0.0;
     if (timing_a.gpu_ms && timing_b.gpu_ms && (!early_context || timing_tail.gpu_ms))
         verify_gpu_ms = *timing_a.gpu_ms + *timing_b.gpu_ms + timing_tail.gpu_ms.value_or(0.0);
@@ -3839,6 +3886,10 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     res.draft_ms = draft_ms;
     res.verify_ms = verify_ms;
     res.wall_ms = ms_since(step_start);
+#ifdef QWEN4_HOST_TIMING
+    host_timing::request.finish(2, Clock::now());
+    ++host_timing::request.cycles;
+#endif
     res.gpu_ms = draft_gpu_ms + verify_gpu_ms;
     res.engram_stall_ms = eng_wait_ms;
     return res;

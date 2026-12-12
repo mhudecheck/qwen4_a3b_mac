@@ -1,3 +1,6 @@
+#ifdef QWEN4_HOST_TIMING
+#include "host_timing.hpp"
+#endif
 #ifdef QWEN4_DRAFT_COLLECTOR
 #include "draft_distill/capture.hpp"
 #endif
@@ -645,6 +648,9 @@ int serve(std::span<char*> args) {
             std::vector<qwen4::TokenId> out_ids;
             out_ids.reserve(n);
             std::uint32_t decoded = 0, spec_cycles = 0, spec_drafts = 0, spec_accepted = 0;
+#ifdef QWEN4_HOST_TIMING
+            qwen4::host_timing::request = {};
+#endif
             double decode_wall = 0.0, decode_gpu = 0.0, engram_stall = 0.0;
             bool gpu_timed = true;
             const bool check_guard = guard.enabled || guard.max_think_tokens > 0;
@@ -743,10 +749,16 @@ int serve(std::span<char*> args) {
                       << " accept_rate=" << accept_rate
                       << " avg_toks=" << avg_toks
                       << " decoded=" << decoded
+#ifdef QWEN4_HOST_TIMING
+                      << " cycles=" << spec_cycles << " proposed=" << spec_drafts << " accepted=" << spec_accepted
+#endif
                       << " wall_ms=" << decode_wall
                       << " engram_stall_ms=" << engram_stall
                       << " ane_draft_rows=" << (engine.ane_draft_rows() - previous_draft_rows)
                       << " ane_ple_rows=" << (engine.ane_ple_rows() - previous_ane_rows)
+#ifdef QWEN4_HOST_TIMING
+                      << qwen4::host_timing::request
+#endif
                       << " loop_break=" << (guard.triggered ? 1 : 0) << '\n' << std::flush;
         } catch (const qwen4::ServeRequestCancelled&) {
             // A partial long prefill may have skipped old draft KV. Only completed
