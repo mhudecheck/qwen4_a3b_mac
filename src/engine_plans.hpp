@@ -187,6 +187,9 @@ struct SpecVerifyPlan {
     bool matrix_delta_verify = false;
     bool consistent_verify = false;
     BufferSlice step_state{}, dense_qsa_params{};
+    // The verifier supplies the current position through step_state. Rollback
+    // also needs the proposed width and how many rows actually committed.
+    BufferSlice rollback_delta{}, rollback_history{};
     BufferSlice qsa_union_keys{}, qsa_union_counts{};
     BufferSlice streams{}, mixed{}, inject{}, low{}, dummy{};
     BufferSlice stream_sq_backing{};
@@ -217,6 +220,8 @@ struct SpecVerifyPlan {
     static constexpr auto path_count = static_cast<std::size_t>(SpecQsaPath::count);
     std::array<std::array<ReusableBatchHandle, state_banks>, max_spec_m - 1> batch_a{};
     std::array<std::array<BatchSlot, state_banks * path_count>, max_spec_m - 1> slots{};
+    // Only the input bank and choice of recurrence pipeline affect the commands.
+    std::array<std::array<ReusableBatchHandle, 2>, state_banks> rollback{};
 
     explicit SpecVerifyPlan(Metal4Runtime& rt) : arena(rt) {}
     ~SpecVerifyPlan() { release_batches(); }
@@ -233,6 +238,13 @@ struct SpecVerifyPlan {
     }
 
     void release_batches() noexcept {
+        for (auto& bank : rollback) {
+            for (auto& batch : bank) {
+                if (!batch.id) continue;
+                try { arena.rt.release_reusable_batch(batch); } catch (...) {}
+                batch = {};
+            }
+        }
         for (auto& m_batches : batch_a) {
             for (auto& batch : m_batches) {
                 if (batch.id) { try { arena.rt.release_reusable_batch(batch); } catch (...) {} batch = {}; }

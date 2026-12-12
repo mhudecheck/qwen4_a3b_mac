@@ -1,5 +1,5 @@
 #include "engine_checks.hpp"
-#include "../engine_plans.hpp"
+#include "../spec_verify.hpp"
 #include "indexer_cache_reference.hpp"
 #include "matmul.hpp"
 #include <numeric>
@@ -846,6 +846,106 @@ void verify_part_c(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             check.require(std::memcmp(mapped<float>(rt, states[0]), mapped<float>(rt, states[1]),
                                       state_size * sizeof(float)) == 0, "prefix commit FP32 state mismatch");
         }
+    });
+
+    vr.test("Reusable rollback across widths, prefixes, positions and both recurrent banks", [&](Comparison& check) {
+        // All layers have identical read-only inputs and disjoint destinations.
+        // One ordinary dispatch of each kernel supplies a reference for every layer.
+        auto local = rng;
+        ModelCache model;
+        model.pipes = pipes;
+        Sequence seq(rt);
+        auto& mem = seq.arena;
+        constexpr auto state_elems = DH * DKD * DVD;
+        constexpr auto ring_elems = indexer_compress_ratio * qsa_raw_slot_elems;
+        constexpr auto history_elems = SH * ple_conv_history;
+        const auto x = upload(mem, floats(local, max_spec_m * DQKV, 0.2f));
+        const auto a = upload(mem, floats(local, max_spec_m * DH, 0.2f));
+        const auto b = upload(mem, floats(local, max_spec_m * DH, 0.2f));
+        const auto log_a = half_random(mem, local, DH, 0.2f).buffer;
+        const auto dt = half_random(mem, local, DH, 0.2f).buffer;
+        const auto raw = half_random(mem, local, max_spec_m * DQKV, 0.2f).buffer;
+        const auto backup = half_random(mem, local, DQKV * C, 0.2f).buffer;
+        const auto keys = half_random(mem, local, ring_elems + max_spec_m * qsa_raw_slot_elems, 0.2f).buffer;
+        const auto initial = floats(local, history_elems, 0.3f);
+        seq.ple_history_backup = upload(mem, floats(local, history_elems, 0.3f));
+        seq.ple_history = mem.elements(history_elems);
+        for (std::uint32_t i = 0; i < num_hidden_layers; ++i) {
+            auto& state = seq.layers[i];
+            if (layer_types[i] == LayerType::linear_attention) {
+                auto& delta = model.layers[i].delta;
+                delta.a_log.slice = log_a;
+                delta.dt_bias.slice = dt;
+                state.verify_convolved = x;
+                state.verify_a = a;
+                state.verify_b = b;
+                state.verify_qkv_raw = raw;
+                state.conv_backup = backup;
+                state.conv = mem.elements<Half>(DQKV * C);
+                state.recurrent = mem.elements(state_elems, true);
+                state.recurrent_alt = mem.elements(state_elems, true);
+            } else {
+                state.raw_keys_backup = keys;
+                state.raw_keys = mem.elements<Half>(ring_elems);
+            }
+        }
+        const auto recurrence = mem.elements(state_elems);
+        const auto conv = mem.elements<Half>(DQKV * C);
+        const auto ring = mem.elements<Half>(ring_elems);
+        const auto history = mem.elements(history_elems);
+        const auto equal = [&](BufferSlice actual, BufferSlice expected) {
+            return actual.size_bytes == expected.size_bytes &&
+                   std::memcmp(rt.map_shared(actual).data(), rt.map_shared(expected).data(), actual.size_bytes) == 0;
+        };
+        SpecVerifyPlan plan(rt);
+        plan.step_state = plan.arena.take(sizeof(DecodeStepState));
+        plan.rollback_delta = plan.arena.take(sizeof(DeltaNetParams));
+        plan.rollback_history = plan.arena.take(sizeof(PLEParams));
+        struct Case { std::uint32_t rows, committed; };
+        constexpr Case cases[]{{8,1}, {8,3}, {7,4}, {6,2}, {4,3}, {3,1}, {5,2}, {8,7}, {2,1}};
+        std::uint32_t pos = 31, bank = 0;
+        for (const auto [rows, committed] : cases) {
+            const auto step = make_decode_step_state(pos, 256, rows);
+            *mapped<DecodeStepState>(rt, plan.step_state) = step;
+            std::ranges::copy(initial, mapped<float>(rt, history));
+            std::ranges::copy(initial, mapped<float>(rt, seq.ple_history));
+            auto dp = delta_params(committed);
+            dp.reserved = rows;
+            const auto& first = seq.layers[0];
+            const auto in = bank ? first.recurrent_alt : first.recurrent;
+            {
+                Batch batch(rt, "One-shot rollback reference");
+                const auto n = constant(rt, committed);
+                const auto& pipe = committed < 3 ? pipes.get<dn_regtiled_commit>() : pipes.get<dn_commit_rows>();
+                launch(rt, pipe, dp, {DH, 1}, Grid{512}, groups, {x, a, b, log_a, dt, in, recurrence}, false);
+                launch(rt, pipes.get<dn_conv_rollback>(), dp, {ceil_div(DQKV, 256u), 1}, tg256, groups,
+                       {backup, raw, conv}, false);
+                launch(rt, pipes.get<qsa_ring_rollback>(), step, {1}, tg256, groups, {keys, ring, n}, false);
+                launch(rt, pipes.get<ple_history_rollback>(), ple_params(rows), {ceil_div(SH, 256u)}, tg256, groups,
+                       {seq.ple_history_backup, history, n}, false);
+                (void)batch.finish();
+            }
+            const auto previous = plan.rollback[bank][committed >= 3].id;
+            (void)rt.wait(submit_spec_rollback(rt, model, seq, plan, bank, committed));
+            const auto current = plan.rollback[bank][committed >= 3].id;
+            check.require(current && (!previous || previous == current), "rollback recording was not reused");
+            for (const auto& state : seq.layers) {
+                if (state.recurrent.buffer.id) {
+                    check.require(equal(bank ? state.recurrent : state.recurrent_alt, recurrence), "stale recurrence");
+                    check.require(equal(state.conv, conv), "stale convolution prefix");
+                } else {
+                    check.require(equal(state.raw_keys, ring), "stale QSA ring position");
+                }
+            }
+            check.require(equal(seq.ple_history, history), "stale Engram history");
+            pos += committed;
+            bank ^= 1u;
+        }
+        for (const auto& pair : plan.rollback)
+            for (auto handle : pair) check.require(handle.id != 0, "rollback test missed a pipeline or bank");
+        plan.release_batches();
+        for (const auto& pair : plan.rollback)
+            for (auto handle : pair) check.require(!handle.id, "rollback handle survived release");
     });
 
     vr.test("DeltaNet tail fork matches two independent verifier paths bitwise", [&](Comparison& check) {

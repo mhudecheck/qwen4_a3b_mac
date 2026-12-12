@@ -1350,6 +1350,8 @@ struct Qwen4Engine::Impl {
             plan->consistent_verify = options.consistent_verify;
             auto& mem = plan->arena;
             plan->step_state = mem.take(sizeof(DecodeStepState), "Spec DecodeStepState", true);
+            plan->rollback_delta = mem.take(sizeof(DeltaNetParams), "Rollback DeltaNet parameters");
+            plan->rollback_history = mem.take(sizeof(PLEParams), "Rollback history parameters");
             plan->dense_qsa_params = mem.take(sizeof(QSAParams), "verifier QSA parameters", true);
             if (options.q4_kv_cache && model_cache.pipes.has_mpp) {
                 static_assert(indexer_compress_ratio == 4u && indexer_group_budget + 1u == qsa_union_groups_per_row);
@@ -3741,9 +3743,8 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     const bool overlap_context = !early_context && need_rollback && spec.mode == SpeculativeMode::dflash2 &&
                                  dflash2_plan && s.dflash2_pending_count == 0 && s.dflash2_kv_pos == pos &&
                                  use_ane_draft_context(committed);
-    const auto finish_rollback = [&](Batch& batch) {
-        if (!overlap_context) return batch.finish();
-        const auto submission = rt.submit();
+    const auto finish_rollback = [&](Submission submission) {
+        if (!overlap_context) return rt.wait(submission);
         try {
             project_draft_context(sp.dflash2_taps, committed);
         } catch (...) {
@@ -3757,17 +3758,16 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
         const auto t_rb = Clock::now();
         prepare_mtp_sync();
         Batch combined(rt, "Speculative rollback + MTP KV sync", ResidencyGroup::base);
-        encode_spec_rollback(rt, model_cache, s, pos, M, committed, options.max_context_tokens, bank);
+        encode_spec_rollback(rt, model_cache, s, sp, bank, committed);
         encode_mtp_sync();
-        const auto comb_timing = finish_rollback(combined);
+        const auto comb_timing = finish_rollback(rt.submit());
         rb_wall_ms = ms_since(t_rb);
         if (comb_timing.gpu_ms) verify_gpu_ms += *comb_timing.gpu_ms;
     } else {
         if (need_rollback) {
             const auto t_rb = Clock::now();
-            Batch rb(rt, "Speculative rollback", ResidencyGroup::base);
-            encode_spec_rollback(rt, model_cache, s, pos, M, committed, options.max_context_tokens, bank);
-            const auto rb_timing = finish_rollback(rb);
+            const auto rollback = submit_spec_rollback(rt, model_cache, s, sp, bank, committed);
+            const auto rb_timing = finish_rollback(rollback);
             rb_wall_ms = ms_since(t_rb);
             if (rb_timing.gpu_ms) verify_gpu_ms += *rb_timing.gpu_ms;
         }

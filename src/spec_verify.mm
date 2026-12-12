@@ -285,17 +285,26 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
     }
 }
 
-// Part C: Zero-barrier rollback across all 30 DeltaNet layers, 10 QSA layers, and PLE (called iff committed < M).
-void encode_spec_rollback(Metal4Runtime& rt, const ModelCache& model_cache, const Sequence& seq,
-                          std::uint32_t pre_pos, std::uint32_t M, std::uint32_t committed,
-                          std::uint32_t max_context, std::uint32_t state_bank) {
-    const auto& pipes = model_cache.pipes;
+// The verifier is complete before these shared values change. All three
+// histories must commit exactly the same prefix, including the input token.
+static bool prepare_spec_rollback(Metal4Runtime& rt, const SpecVerifyPlan& plan, std::uint32_t committed) {
+    const auto width = mapped<const DecodeStepState>(rt, plan.step_state)->query_tokens;
+    if (!committed || committed >= width || width > max_spec_m)
+        throw std::logic_error("invalid speculative rollback prefix");
     auto dp = delta_params(committed);
-    dp.reserved = M;
-    const auto dp_buf = constant(rt, dp);
-    const auto qsa_st_buf = constant(rt, make_decode_step_state(pre_pos, max_context, M));
-    const auto committed_buf = constant(rt, committed);
-    const auto& recurrence = committed >= 3u && committed <= 8u ? pipes.get<dn_commit_rows>() : pipes.get<dn_regtiled_commit>();
+    dp.reserved = width;
+    *mapped<DeltaNetParams>(rt, plan.rollback_delta) = dp;
+    *mapped<PLEParams>(rt, plan.rollback_history) = ple_params(width);
+    return committed >= 3u;
+}
+
+static void record_rollback(Metal4Runtime& rt, const ModelCache& model_cache, const Sequence& seq,
+                            const SpecVerifyPlan& plan, std::uint32_t state_bank, bool multi_row) {
+    const auto& pipes = model_cache.pipes;
+    const auto dp_buf = plan.rollback_delta;
+    // QSA and PLE take a scalar count. Bind the same field DeltaNet reads.
+    const auto committed_buf = sub_slice(dp_buf, offsetof(DeltaNetParams, seq_len), sizeof(std::uint32_t));
+    const auto& recurrence = multi_row ? pipes.get<dn_commit_rows>() : pipes.get<dn_regtiled_commit>();
     for (std::uint32_t l = 0; l < num_hidden_layers; ++l) {
         const auto& layer = model_cache.layers[l];
         const auto& state = seq.layers[l];
@@ -308,11 +317,34 @@ void encode_spec_rollback(Metal4Runtime& rt, const ModelCache& model_cache, cons
             launch(rt, pipes.get<dn_conv_rollback>(), dp_buf, {ceil_div(DQKV, 256u), 1}, tg256, groups,
                    {state.conv_backup, state.verify_qkv_raw, state.conv}, false);
         } else {
-            launch(rt, pipes.get<qsa_ring_rollback>(), qsa_st_buf, {1}, tg256, groups,
+            launch(rt, pipes.get<qsa_ring_rollback>(), plan.step_state, {1}, tg256, groups,
                    {state.raw_keys_backup, state.raw_keys, committed_buf}, false);
         }
     }
-    launch(rt, pipes.get<ple_history_rollback>(), ple_params(M), {ceil_div(SH, 256u)}, tg256, groups,
+    launch(rt, pipes.get<ple_history_rollback>(), plan.rollback_history, {ceil_div(SH, 256u)}, tg256, groups,
            {seq.ple_history_backup, seq.ple_history, committed_buf}, false);
+}
+
+void encode_spec_rollback(Metal4Runtime& rt, const ModelCache& model_cache, const Sequence& seq,
+                          const SpecVerifyPlan& plan, std::uint32_t state_bank, std::uint32_t committed) {
+    const bool multi_row = prepare_spec_rollback(rt, plan, committed);
+    record_rollback(rt, model_cache, seq, plan, state_bank, multi_row);
+}
+
+Submission submit_spec_rollback(Metal4Runtime& rt, const ModelCache& model_cache, const Sequence& seq,
+                                SpecVerifyPlan& plan, std::uint32_t state_bank, std::uint32_t committed) {
+    const bool multi_row = prepare_spec_rollback(rt, plan, committed);
+    auto& batch = plan.rollback.at(state_bank)[multi_row];
+    if (!batch.id) {
+        rt.begin_reusable_batch("Speculative rollback", ResidencyGroup::base);
+        try {
+            record_rollback(rt, model_cache, seq, plan, state_bank, multi_row);
+            batch = rt.finish_reusable_batch();
+        } catch (...) {
+            rt.cancel_batch();
+            throw;
+        }
+    }
+    return rt.submit_reusable(batch);
 }
 } // namespace qwen4::engine_detail
