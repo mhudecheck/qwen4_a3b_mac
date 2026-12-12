@@ -38,6 +38,18 @@ class CodingSuiteTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.timing(lines, usage)
 
+    def test_capped_reply_counts_the_first_token_only_in_http_usage(self):
+        usage = {"prompt_tokens": 84, "completion_tokens": 768}
+        line = "[serve_openai] prompt=84 gen=768 STATS decoded=767 wall_ms=4452.94 decode_gpu_tps=182.23"
+        self.assertEqual(bench.timing([line], usage, "length")["decoded"], "767")
+        with self.assertRaises(ValueError):
+            bench.timing([line], usage, "stop")
+        with self.assertRaises(ValueError):
+            bench.timing([line.replace("decoded=767", "decoded=768")], usage, "length")
+        with self.assertRaises(ValueError):
+            bench.timing([line.replace("gen=768", "gen=766").replace("decoded=767", "decoded=765")],
+                         dict(usage, completion_tokens=766), "length")
+
     def test_measurement_and_release_parity(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "server.log"

@@ -15,6 +15,7 @@ from catalog import TASKS
 from validate import CHECK_JS, check
 
 MODEL = "qwen4-35b-a3b-kitani-uncensored"
+MAX_TOKENS = 768
 
 
 def complete(port, task, seed):
@@ -23,7 +24,7 @@ def complete(port, task, seed):
         "messages": [{"role": "user", "content": task["prompt"]}],
         "temperature": 0,
         "reasoning_effort": "none",
-        "max_tokens": 768,
+        "max_tokens": MAX_TOKENS,
         "seed": seed,
     }
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
@@ -37,7 +38,7 @@ def complete(port, task, seed):
         conn.close()
 
 
-def timing(lines, usage):
+def timing(lines, usage, finish="stop"):
     # Only match a complete, single-pass record for this answer. Do not attribute
     # recovery passes or a nearby client's decode time to the current request.
     key = f"[serve_openai] prompt={usage['prompt_tokens']} gen={usage['completion_tokens']} STATS "
@@ -45,7 +46,12 @@ def timing(lines, usage):
     if len(records) != 1 or not records[0].startswith(key) or records[0].count(" STATS ") != 1:
         raise ValueError("Ambiguous or missing native timing. Use a dedicated, idle Pi adapter.")
     stats = dict(re.findall(r"\b(\w+)=([\d.]+)", records[0]))
-    if int(stats["decoded"]) != usage["completion_tokens"]:
+    # Prefill predicts the first token. Decode counts the final EOS, which
+    # the adapter strips. A length-capped response has no EOS to offset it.
+    emitted = usage["completion_tokens"]
+    if finish not in ("stop", "length") or (finish == "length" and emitted != MAX_TOKENS):
+        raise ValueError("Unexpected finish reason or completion length")
+    if int(stats["decoded"]) != emitted - int(finish == "length"):
         raise ValueError("Native and HTTP token counts differ")
     return stats
 
@@ -64,9 +70,9 @@ def capture(port, log, out):
                 if b"[serve_openai] prompt=" in raw and raw.endswith(b"\n"):
                     break
                 time.sleep(0.01)
-            stats = timing(raw.decode("utf-8", errors="replace").splitlines(), response["usage"])
             choice = response["choices"][0]
             answer, finish = choice["message"]["content"], choice["finish_reason"]
+            stats = timing(raw.decode("utf-8", errors="replace").splitlines(), response["usage"], finish)
             if not isinstance(answer, str):
                 raise ValueError(f"{task['id']} returned no text")
             row = {

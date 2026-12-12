@@ -59,6 +59,7 @@ An interrupted run leaves a partial CSV. The auditor rejects it. Use another fil
 ## Reading the rates
 
 * Wall decode divides all decoded tokens by summed native decode seconds. It includes draft, target and rollback work. Load, prompt prefill, client queueing and validation are excluded.
+* The first answer token comes from prefill. When a reply stops at EOS, native decode includes EOS and HTTP usage excludes it, so the two counts agree. A reply that exhausts the 768-token cap has 767 timed decode tokens. The checker counts it as a failure and includes its entire decode time.
 * Passing throughput uses the same elapsed time, counting only the tokens from passing answers. Long successful replies count more than short ones. Also compare the pass count and length.
 * GPU decode uses the sum of each task's token count divided by its reported GPU rate. Per-task rates are rounded in the native log, so the reconstructed time is approximate.
 * Pooled comparisons keep both rounds of each task together. Each task contributes twice to the displayed pass and token counts. Separate release measurements cover each task once.
