@@ -466,6 +466,8 @@ class EngineBackend:
             cmd.extend(["--draft-screen", str(self.args.draft_screen.resolve())])
         if self.args.consistent_verify:
             cmd.append("--consistent-verify")
+        if self.args.projection_trial:
+            cmd.extend(["--projection-trial", self.args.projection_trial])
         if self.args.matrix_delta_verify:
             cmd.append("--matrix-delta-verify")
         if self.args.parallel_verify:
@@ -1217,6 +1219,8 @@ def parse_args(argv=None):
     parser.add_argument("--consistent-verify", action="store_true",
                         help="use consistent router, attention and DeltaNet arithmetic across verifier widths")
     parser.add_argument("--draft-screen", type=Path, help="projected vocabulary catalog for greedy DFlash2 drafts")
+    parser.add_argument("--projection-trial", choices=("fast-math", "qsa-matrix"),
+                        help="experimental arithmetic changes that can affect output quality")
     parser.add_argument("--matrix-delta-verify", action="store_true",
                         help="use SIMD matrix projection for seven or eight DeltaNet verifier rows")
     parser.add_argument("--parallel-verify", action="store_true", help="faster batched target; may differ from greedy decode")

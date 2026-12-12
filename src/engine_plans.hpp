@@ -215,6 +215,7 @@ struct SpecVerifyPlan {
     };
 
     Arena arena;
+    bool matrix_qsa = false;
     bool matrix_delta_verify = false;
     bool consistent_verify = false;
     BufferSlice step_state{}, dense_qsa_params{};

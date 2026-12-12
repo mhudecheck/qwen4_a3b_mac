@@ -87,7 +87,9 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
                        rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(head_dim))};
     constexpr std::uint32_t total_qsa_rows = 2 * Q + 2 * KV + indexer_qk_dim;
     static_assert(H == 2048u && head_dim == 256u && max_spec_m == 8u);
-    const bool packed = pipes.has_mpp && M >= 2u && M <= max_spec_m;
+    // The matrix version changes reduction order only at widths six through eight.
+    const bool matrix = plan.matrix_qsa && pipes.has_mpp && M >= 6u && M <= max_spec_m;
+    const bool packed = !matrix && pipes.has_mpp && M >= 2u && M <= max_spec_m;
     auto input = plan.mixed;
     if (packed) {
         // Reuse HC scratch after the mix and before attention writes its partials.
@@ -95,8 +97,10 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
         launch(rt, pipes.get<lm_head_pack_input>(), LmHeadParams{M, H, 0, 0},
                {H / 4u, M}, tg256, threads, {plan.mixed, input});
     }
-    launch(rt, packed ? pipes.get<qsa_qkv_idx_proj_packed>() : pipes.get<qsa_qkv_idx_proj_batch>(),
-           qp, {ceil_div(total_qsa_rows, packed ? 8u : 16u), 1}, tg128, groups,
+    const auto& projection = matrix ? pipes.get<qsa_qkv_idx_proj_matrix>() :
+                             packed ? pipes.get<qsa_qkv_idx_proj_packed>() : pipes.get<qsa_qkv_idx_proj_batch>();
+    const auto channels = matrix ? 32u : packed ? 8u : 16u;
+    launch(rt, projection, qp, {ceil_div(total_qsa_rows, channels), 1}, tg128, groups,
            {input, w.q.slice, w.k.slice, w.v.slice, w.index.slice,
             plan.qsa_qg, plan.qsa_k, plan.qsa_v, plan.qsa_iqk});
     launch(rt, q4_kv ? pipes.get<qsa_norm_rope_batch_q4kv>() : pipes.get<qsa_norm_rope_batch>(),

@@ -852,7 +852,15 @@ struct Qwen4Engine::Impl {
         if (rt.device_info().supports_mpp_matmul) {
             entry_points.insert(entry_points.end(), mpp_prefill_kernels.begin(), mpp_prefill_kernels.end());
         }
-        rt.compile_shaders(entry_points, options.shaders);
+        std::vector<std::string_view> fast;
+        if (options.projection_trial == ProjectionTrial::fast_math) {
+            // Leave routing, vocabulary ranking and all recurrence state updates strict.
+            fast = {dn_in_proj_conv_batch, dn_in_proj_conv_packed, df2_attn, df2_attn_splitkv,
+                    df2_attn_combine, df2_dynconv, df2_rmsnorm};
+            if (rt.device_info().supports_mpp_matmul)
+                fast.insert(fast.end(), {df2_lin_q4, df2_mlp_q4});
+        }
+        rt.compile_shaders(entry_points, options.shaders, fast);
         compile_adapters(rt, options.shaders);
         engram_event = rt.create_shared_event("Qwen4 Engram ready");
     }
@@ -1349,6 +1357,7 @@ struct Qwen4Engine::Impl {
         if (!spec_plan && model_cache.all_q4) {
             auto plan = std::make_unique<SpecVerifyPlan>(rt);
             plan->matrix_delta_verify = options.matrix_delta_verify;
+            plan->matrix_qsa = options.projection_trial == ProjectionTrial::qsa_matrix;
             plan->consistent_verify = options.consistent_verify;
             auto& mem = plan->arena;
             plan->step_state = mem.take(sizeof(DecodeStepState), "Spec DecodeStepState", true);

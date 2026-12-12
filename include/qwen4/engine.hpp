@@ -17,6 +17,8 @@ namespace qwen4 {
 
 using TokenId = engram::TokenId;
 
+enum class ProjectionTrial { none, fast_math, qsa_matrix };
+
 struct EngineOptions {
     metal4::RuntimeOptions runtime;
     metal4::ShaderCompileOptions shaders;
@@ -31,6 +33,7 @@ struct EngineOptions {
     std::uint32_t ane_draft_min_rows = 1;
     std::uint32_t ane_min_rows = 64; // Minimum real rows per submission to the dedicated Neural Engine.
     std::filesystem::path draft_screen{};
+    ProjectionTrial projection_trial = ProjectionTrial::none;
     bool consistent_verify = false; // Common router and attention arithmetic across batched verifier widths.
     bool matrix_delta_verify = false; // FP32 SIMD-matrix projection for seven or eight verifier rows.
 };

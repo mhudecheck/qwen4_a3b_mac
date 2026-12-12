@@ -81,6 +81,7 @@ inline constexpr auto dn_verify_rows = "deltanet_regtiled_verify_rows_kernel"sv;
 inline constexpr auto dn_verify_tail_fork = "deltanet_regtiled_verify_tail_fork_kernel"sv;
 inline constexpr auto dn_commit_rows = "deltanet_regtiled_commit_rows_kernel"sv;
 inline constexpr auto qsa_qkv_idx_proj_batch = "qsa_qkv_idx_proj_q4_g64_batch_kernel"sv;
+inline constexpr auto qsa_qkv_idx_proj_matrix = "qsa_qkv_idx_proj_q4_g64_matrix_kernel"sv;
 inline constexpr auto qsa_qkv_idx_proj_packed = "qsa_qkv_idx_proj_q4_g64_packed_kernel"sv;
 inline constexpr auto qsa_norm_rope_batch = "qsa_norm_rope_cache_batch_kernel"sv;
 inline constexpr auto qsa_ring_rollback = "qsa_ring_rollback_kernel"sv;
@@ -165,7 +166,7 @@ inline constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2
     lm_q4_g64_shortlist_argmax, mtp_pre_fc_norm, mtp_fc_proj_sq,
     moe_router_proj_batch, moe_dedup_plan, moe_q4_gu_dedup, moe_q4_dr_dedup,
     dn_in_proj_conv_batch, dn_pack_verify_fragments, dn_in_proj_conv_packed, dn_conv_rollback, dn_regtiled_verify, dn_regtiled_commit, dn_verify_rows, dn_commit_rows,
-    qsa_qkv_idx_proj_batch, qsa_qkv_idx_proj_packed, qsa_norm_rope_batch, qsa_ring_rollback,
+    qsa_qkv_idx_proj_batch, qsa_qkv_idx_proj_packed, qsa_qkv_idx_proj_matrix, qsa_norm_rope_batch, qsa_ring_rollback,
     qsa_idx_score_batch, qsa_idx_topk_batch, qsa_sparse_flash_batch, qsa_sparse_combine_batch,
     ple_fp32_batch, ple_history_rollback,
     qsa_norm_cache_q4kv, qsa_norm_rope_fused_q4kv, qsa_norm_rope_batch_q4kv,

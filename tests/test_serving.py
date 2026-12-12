@@ -83,7 +83,7 @@ def launch_args():
         engine="engine", weights="weights", engram="engram", default_max_tokens=32, max_context=1024,
         kv_cache="q4", prefill_chunk=512, spec="none", dflash2=None, mtp=None, ane_ple=None,
         ane_draft_context=None, draft_shortlist_prior=Path("prior.ids"), prompt_lookup_width=0,
-        min_draft_confidence=0, matrix_delta_verify=True, parallel_verify=True,
+        min_draft_confidence=0, projection_trial="fast-math", matrix_delta_verify=True, parallel_verify=True,
         consistent_verify=True, draft_screen=Path("draft.q4ds"),
         shortlist=None, temp=0, top_k=20, top_p=1, presence_penalty=0, repeat_penalty=1,
         repeat_last_n=256, seed=17, think_loop_guard=False, max_think_tokens=0, host="localhost", port=8080)
@@ -155,6 +155,7 @@ class PrefillRecoveryTests(unittest.TestCase):
         self.assertEqual(command[command.index("--draft-screen") + 1], str(Path("draft.q4ds").resolve()))
         self.assertIn("--consistent-verify", command)
         self.assertIn("--matrix-delta-verify", command)
+        self.assertEqual(command[command.index("--projection-trial") + 1], "fast-math")
         self.assertIn("--parallel-verify", command)
         self.assertEqual(backend.args.prefill_chunk, 512)
 
@@ -421,6 +422,7 @@ class ServingTests(unittest.TestCase):
             self.assertEqual((args.temp, args.presence_penalty, args.repeat_penalty), (0, 0, 1))
             self.assertEqual((args.draft_k, args.prompt_lookup_width, args.min_draft_confidence), (7, 128, 0.45))
             self.assertTrue(args.parallel_verify and args.consistent_verify and args.matrix_delta_verify)
+            self.assertIsNone(args.projection_trial)
             self.assertTrue(args.ane_ple and args.ane_draft_context)
             self.assertEqual(args.dflash2.name, "qwen4_a3b_dflash2_q4_coding_affine.q4m5")
             self.assertEqual(args.draft_screen.name, "qwen4_a3b_kitani_draft_screen_coding_affine.q4ds")
@@ -448,7 +450,7 @@ class ServingTests(unittest.TestCase):
         proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(
             "READY\n" + "TOKENS 261,259\nSTATS ok\n" * 3), wait=lambda timeout: None)
         args = SimpleNamespace(engine="engine", weights="weights", engram="engram", steps=2, spec="none",
-                               max_context=1024, ignore_eos=False, matrix_delta_verify=False, parallel_verify=False, consistent_verify=False, draft_screen=None, min_draft_confidence=0.0, prompt_lookup_width=0, ane_ple=None, ane_draft_context=None, draft_shortlist_prior=None,
+                               max_context=1024, ignore_eos=False, projection_trial=None, matrix_delta_verify=False, parallel_verify=False, consistent_verify=False, draft_screen=None, min_draft_confidence=0.0, prompt_lookup_width=0, ane_ple=None, ane_draft_context=None, draft_shortlist_prior=None,
                                **dict.fromkeys(("dflash2", "mtp", "draft_k", "kv_cache", "prefill_chunk",
                                                 "shortlist", "temp", "top_k", "top_p", "presence_penalty",
                                                 "repeat_penalty", "repeat_last_n", "seed")))

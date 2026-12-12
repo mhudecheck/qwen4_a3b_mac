@@ -28,21 +28,21 @@ namespace {
 using namespace std::string_view_literals;
 
 void usage(std::ostream& out) {
-    out << "Usage: qwen4_m5 verify [--seed N]\n"
+    out << "Usage: qwen4_m5 verify [--seed N] [--projection-trial fast-math|qsa-matrix]\n"
            "       qwen4_m5 bench [--full-footprint] [--engram-nocache]\n"
            "       qwen4_m5 ane-probe\n"
            "       qwen4_m5 run|generate --weights FILE.q4m5 --engram FILE.engram --tokens ID[,ID...]\n"
            "                             [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                             [--kv-cache q4|fp16] [--ignore-eos] [--profile]\n"
            "                             [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
-           "                             [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--draft-shortlist-prior FILE] [--draft-screen FILE] [--parallel-verify] [--consistent-verify] [--matrix-delta-verify] [--min-draft-confidence P] [--prompt-lookup-width N] [--ane-ple MODEL] [--ane-min-rows N] [--ane-draft-context MODEL] [--ane-draft-min-rows N]\n"
+           "                             [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--draft-shortlist-prior FILE] [--draft-screen FILE] [--parallel-verify] [--consistent-verify] [--matrix-delta-verify] [--projection-trial fast-math|qsa-matrix] [--min-draft-confidence P] [--prompt-lookup-width N] [--ane-ple MODEL] [--ane-min-rows N] [--ane-draft-context MODEL] [--ane-draft-min-rows N]\n"
            "                             [--temp F] [--top-k N] [--top-p F] [--presence-penalty F]\n"
            "                             [--repeat-penalty F] [--repeat-last-n N] [--seed N]\n"
            "       qwen4_m5 serve --weights FILE.q4m5 --engram FILE.engram\n"
            "                      [--steps N | --max-tokens N] [--max-context N] [--prefill-chunk N]\n"
            "                      [--kv-cache q4|fp16] [--ignore-eos] [--stream]\n"
            "                      [--mtp FILE.q4m5] [--dflash2 FILE.q4m5]\n"
-           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--draft-shortlist-prior FILE] [--draft-screen FILE] [--parallel-verify] [--consistent-verify] [--matrix-delta-verify] [--min-draft-confidence P] [--prompt-lookup-width N] [--ane-ple MODEL] [--ane-min-rows N] [--ane-draft-context MODEL] [--ane-draft-min-rows N]\n"
+           "                      [--spec none|ngram|mtp|dflash2] [--draft-k 1..7] [--shortlist N] [--draft-shortlist-prior FILE] [--draft-screen FILE] [--parallel-verify] [--consistent-verify] [--matrix-delta-verify] [--projection-trial fast-math|qsa-matrix] [--min-draft-confidence P] [--prompt-lookup-width N] [--ane-ple MODEL] [--ane-min-rows N] [--ane-draft-context MODEL] [--ane-draft-min-rows N]\n"
            "                      [--temp F] [--top-k N] [--top-p F] [--presence-penalty F]\n"
            "                      [--repeat-penalty F] [--repeat-last-n N] [--seed N]\n"
            "                      [--think-loop-guard] [--max-think-tokens N]\n";
@@ -112,8 +112,16 @@ std::vector<qwen4::TokenId> token_list(std::string_view text) {
     }
 }
 
-int verify(std::uint32_t seed = 0) {
-    qwen4::Qwen4Engine engine;
+qwen4::ProjectionTrial projection_trial(std::string_view mode) {
+    if (mode == "fast-math") return qwen4::ProjectionTrial::fast_math;
+    if (mode == "qsa-matrix") return qwen4::ProjectionTrial::qsa_matrix;
+    throw std::invalid_argument("expected --projection-trial fast-math|qsa-matrix");
+}
+
+int verify(std::uint32_t seed = 0, qwen4::ProjectionTrial trial = qwen4::ProjectionTrial::none) {
+    qwen4::EngineOptions opts;
+    opts.projection_trial = trial;
+    qwen4::Qwen4Engine engine(opts);
     const auto report = engine.verify_all({.seed = seed});
     for (const auto& test : report.cases) {
         using enum qwen4::VerifyStatus;
@@ -167,6 +175,8 @@ GenerationOptions parse_generation_options(std::span<char*> args, bool serving) 
         if (args.size() < 2 || std::string_view(args[1]).starts_with("--"))
             throw std::invalid_argument("missing value for " + std::string(key));
         if (key == "--weights" && files.q4m5.empty()) files.q4m5 = args[1];
+        else if (key == "--projection-trial" && cmd.engine.projection_trial == qwen4::ProjectionTrial::none)
+            cmd.engine.projection_trial = projection_trial(args[1]);
         else if (key == "--ane-min-rows" && !seen_ane_min_rows) {
             seen_ane_min_rows = true;
             cmd.engine.ane_min_rows = uint_arg(args[1], "ane-min-rows");
@@ -770,6 +780,11 @@ int main(int argc, char** argv) {
     try {
         if ((command == "--help" || command == "-h") && args.size() == 1) { usage(std::cout); return 0; }
         if (command == "verify" && args.size() == 1) return verify();
+        if (command == "verify" && args.size() == 3 && std::string_view(args[1]) == "--projection-trial")
+            return verify(0, projection_trial(args[2]));
+        if (command == "verify" && args.size() == 5 && std::string_view(args[1]) == "--seed" &&
+            std::string_view(args[3]) == "--projection-trial")
+            return verify(uint_arg(args[2], "verification seed"), projection_trial(args[4]));
         if (command == "verify" && args.size() == 3 && std::string_view(args[1]) == "--seed")
             return verify(uint_arg(args[2], "verification seed"));
         if (command == "ane-probe" && args.size() == 1) { qwen4::run_ane_probe(); return 0; }

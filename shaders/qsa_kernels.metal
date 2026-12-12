@@ -1863,6 +1863,65 @@ inline void qsa_project_packed_pair(PackedQsaPair pair) {
 }
 } // namespace
 
+// Experimental SIMD-matrix QSA projection. Each SIMD group computes eight
+// adjacent output channels for up to eight tokens. Keep affine reconstruction
+// and matrix inputs in FP32. Only the centered integer codes use half2.
+kernel void qsa_qkv_idx_proj_q4_g64_matrix_kernel(
+    constant QSAParams& p [[buffer(0)]],
+    device const float* mixed_in [[buffer(1)]],
+    device const uchar* w_q [[buffer(2)]],
+    device const uchar* w_k [[buffer(3)]],
+    device const uchar* w_v [[buffer(4)]],
+    device const uchar* w_idx_qk [[buffer(5)]],
+    device float* q_gate_out [[buffer(6)]],
+    device float* k_out [[buffer(7)]],
+    device float* v_out [[buffer(8)]],
+    device float* idx_qk_out [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]) {
+    const uint M = p.query_len;
+    if (group.y != 0 || p.batch_size != 1u || M < 2u || M > 8u || p.hidden_size != 2048u ||
+        p.query_heads != 16u || p.kv_heads != 2u || p.head_dim != 256u) return;
+    const uint qd = 2u * p.query_heads * p.head_dim, kv = p.kv_heads * p.head_dim;
+    const uint index = 5u * (p.head_dim / 2u);
+    const uint first = (group.x * simd_count + sg) * 8u;
+    if (first >= qd + 2u * kv + index) return;
+    device const uchar* first_weight = qsa_proj_weight_row(first, qd, kv, 1152u, w_q, w_k, w_v, w_idx_qk);
+    constexpr uint k = 2048, stride = 1152;
+    const uint row = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+    const uint col = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+    device const uchar* weight = first_weight + row * stride;
+    // Unused columns duplicate the last input. The store only advances the live rows.
+    device const float* x_even = mixed_in + min(col, M - 1u) * k;
+    device const float* x_odd = mixed_in + min(col + 1u, M - 1u) * k;
+    auto acc = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (uint b = 0; b < k / 64; ++b) {
+        const half2 affine = reinterpret_cast<device const half2*>(weight + k / 2)[b];
+        const float bias = fma(8.0f, float(affine.x), float(affine.y));
+        #pragma clang loop unroll(full)
+        for (uint step = 0; step < 8; ++step) {
+            const uint pair = weight[b * 32 + step * 4 + col / 2];
+            const uint codes = (pair & 15u) | ((pair & 240u) << 12);
+            const half2 q = as_type<half2>(codes | 0x64006400u) - half2(1032.0h);
+            const float2 value = fma(float2(q), float2(affine.x), float2(bias));
+            simdgroup_matrix<float, 8, 8> w_frag, x_frag;
+            w_frag.thread_elements()[0] = value.x;
+            w_frag.thread_elements()[1] = value.y;
+            const uint j = b * 64 + step * 8 + row;
+            x_frag.thread_elements()[0] = x_even[j];
+            x_frag.thread_elements()[1] = x_odd[j];
+            simdgroup_multiply_accumulate(acc, w_frag, x_frag, acc);
+        }
+    }
+
+    if (col < M) qsa_proj_store_row(first + row, col, acc.thread_elements()[0],
+        qd, kv, index, q_gate_out, k_out, v_out, idx_qk_out);
+    if (col + 1u < M) qsa_proj_store_row(first + row, col + 1u, acc.thread_elements()[1],
+        qd, kv, index, q_gate_out, k_out, v_out, idx_qk_out);
+}
+
 // Single-sequence verifier. Each 128-thread group projects eight channels.
 kernel void qsa_qkv_idx_proj_q4_g64_packed_kernel(
     constant QSAParams& p [[buffer(0)]],

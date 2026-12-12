@@ -817,7 +817,11 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             const auto packed = mem.elements(M * H);
             const auto qg_ref = mem.elements(M * 2 * Q), k_ref = mem.elements(M * KV);
             const auto v_ref = mem.elements(M * KV), iqk_ref = mem.elements(M * indexer_qk_dim);
+            const auto mq = mem.elements(M * 2 * Q), mk = mem.elements(M * KV);
+            const auto mv = mem.elements(M * KV), mi = mem.elements(M * indexer_qk_dim);
             for (std::uint32_t rows = 2; rows <= M; ++rows) {
+                for (const auto buffer : {mq, mk, mv, mi})
+                    std::fill_n(mapped<float>(rt, buffer), buffer.size_bytes / sizeof(float), -12345.0f);
                 auto shape = qp8;
                 shape.query_len = rows;
                 shape.kv_len = pos + rows;
@@ -828,6 +832,8 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                        {H / 4u, rows}, tg256, threads, {x8, packed});
                 launch(rt, pipes.get<qsa_qkv_idx_proj_packed>(), shape, {ceil_div(total_qsa_rows, 8u)}, tg128, groups,
                        {packed, wq.buffer, wk.buffer, wv.buffer, wiq.buffer, qg8, k8, v8, iqk8});
+                launch(rt, pipes.get<qsa_qkv_idx_proj_matrix>(), shape, {ceil_div(total_qsa_rows, 32u)+1u, 2u},
+                       tg128, groups, {x8, wq.buffer, wk.buffer, wv.buffer, wiq.buffer, mq, mk, mv, mi});
                 (void)batch.finish();
                 const auto matches = [&](BufferSlice expected, BufferSlice actual, std::size_t width) {
                     return std::memcmp(mapped<const float>(rt, expected), mapped<const float>(rt, actual),
@@ -836,6 +842,23 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 check.require(matches(qg_ref, qg8, 2 * Q) && matches(k_ref, k8, KV) &&
                               matches(v_ref, v8, KV) && matches(iqk_ref, iqk8, indexer_qk_dim),
                               "packed QSA projection changed a raw output");
+                const auto close = [&](BufferSlice ref, BufferSlice trial, std::size_t width) {
+                    const auto* x = mapped<const float>(rt, ref);
+                    const auto* y = mapped<const float>(rt, trial);
+                    double err = 0, norm = 0;
+                    for (std::size_t i = 0; i < rows * width; ++i) {
+                        const double delta = double(x[i]) - y[i];
+                        err += delta * delta;
+                        norm += double(x[i]) * x[i];
+                    }
+                    check.require(std::isfinite(err) && err <= 4e-12 * norm, "QSA matrix relative L2 exceeded 2e-6");
+                    for (std::size_t i = rows * width; i < M * width; ++i)
+                        check.require(y[i] == -12345.0f, "QSA matrix wrote a padded column");
+                };
+                close(qg_ref, mq, 2 * Q);
+                close(k_ref, mk, KV);
+                close(v_ref, mv, KV);
+                close(iqk_ref, mi, indexer_qk_dim);
             }
             {
                 Batch batch(rt, "Part E M=8 QSA Q4KV verify + rollback");
