@@ -34,6 +34,8 @@ class CodingSuiteTests(unittest.TestCase):
             [line + " STATS decoded=1"],
             [line.replace("prompt=60", "prompt=61")],
             [line.replace("decoded=207", "decoded=2")],
+            [line + " prefill_new=59"],
+            [line + " prefill_new=60 context_parked=1"],
         ):
             with self.assertRaises(ValueError):
                 bench.timing(lines, usage)

@@ -17,15 +17,20 @@ from pack_qwen4 import HEADER, ENTRY, read_exact
 
 def read_directory(f):
     hdr = HEADER.unpack(read_exact(f, HEADER.size))
-    if (not hdr[0].startswith(b"Q4M5") or hdr[4] != ENTRY.size or hdr[7] != os.fstat(f.fileno()).st_size
-            or hdr[5] < HEADER.size or hdr[5] + ENTRY.size * hdr[3] > hdr[6]):
+    if (hdr[:3] != (b"Q4M5\0\0\0\0", 1, HEADER.size) or not 0 < hdr[3] <= 100_000
+            or hdr[4] != ENTRY.size or hdr[7] != os.fstat(f.fileno()).st_size
+            or hdr[5] < HEADER.size or hdr[5] % 8 or hdr[5] + ENTRY.size * hdr[3] > hdr[6]
+            or hdr[6] % 256 or hdr[6] > hdr[7] or hdr[8] & ~7 or any(hdr[9:])):
         raise ValueError(f"Invalid checkpoint header in {f.name}")
     f.seek(hdr[5])
     entries = {}
     for _ in range(hdr[3]):
         entry = ENTRY.unpack(read_exact(f, ENTRY.size))
-        name = entry[0].split(b"\0")[0].decode()
-        if not name or name in entries or not 0 < entry[10] <= 6:
+        raw, terminator, padding = entry[0].partition(b"\0")
+        name = raw.decode()
+        rank = entry[10]
+        if (not name or not terminator or any(padding) or name in entries or not 0 < rank <= 6
+                or not all(entry[1:rank+1]) or any(entry[rank+1:7]) or any(entry[11:]) or entry[7] % 256):
             raise ValueError(f"Bad entry or duplicate name {name}")
         entries[name] = entry
     end = hdr[6]

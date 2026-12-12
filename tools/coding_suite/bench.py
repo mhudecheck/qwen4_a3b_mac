@@ -46,6 +46,8 @@ def timing(lines, usage, finish="stop"):
     if len(records) != 1 or not records[0].startswith(key) or records[0].count(" STATS ") != 1:
         raise ValueError("Ambiguous or missing native timing. Use a dedicated, idle Pi adapter.")
     stats = dict(re.findall(r"\b(\w+)=([\d.]+)", records[0]))
+    if int(stats.get("context_parked", 0)) or int(stats.get("prefill_new", usage["prompt_tokens"])) != usage["prompt_tokens"]:
+        raise ValueError("Coding measurements require a fresh prefill for every task")
     # Prefill predicts the first token. Decode counts the final EOS, which
     # the adapter strips. A length-capped response has no EOS to offset it.
     emitted = usage["completion_tokens"]
@@ -86,6 +88,9 @@ def capture(port, log, out):
                 "release_gpu_tps": stats["decode_gpu_tps"],
                 "reply_sha256": hashlib.sha256(answer.encode()).hexdigest(),
             }
+            for field in ("prefill_new", "prefill_tps", "avg_toks", "accept_rate",
+                          "ane_draft_rows", "ane_ple_rows", "loop_break"):
+                row[field] = stats.get(field, "")
             if i == 0:
                 writer = csv.DictWriter(output, fieldnames=row, lineterminator="\n")
                 writer.writeheader()

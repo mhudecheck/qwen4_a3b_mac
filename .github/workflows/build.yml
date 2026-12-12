@@ -24,6 +24,8 @@ jobs:
         run: |
           make -j4
           make check-headers
-          make -j4 build/qwen4_draft_collect build/pack_mlx_qwen4 test-q3-clipping test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
+          make -j4 build/qwen4_draft_collect build/profile_moe build/pack_mlx_qwen4 \
+            test-q3-clipping test-fwht-q2 test-suffix-lookup test-think-loop-guard \
+            test-draft-shortlist test-bounds test-python test-packer-output
       - name: GPU verification is a separate release gate
         run: echo 'GPU verification NOT RUN on hosted CI. Follow docs/RELEASE_CHECKS.md.' >> "$GITHUB_STEP_SUMMARY"
