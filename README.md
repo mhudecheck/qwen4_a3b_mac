@@ -42,6 +42,8 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | [Mixed with grouped Q2 prefill](docs/reference/precision-grouped.csv) | 138.86 | 81.55 | 133.19 | 27/36 |
 | [Restored Kitani at `36f0864`](docs/reference/precision-production.csv) | 145.75 | 115.66 | 149.82 | 31/36 |
 
+The [host timing runs](wiki.md#accounting-for-time-outside-the-gpu) measured 178.93 and 176.11 wall tok/s with all 36 production replies unchanged. An optional `"stop_after_code_block": true` request passed **32/36** including **9/12** held out with the original prompts. This separate response policy stops at the first complete closing fence. It has no directly comparable native decode rate. [Trials and instructions](tools/coding_suite/README.md#single-block-experiments)
+
 Pi keeps the production native engine and original Kitani weights. The [mixed precision trials](docs/BENCHMARKS.md#mixed-expert-precision-on-real-weights) fell short on coding accuracy. The restored worker matched all 36 prior replies, including nine held-out passes. [Review and repeated measurements](wiki.md#real-checkpoint-trials-and-release-decision)
 
 The [joint selector fit](docs/BENCHMARKS.md#joint-dflash2-selector-and-final-layer-fit) reproduced all 36 replies but needed 18 extra verification cycles. The 0.20% wall difference was inconclusive. Pi keeps the regular draft. [Selective fast math and an FP32 QSA matrix trial](docs/BENCHMARKS.md#selective-fast-math-and-fp32-matrix-projections) both lost coding checks and remain experimental.

@@ -6,6 +6,9 @@ The hosted arm64 workflow verifies the SDK and required frameworks, builds the e
 
 | Check | Result |
 |---|---|
+| Production adapter and diagnostic build `6140a2c` | Production executable unchanged. All 68 Python 3.12 tests passed with NumPy. The default interpreter skipped eight. The final fixed-prompt Pi smoke test passed 3/3. Four instrumented captures reproduced all 36 replies, each with 1,973 cycles. [Timing audit](../wiki.md#accounting-for-time-outside-the-gpu) |
+| Explicit code-block stop | [32/36 and 9/12 held out](reference/fence-stop.csv) with the original prompts. The extra system instruction scored 24/36. Opt-in only. |
+| Experimental kernels and weights | [Q2 paired down](reference/q2-paired.csv) passed numerical verification on four seeds. [Direct BF16 layer 0](reference/precision-bf16-layer0.csv) and the [causal selector](../wiki.md#paired-q2-and-causal-drafting) missed the release criteria. |
 | Restored native worker `36f0864` | The [production run](reference/precision-production.csv) matched every prior reply, length, stop reason and verdict at 145.75 wall and 157.39 GPU tok/s. [Same-weight checks](../wiki.md#same-weight-speed-check) |
 | Expert precision | [Three trials](BENCHMARKS.md#mixed-expert-precision-on-real-weights) scored 24/36, 29/36 and 27/36. Keep the regular Kitani weights at 31/36 and 9/12 held out. The native profiler completed 40 layers. Both test files matched all 971 intended tensor payloads. |
 | Experimental numerical tests at `774b397` | Seeds 0, 1, 2 and 3 each passed 104/104, including Q2 verification at widths 1–8, routed and grouped FWHT, and grouped Q2 prefill across tile boundaries. The Metal compiler, CPU contracts, suffix lookup and clipping tests passed. |

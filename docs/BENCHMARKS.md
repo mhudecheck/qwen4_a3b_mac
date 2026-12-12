@@ -1790,3 +1790,20 @@ The initial 144.96 tok/s run prompted a second check. The same worker reached 16
 Pooling the repeat and restored runs on either side of the two previous-engine runs gives 156.60 wall tok/s for the update and 170.09 for the previous build (-7.93%). The initial slow run is reported separately. Including it gives 152.52 wall tok/s across the three updated runs. The first two measurements on the same updated worker differed by 17.17 tok/s. Their GPU time fell from 54.76 to 48.50 seconds while time outside measured GPU work remained near 3.4 seconds. Power checks reported AC power and no recorded thermal warning. These sequential runs do not establish a cause for the variation or a production decode speedup. The earlier 182.41 tok/s run remains the fastest measured on this suite.
 
 The two previous-engine runs both outpaced all three full runs of the grouped build on identical weights. Pi therefore returned to the production engine at `36f0864` with the original Kitani hybrid. Its executable matched the clean `823dcb9` build byte for byte. The production changes are limited to the adapter, tests and benchmark capture. The [experimental engine, packer and profiler](https://github.com/mhudecheck/qwen4_a3b_mac/tree/perf/sota-integration) remain available separately. The fresh production check reached 145.75 wall tok/s and 157.39 GPU tok/s, with 31/36 and 9/12 held out. All 36 replies, lengths, stop reasons and verdicts matched the previous release. Counting all three runs of each binary gives 161.12 wall tok/s for production and 152.52 for the grouped experiment. The same production executable ranged from 145.75 to 170.55 tok/s. That variation makes it hard to isolate the effect of the engine revision.
+
+### Host accounting and direct BF16 calibration
+
+The [full review](../wiki.md#throughput-review-and-next-experiments) describes the comparisons on the M5 Pro. Each row timed 36 separate requests to one native worker. The two memory controls used identical unpacked kernels. Only the reserved copy changed. The remaining two rows change either layer 0 or the system prompt.
+
+| Trial | Pass | Held out | Decoded | Wall s | GPU s | Wall tok/s | GPU tok/s | Passing tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Packed with timing, first](reference/host-timing-a.csv) | 31 | 9 | 8,415 | 47.03 | 43.72 | 178.93 | 192.47 | 141.99 |
+| [Packed with timing, repeat](reference/host-timing-b.csv) | 31 | 9 | 8,415 | 47.78 | 44.15 | 176.11 | 190.58 | 139.76 |
+| [Unpacked, allocation retained](reference/delta-reserve.csv) | 31 | 9 | 8,415 | 47.29 | 44.01 | 177.94 | 191.22 | 141.21 |
+| [Unpacked, allocation omitted](reference/delta-off.csv) | 31 | 9 | 8,415 | 47.20 | 44.24 | 178.29 | 190.23 | 141.49 |
+| [Direct BF16 to Q3 at layer 0](reference/precision-bf16-layer0.csv) | 23 | 8 | 9,671 | 54.77 | 51.67 | 176.58 | 187.17 | 87.18 |
+| [Extra system instruction](reference/code-only-prompt.csv) | 24 | 8 | 5,662 | 33.44 | 31.22 | 169.32 | 181.34 | 114.99 |
+
+The [one-block stop](reference/fence-stop.csv) passed 32/36 and 9/12 held out with 7,454 reported completion tokens. This opt-in policy can cancel generation before a native timing record is available. Its 56.75 seconds measure client time and include prefill. [Reproduction steps and timing definitions](../tools/coding_suite/README.md#measuring-host-time)
+
+The separate [Q2 kernel timings](reference/q2-paired.csv) cover the down projection at widths 2–8 with no FWHT. They exclude gate/up, attention, drafting and rollback. The deployed profile uses Q3 experts. [Measurement procedure and selector comparison](../wiki.md#paired-q2-and-causal-drafting)
