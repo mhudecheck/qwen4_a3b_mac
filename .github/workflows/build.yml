@@ -24,6 +24,7 @@ jobs:
         run: |
           make -j4
           make check-headers
-          make -j4 build/qwen4_host_timing build/qwen4_draft_collect build/pack_mlx_qwen4 test-q3-clipping test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
+          clang++ -std=c++20 -ffp-contract=off -Wall -Wextra -Wpedantic -Werror -fsyntax-only tools/precision/bf16_gsq.cpp
+          make -j4 build/qwen4_host_timing build/qwen4_draft_collect build/collect_hessian build/pack_mlx_qwen4 test-q3-clipping test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
       - name: GPU verification is a separate release gate
         run: echo 'GPU verification NOT RUN on hosted CI. Follow docs/RELEASE_CHECKS.md.' >> "$GITHUB_STEP_SUMMARY"

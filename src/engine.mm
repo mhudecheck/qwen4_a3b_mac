@@ -42,6 +42,10 @@
 #include <unordered_map>
 #include <unistd.h>
 
+#ifdef QWEN4_COLLECT_HESSIAN
+#include "precision/hessian.hpp"
+#endif
+
 namespace qwen4 {
 namespace engine_detail {
 using gpu_detail::TicketLease;
@@ -2974,6 +2978,16 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
             const auto& grp_gu = w.q3 ? pipes.get_mpp<moe_prefill_q3_gu>() : pipes.get_mpp<moe_prefill_q4_gu>();
             launch(rt, grp_gu, moe_gu, {ceil_div(I, 32u), E}, tg128, groups,
                    {moe_grp_in, moe_grp_offsets, w.gate_up.slice, moe_grp_inter});
+#ifdef QWEN4_COLLECT_HESSIAN
+            if (auto& moments = precision::moments[l]) {
+                if (!w.q3) throw std::runtime_error("calibration requires Q3 routed weights");
+                s.valid = false;
+                static_cast<void>(batch.finish());
+                moments->collect(t * TopK, mapped<const std::uint32_t>(rt, moe_grp_offsets),
+                                 mapped<const Half>(rt, moe_grp_in), mapped<const Half>(rt, moe_grp_inter));
+                rt.begin_batch("Qwen4 calibration continuation");
+            }
+#endif
             stage(Stage::moe_gate);
             // Stage 4a: Grouped 1x-weight-read Down projection via M5 MPP Neural Accelerators.
             const auto& grp_dn = w.q3 ? pipes.get_mpp<moe_prefill_q3_dn>() : pipes.get_mpp<moe_prefill_q4_dn>();
@@ -4110,3 +4124,7 @@ void bench_detail::bench_bandwidth(metal4::Metal4Runtime& rt) { bench_q4_bandwid
 void bench_detail::bench_expert_splits(metal4::Metal4Runtime& rt) { bench_moe(rt); }
 
 } // namespace qwen4
+
+#ifdef QWEN4_COLLECT_HESSIAN
+#include "precision/collect_main.hpp"
+#endif

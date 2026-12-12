@@ -54,6 +54,14 @@ $(COLLECTOR_OBJECTS): build/collector/%.o: src/% Makefile tools/draft_distill/ca
 build/qwen4_draft_collect: $(COLLECTOR_OBJECTS) $(filter-out build/main.cpp.o build/engine.mm.o,$(OBJECTS)) Makefile | build
 	$(CXX) $(PLATFORM_FLAGS) $(LDFLAGS) -o $@ $(filter %.o,$^) $(FRAMEWORKS) $(LDLIBS)
 
+# Capture activation diagonals only in the standalone training binary.
+build/diag/engine.mm.o: src/engine.mm tools/precision/hessian.hpp tools/precision/collect_main.hpp Makefile | build
+	@mkdir -p $(@D)
+	$(CXX) -Iinclude -Itools -DQWEN4_COLLECT_HESSIAN $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+build/collect_hessian: build/diag/engine.mm.o $(filter-out build/main.cpp.o build/engine.mm.o,$(OBJECTS)) Makefile | build
+	$(CXX) $(PLATFORM_FLAGS) $(LDFLAGS) -o $@ $(filter %.o,$^) $(FRAMEWORKS) $(LDLIBS)
+
 build/pack_mlx_qwen4: tools/pack_mlx_qwen4.cpp tools/q3_clipping.hpp $(HEADERS) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(PLATFORM_FLAGS) -std=c++20 -O3 $(CXXFLAGS) $(LDFLAGS) -o $@ $< -lpthread $(LDLIBS)
 
@@ -148,6 +156,6 @@ bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/qwen4_host_timing $(HOST_TIMING_OBJECTS) $(HOST_TIMING_OBJECTS:.o=.d) build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/collect_hessian build/diag/engine.mm.o build/diag/engine.mm.d build/qwen4_host_timing $(HOST_TIMING_OBJECTS) $(HOST_TIMING_OBJECTS:.o=.d) build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
--include $(OBJECTS:.o=.d) $(HOST_TIMING_OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)
+-include build/diag/engine.mm.d $(OBJECTS:.o=.d) $(HOST_TIMING_OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)
