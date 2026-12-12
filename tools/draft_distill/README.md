@@ -2,6 +2,42 @@
 
 This experiment uses the production Kitani hybrid Q3e target, fitted seven-token DFlash2 draft, projected screen and 0.45 confidence cutoff. The [results](../../docs/BENCHMARKS.md#joint-dflash2-selector-and-final-layer-fit) support keeping the original Pi draft. The experimental weights are local.
 
+## Refit before benchmarking a changed target
+
+A new expert pack can keep the same language head. The native screen checks its head and draft hashes, so those checks alone cannot establish which target supplied the teacher states. Use [refit.py](refit.py) for every changed target. The historical unbound procedure below reproduces the original experiment only.
+
+Use Python 3.11 or later with NumPy. Set `target` to the **new** full Q4M5 file, and `draft` and `screen` to the compatible starting pair. Choose fresh local directories. Prepare the prompt IDs first.
+
+```sh
+make -j4 build/qwen4_draft_collect
+tapes="$PWD/build/new-target-tapes"
+fit="$PWD/build/new-target-fit"
+python3 -B tools/draft_distill/collect.py prepare "$tapes"
+```
+
+At an idle boundary, run the [coding profile](../coding_suite/README.md#measure-the-running-profile) with `QWEN4_DRAFT_CORPUS="$tapes"`, `--engine build/qwen4_draft_collect`, `--weights "$target"`, `--dflash2 "$draft"` and `--draft-screen "$screen"`. Keep one worker. The first command below records the complete 80-prompt corpus through the local listener on port 8080. It uses the existing collector and refuses to adopt old recordings.
+
+```sh
+python3 -B tools/draft_distill/refit.py collect "$tapes" \
+  --target "$target" --draft "$draft" --screen "$screen"
+python3 -B tools/draft_distill/refit.py fit "$tapes" \
+  --target "$target" --draft "$draft" --screen "$screen" --output "$fit" --epochs 1
+```
+
+Collection checks the worker before and after recording. It resolves worker paths relative to its working directory and checks the mapped target and draft inodes with macOS `lsof`. The screen is read at startup, so the live check uses its command-line path. Keep the files unchanged while the worker runs. Collection writes `capture.json` with SHA-256 hashes of the complete target, starting draft and screen, and a combined digest of the manifest, prompt IDs and binary tapes. Large files are hashed in 2 MiB chunks.
+
+The fit command checks those inputs, runs the existing trainer and packs its final epoch. It writes `refit.json` only after the inputs still match and the resulting draft and screen both differ from their originals. Keep the tapes, receipts and selected epoch file until verification. The receipts detect accidental substitution within a trusted local workspace.
+
+At an idle boundary, start the regular native worker with the same target, `--dflash2 "$fit/draft.q4m5"` and `--draft-screen "$fit/screen.q4ds"`. Record a new log at `$log` and choose a fresh CSV path in `$csv`. Gate the benchmark on a successful live verification.
+
+```sh
+python3 -B tools/draft_distill/refit.py verify "$tapes" --output "$fit" \
+  --target "$target" --draft "$fit/draft.q4m5" --screen "$fit/screen.q4ds" --live && \
+python3 -B tools/coding_suite/bench.py --server-log "$log" --out "$csv"
+```
+
+Omit `--live` only for an offline integrity check. The verifier checks the exact full target, tape set, capture receipt, offsets, fitted draft and screen. It makes no inference requests. A passed check establishes which files were used. The coding suite measures their quality and speed.
+
 ## Capture a new corpus
 
 The [corpus](prompts.tsv) has 64 fitting prompts and 16 independent validation prompts, with equal counts in Python, JavaScript, SQLite and general writing. No prompt comes from the 36-task speed test. The loader rejects repeated eight-word spans in the questions across examples and against the coding suite. This check catches copied text. Topic independence still needs human review when replacing prompts.
