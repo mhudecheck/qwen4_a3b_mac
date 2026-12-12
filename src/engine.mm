@@ -1537,7 +1537,7 @@ struct Qwen4Engine::Impl {
             !dflash2_cache.loaded || mtp_cache.loaded || !spec_plan || sampling.opts.active() ||
             spec_plan->topk_params.buffer.id) return false;
 #ifdef QWEN4_HOST_TIMING
-        if (std::getenv("QWEN4_PROFILE_COLD_PREFILL")) return false;
+        if (host_timing::force_cold_prefill || std::getenv("QWEN4_PROFILE_COLD_PREFILL")) return false;
 #endif
         // Keep enough headroom for the full configured chunk (including
         // later appends), transient allocation rounding and command storage.
@@ -1549,6 +1549,9 @@ struct Qwen4Engine::Impl {
 
     void reset(bool fresh_prefill = false) {
         const bool reuse = fresh_prefill && can_reuse_verifier();
+#ifdef QWEN4_HOST_TIMING
+        if (fresh_prefill) host_timing::reused_verifier = reuse;
+#endif
         for (auto& cp : prefix_checkpoints) cp.valid = false;
         lookup_checkpoint.valid = false;
         if (!reuse) spec_plan.reset();

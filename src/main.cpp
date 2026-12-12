@@ -483,6 +483,12 @@ int serve(std::span<char*> args) {
     std::size_t recovery_source_length = 0;
     std::size_t guarded_prompt_length = 0;
     auto request_sampling = cmd.sampling;
+#ifdef QWEN4_HOST_TIMING
+    // In paired diagnostics only, alternate AB then BA with a fresh prompt
+    // per request. Export actual reuse too, so a headroom fallback is visible.
+    const bool compare_prefill = std::getenv("QWEN4_PROFILE_PAIR_PREFILL");
+    unsigned prefill_request = 0;
+#endif
     qwen4::ThinkLoopGuard guard{cmd.think_loop_guard, cmd.max_think_tokens.value_or(0u)};
     std::string line;
     bool retry_without_parking = false;
@@ -506,6 +512,10 @@ int serve(std::span<char*> args) {
         bool short_request = false;
         bool response_started = false;
         try {
+#ifdef QWEN4_HOST_TIMING
+            qwen4::host_timing::force_cold_prefill = compare_prefill && (++prefill_request & 2u) == 0;
+            qwen4::host_timing::reused_verifier = false;
+#endif
             const auto previous_draft_rows = engine.ane_draft_rows();
             const auto previous_ane_rows = engine.ane_ple_rows();
             std::uint32_t n = def_n;
@@ -758,6 +768,8 @@ int serve(std::span<char*> args) {
                       << " ane_draft_rows=" << (engine.ane_draft_rows() - previous_draft_rows)
                       << " ane_ple_rows=" << (engine.ane_ple_rows() - previous_ane_rows)
 #ifdef QWEN4_HOST_TIMING
+                      << " verifier_reused=" << qwen4::host_timing::reused_verifier
+                      << " metal_end_mib=" << qwen4::current_metal_allocated_mb()
                       << qwen4::host_timing::request
 #endif
                       << " loop_break=" << (guard.triggered ? 1 : 0) << '\n' << std::flush;

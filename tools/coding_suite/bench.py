@@ -132,6 +132,9 @@ def capture(port, log, out, code_only=False, *, paired_stat=None, candidate_out=
             if "timed_cycles" in stats:
                 for field in TRACE_FIELDS:
                     row[field] = stats[field]
+                for field in ("slot_builds", "verifier_reused", "metal_end_mib"):
+                    if field in stats:
+                        row[field] = stats[field]
             if paired_stat:
                 if stats.get(paired_stat) != str(arm):
                     raise ValueError(f"Missing or out-of-order {paired_stat} in native timing")
@@ -245,7 +248,7 @@ def main():
     p.add_argument("--out", type=Path, help="New CSV to create in live mode")
     p.add_argument("--compare", type=Path, help="Require parity with this release CSV")
     p.add_argument("--code-only", action="store_true", help="Run the separate single-block system-prompt variant")
-    p.add_argument("--paired-stat", choices=("chain_enabled", "pair_trial"),
+    p.add_argument("--paired-stat", choices=("chain_enabled", "pair_trial", "verifier_reused"),
                    help="Require alternating control and trial requests on a diagnostic worker")
     p.add_argument("--candidate-out", type=Path, help="Second output in paired capture mode")
     p.add_argument("--paired-csv", type=Path, help="Compare an offline candidate to --csv as paired trials")

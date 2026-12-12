@@ -81,5 +81,8 @@ inline std::ostream& operator<<(std::ostream& out, const Request& timing) {
     timing.write(out);
     return out;
 }
+// Captured at the prefill boundary, before per-decode statistics start.
+inline thread_local bool force_cold_prefill = false;
+inline thread_local bool reused_verifier = false;
 inline thread_local Request request;
 } // namespace qwen4::host_timing
