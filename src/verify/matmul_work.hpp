@@ -1,7 +1,8 @@
 #pragma once
 #include "../gpu_support.hpp"
-#include "matmul_names.hpp"
+#include "../shared_kernels.hpp"
 namespace qwen4::verify_detail {
+using engine_detail::mm_half, engine_detail::mm_int4;
 using namespace gpu_detail;
 using namespace shader;
 struct TensorViews {
