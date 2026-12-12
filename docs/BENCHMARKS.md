@@ -1748,3 +1748,45 @@ We also replayed the proposed branch rule on the starting draft. When cumulative
 | Total | 3,574 | 273 | 109 | 44 | 37 |
 
 The second choice covered 11 more next tokens across 705 validation cycles than extending the first branch alone. The normal verifier already emits the target correction or bonus. Matching that token with a proposal saves time only if subsequent work can advance the committed state. A live implementation still needs independent causal state for siblings and a measured benefit after including the 32 validation forks whose earlier prefix failed. No branch kernel ran in these two fresh coding measurements.
+
+### Mixed expert precision on real weights
+
+The [calibration procedure](https://github.com/mhudecheck/qwen4_a3b_mac/blob/f177a31ae9873ba66ef4a7e094c2f8908a20a73b/tools/precision/README.md) uses three coding prefixes independent of the release tasks. The mixed checkpoint uses 21 Q4, six Q3 and 13 Q2 layers with rotated down projections. The direct checkpoint uses Q4 at layers 2, 3 and 4 and keeps the original MLX3 experts elsewhere. All runs used the same 34 Kitani projections, draft, sampling settings, input order, 768-token cap and executable tests. Each run processed all 2,677 input tokens afresh. Start conditions and system load varied. Every run used the same prompt order. Compare the results as individual observations.
+
+| Worker and weights | Python | JS | SQLite | All | Held out | Wall tok/s | GPU tok/s | Passing tok/s | Held-out wall tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [`94bfd76` regular](reference/precision-control.csv) | 11 | 12 | 8 | 31/36 | 9/12 | 173.60 | 190.19 | 137.77 | 171.48 |
+| [`94bfd76` mixed](reference/precision-mixed.csv) | 7 | 11 | 6 | 24/36 | 7/12 | 135.86 | 147.19 | 67.89 | 123.65 |
+| [`94bfd76` direct](reference/precision-direct.csv) | 9 | 12 | 8 | 29/36 | 9/12 | 160.47 | 175.73 | 117.61 | 162.75 |
+| [`774b397` mixed, grouped Q2](reference/precision-grouped.csv) | 9 | 11 | 7 | 27/36 | 7/12 | 138.86 | 149.12 | 81.55 | 133.19 |
+| [`774b397` regular](reference/precision-release.csv) | 11 | 12 | 8 | 31/36 | 9/12 | 144.96 | 153.68 | 115.04 | 143.57 |
+| [`774b397` regular repeat](reference/precision-repeat.csv) | 11 | 12 | 8 | 31/36 | 9/12 | 162.13 | 173.51 | 128.67 | 164.90 |
+| [`823dcb9` previous engine, first](reference/precision-prior1.csv) | 11 | 12 | 8 | 31/36 | 9/12 | 170.55 | 184.22 | 135.35 | 168.39 |
+| [`823dcb9` previous engine, second](reference/precision-prior2.csv) | 11 | 12 | 8 | 31/36 | 9/12 | 169.64 | 183.89 | 134.62 | 167.05 |
+| [`774b397` experimental engine, last trial](reference/precision-final.csv) | 11 | 12 | 8 | 31/36 | 9/12 | 151.43 | 170.33 | 120.17 | 144.96 |
+| [`36f0864` production](reference/precision-production.csv) | 11 | 12 | 8 | 31/36 | 9/12 | 145.75 | 157.39 | 115.66 | 149.82 |
+
+| Run | Decoded | Cycles | Tokens/cycle | Decode s | GPU s | Prefill tok/s | Prefill excluding first | Capped answers | Identical to control |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Regular control | 8,415 | 1,973 | 4.27 | 48.47 | 44.24 | 284.61 | 366.05 | 0 | 36 |
+| Mixed | 9,178 | 2,387 | 3.84 | 67.55 | 62.35 | 286.51 | 285.76 | 3 | 1 |
+| Direct | 10,050 | 2,606 | 3.86 | 62.63 | 57.19 | 362.47 | 362.74 | 1 | 2 |
+| Mixed, grouped Q2 | 9,237 | 2,379 | 3.88 | 66.52 | 61.94 | 328.18 | 328.23 | 3 | 1 |
+| Regular release | 8,415 | 1,973 | 4.27 | 58.05 | 54.76 | 340.52 | 339.95 | 0 | 36 |
+| Regular repeat | 8,415 | 1,973 | 4.27 | 51.90 | 48.50 | 328.65 | 358.15 | 0 | 36 |
+| Previous engine, first | 8,415 | 1,973 | 4.27 | 49.34 | 45.68 | 371.99 | 372.31 | 0 | 36 |
+| Previous engine, second | 8,415 | 1,973 | 4.27 | 49.61 | 45.76 | 342.23 | 341.89 | 0 | 36 |
+| Experimental engine, last trial | 8,415 | 1,973 | 4.27 | 55.57 | 49.40 | 296.61 | 295.64 | 0 | 36 |
+| Production | 8,415 | 1,973 | 4.27 | 57.74 | 53.47 | 334.86 | 335.13 | 0 | 36 |
+
+Each task had exactly one integer cycle count consistent with the native tokens per cycle rounded to two decimals. Pool tokens and cycles separately. Prefill throughput divides summed new tokens by summed prefill seconds reconstructed from the rounded rates. The first control prefill ran at 26.59 tok/s, which is why the table also shows the 35 subsequent requests. Timing columns exclude model load and validation. Decode rates exclude prompt processing. No loop guard triggered. A capped reply includes 767 timed decode tokens and counts as a failure.
+
+Grouped Q2 prefill was faster on 25 of 36 prompts. Its pooled prefill rate rose 14.54%. The two runs used the same checkpoint. Changing the arithmetic changed 27 reply digests and recovered three tasks. The held-out result stayed at 7/12. The measured decode rates include work on different output sequences, so they cannot isolate a kernel speedup. The regular profile uses Q3 for all routed experts and bypasses grouped Q2. [Review and release decision](../wiki.md#real-checkpoint-trials-and-release-decision)
+
+Recompute a table with `python3 -B tools/coding_suite/bench.py --csv docs/reference/precision-mixed.csv`. To audit the restored worker, use `--csv docs/reference/precision-production.csv --compare docs/reference/draft-distill-control.csv`. The checker compares reply hashes, token counts, stop reasons and verdicts.
+
+The initial 144.96 tok/s run prompted a second check. The same worker reached 162.13 tok/s on repeat. A clean rebuild of the prior engine at `823dcb9` matched the saved executable byte for byte. It reached 170.55 and 169.64 tok/s in two full runs. After switching back at an idle boundary, the updated engine reached 151.43 tok/s. Every one of these five runs emitted the same 8,415 tokens in 1,973 cycles with identical replies and verdicts. The first fixed-prompt Pi check on the experimental worker passed all three tasks. A later check missed the exact integer format once and passed on immediate retry.
+
+Pooling the repeat and restored runs on either side of the two previous-engine runs gives 156.60 wall tok/s for the update and 170.09 for the previous build (-7.93%). The initial slow run is reported separately. Including it gives 152.52 wall tok/s across the three updated runs. The first two measurements on the same updated worker differed by 17.17 tok/s. Their GPU time fell from 54.76 to 48.50 seconds while time outside measured GPU work remained near 3.4 seconds. Power checks reported AC power and no recorded thermal warning. These sequential runs do not establish a cause for the variation or a production decode speedup. The earlier 182.41 tok/s run remains the fastest measured on this suite.
+
+The two previous-engine runs both outpaced all three full runs of the grouped build on identical weights. Pi therefore returned to the production engine at `36f0864` with the original Kitani hybrid. Its executable matched the clean `823dcb9` build byte for byte. The production changes are limited to the adapter, tests and benchmark capture. The [experimental engine, packer and profiler](https://github.com/mhudecheck/qwen4_a3b_mac/tree/perf/sota-integration) remain available separately. The fresh production check reached 145.75 wall tok/s and 157.39 GPU tok/s, with 31/36 and 9/12 held out. All 36 replies, lengths, stop reasons and verdicts matched the previous release. Counting all three runs of each binary gives 161.12 wall tok/s for production and 152.52 for the grouped experiment. The same production executable ranged from 145.75 to 170.55 tok/s. That variation makes it hard to isolate the effect of the engine revision.
