@@ -641,6 +641,27 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 check.require(std::memcmp(mapped<const float>(rt, reference), mapped<const float>(rt, paired),
                                           initial.size() * sizeof(float)) == 0,
                               "paired expert injection changed the FP32 stream or wrote past the last row");
+                if (rows < 4u) continue;
+                for (bool absent : {false, true}) {
+                    // Missing metadata uses adjacent pairs. A valid match may
+                    // also move the unpaired row at odd widths.
+                    std::ranges::copy(initial, mapped<float>(rt, paired));
+                    std::fill_n(guard, sums_per_row, -123.0f);
+                    Batch match(rt, "Q3 adaptive row matching");
+                    if (!absent)
+                        launch(rt, pipes.get<moe_q3_dr_match>(), mp, {rows + 1u}, Grid{64}, groups,
+                               {inter.buffer, sums, count, masks_buf});
+                    launch(rt, pipes.get<moe_q3_dr_matched>(), mp, {H / 16u + 1u, ceil_div(rows, 2u) + 1u},
+                           tg128, groups, {inter.buffer, count, experts_buf, masks_buf, slots_buf, top_weights,
+                           shared_weights, routed.buffer, shared.buffer, paired, injection, sums}, false);
+                    (void)match.finish();
+                    check.require(std::all_of(guard + !absent, guard + sums_per_row,
+                                              [](float v) { return v == -123.0f; }),
+                                  "Q3 pair metadata exceeded the reserved word");
+                    check.require(std::memcmp(mapped<const float>(rt, reference), mapped<const float>(rt, paired),
+                                              initial.size() * sizeof(float)) == 0,
+                                  "adaptive expert pairing changed the FP32 stream or touched padding");
+                }
             }
         }
     });

@@ -4989,6 +4989,16 @@ kernel void moe_prefill_scatter_add_kernel(constant MoEParams& p [[buffer(0)]],
 // A routed input's affine correction uses the same FP32 sum in every
 // output channel. Preserve q3_dot_block64_preloaded's addition order.
 // One group per row covers eight routed slots, skipping the shared slot.
+inline void q3_down_sums_row(device const half4* inter, device float* sums, uint row, uint tid) {
+    constexpr uint blocks = 8u, slots = 8u;
+    const uint vec = (row * (slots + 1u) * blocks + tid) * 16u;
+    float4 sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 16u; j += 2u)
+        sum += float4(inter[vec + j]) + float4(inter[vec + j + 1u]);
+    sums[row * slots * blocks + tid] = (sum.x + sum.y) + (sum.z + sum.w);
+}
+
 kernel void moe_q3_down_sums_kernel(constant MoEParams& p [[buffer(0)]],
                                    device const half4* inter [[buffer(1)]],
                                    device float* sums [[buffer(2)]],
@@ -4997,12 +5007,74 @@ kernel void moe_q3_down_sums_kernel(constant MoEParams& p [[buffer(0)]],
     constexpr uint blocks = 8u, slots = 8u;
     if (row >= p.rows || tid >= slots * blocks || p.top_k != slots ||
         p.intermediate_size != 512u || p.shared_intermediate_size != 512u) return;
-    const uint vec = (row * (slots + 1u) * blocks + tid) * 16u;
-    float4 sum = 0.0f;
+    q3_down_sums_row(inter, sums, row, tid);
+}
+
+// Enumerate matchings by pairing the largest remaining row with each
+// possible partner in descending order. Each byte holds two row indices
+// (low nibble first). Prefixes of 3, 15 and 105 cover 4, 6 and 8 rows.
+// On odd widths the highest row is a dummy with an empty expert set.
+constant constexpr uint down_matchings[105] = {
+    0x76543210u, 0x76543120u, 0x76543021u, 0x76534210u, 0x76534120u, 0x76534021u, 0x76524310u,
+    0x76524130u, 0x76524031u, 0x76514320u, 0x76514230u, 0x76514032u, 0x76504321u, 0x76504231u,
+    0x76504132u, 0x75643210u, 0x75643120u, 0x75643021u, 0x75634210u, 0x75634120u, 0x75634021u,
+    0x75624310u, 0x75624130u, 0x75624031u, 0x75614320u, 0x75614230u, 0x75614032u, 0x75604321u,
+    0x75604231u, 0x75604132u, 0x74653210u, 0x74653120u, 0x74653021u, 0x74635210u, 0x74635120u,
+    0x74635021u, 0x74625310u, 0x74625130u, 0x74625031u, 0x74615320u, 0x74615230u, 0x74615032u,
+    0x74605321u, 0x74605231u, 0x74605132u, 0x73654210u, 0x73654120u, 0x73654021u, 0x73645210u,
+    0x73645120u, 0x73645021u, 0x73625410u, 0x73625140u, 0x73625041u, 0x73615420u, 0x73615240u,
+    0x73615042u, 0x73605421u, 0x73605241u, 0x73605142u, 0x72654310u, 0x72654130u, 0x72654031u,
+    0x72645310u, 0x72645130u, 0x72645031u, 0x72635410u, 0x72635140u, 0x72635041u, 0x72615430u,
+    0x72615340u, 0x72615043u, 0x72605431u, 0x72605341u, 0x72605143u, 0x71654320u, 0x71654230u,
+    0x71654032u, 0x71645320u, 0x71645230u, 0x71645032u, 0x71635420u, 0x71635240u, 0x71635042u,
+    0x71625430u, 0x71625340u, 0x71625043u, 0x71605432u, 0x71605342u, 0x71605243u, 0x70654321u,
+    0x70654231u, 0x70654132u, 0x70645321u, 0x70645231u, 0x70645132u, 0x70635421u, 0x70635241u,
+    0x70635142u, 0x70625431u, 0x70625341u, 0x70625143u, 0x70615432u, 0x70615342u, 0x70615243u,
+};
+
+// One SIMD transposes expert masks into an expert set per token and
+// maximizes shared visits across disjoint pairs. Prefer adjacent rows on ties.
+inline uint choose_down_pairs(device const uint* masks, uint count, uint rows, uint lane) {
+    const uint2 mask(lane < count ? masks[lane] : 0u, lane + 32u < count ? masks[lane + 32u] : 0u);
+    uint2 set = 0u;
     #pragma clang loop unroll(full)
-    for (uint j = 0u; j < 16u; j += 2u)
-        sum += float4(inter[vec + j]) + float4(inter[vec + j + 1u]);
-    sums[row * slots * blocks + tid] = (sum.x + sum.y) + (sum.z + sum.w);
+    for (uint i = 0; i < 8u; ++i) {
+        const uint2 bits = simd_sum(((mask >> i) & 1u) << lane);
+        if (lane == i && i < rows) set = bits;
+    }
+    const uint n = rows <= 4u ? 3u : rows <= 6u ? 15u : 105u;
+    uint best = 0u;
+    for (uint base = 0u; base < n; base += 32u) {
+        const uint i = base + lane;
+        const uint schedule = down_matchings[min(i, n - 1u)];
+        uint score = 0u;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            const auto a = simd_shuffle(set, ushort((schedule >> (8u * j)) & 7u));
+            const auto b = simd_shuffle(set, ushort((schedule >> (8u * j + 4u)) & 7u));
+            const auto common = popcount(a & b);
+            score += common.x + common.y;
+        }
+        if (i < n) best = max(best, (score << 7u) | (127u - i));
+    }
+    return 127u - (simd_max(best) & 127u);
+}
+
+kernel void moe_q3_down_match_kernel(constant MoEParams& p [[buffer(0)]],
+                                   device const half4* inter [[buffer(1)]],
+                                   device float* sums [[buffer(2)]],
+                                   device const uint* count [[buffer(3)]],
+                                   device const uint* masks [[buffer(4)]],
+                                   uint row [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint blocks = 8u, slots = 8u;
+    if (row >= p.rows || tid >= slots * blocks || p.top_k != slots ||
+        p.intermediate_size != 512u || p.shared_intermediate_size != 512u) return;
+    if (row == 0u && tid < 32u && p.rows >= 4u && p.rows <= 8u) {
+        const uint index = choose_down_pairs(masks, min(count[0], 64u), p.rows, tid);
+        if (tid == 0u) reinterpret_cast<device uint*>(sums)[p.rows * 64u] = index;
+    }
+    q3_down_sums_row(inter, sums, row, tid);
 }
 
 // A compact pair-local union of the planner's sorted expert IDs.
@@ -5027,13 +5099,13 @@ inline void build_down_pair_routes(constant MoEParams& p,
                                   device const uint* expert_ids, device const uint* masks,
                                   device const int* slots, device const float* weights,
                                   threadgroup Q3DownPairRoutes& routes,
-                                  uint row, uint lane) {
+                                  uint row, uint second, uint lane) {
     const uint count = min(unique_count[0], 64u);
     const uint u0 = lane, u1 = lane + 32u;
-    const uint mask0 = u0 < count ? masks[u0] >> row : 0u;
-    const uint mask1 = u1 < count ? masks[u1] >> row : 0u;
-    const uint a0 = mask0 & 1u, b0 = (mask0 >> 1u) & 1u;
-    const uint a1 = mask1 & 1u, b1 = (mask1 >> 1u) & 1u;
+    const uint mask0 = u0 < count ? masks[u0] : 0u;
+    const uint mask1 = u1 < count ? masks[u1] : 0u;
+    const uint a0 = (mask0 >> row) & 1u, b0 = second < p.rows ? (mask0 >> second) & 1u : 0u;
+    const uint a1 = (mask1 >> row) & 1u, b1 = second < p.rows ? (mask1 >> second) & 1u : 0u;
     const uint pair0 = a0 | b0, pair1 = a1 | b1;
     const uint total0 = simd_sum(pair0);
     const uint rank0 = simd_prefix_exclusive_sum(pair0);
@@ -5042,14 +5114,14 @@ inline void build_down_pair_routes(constant MoEParams& p,
     const uint ar1 = simd_sum(a0) + simd_prefix_exclusive_sum(a1);
     const uint br1 = simd_sum(b0) + simd_prefix_exclusive_sum(b1);
     const auto store = [&](uint u, uint r, uint a, uint b, uint ra, uint rb) {
-        const auto base = u * p.rows + row;
-        const auto sa = a ? uint(slots[base]) : 0u;
-        const auto sb = b ? uint(slots[base + 1u]) : 0u;
+        const auto base = u * p.rows;
+        const auto sa = a ? uint(slots[base + row]) : 0u;
+        const auto sb = b ? uint(slots[base + second]) : 0u;
         routes.experts[r] = ushort(expert_ids[u]);
         routes.slots_a[r] = char(pair_route_code(a, sa, ra));
         routes.slots_b[r] = char(pair_route_code(b, sb, rb));
         routes.weight_a[r] = a ? weights[row * 8u + sa] : 0.0f;
-        routes.weight_b[r] = b ? weights[(row + 1u) * 8u + sb] : 0.0f;
+        routes.weight_b[r] = b ? weights[second * 8u + sb] : 0.0f;
     };
     if (pair0) store(u0, rank0, a0, b0, ar0, br0);
     if (pair1) store(u1, rank1, a1, b1, ar1, br1);
@@ -5079,7 +5151,8 @@ inline void accumulate_down_pair_row(thread float2& acc, bool full_row, uint slo
     }
 }
 
-kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
+template <bool Adaptive>
+kernel void moe_q3_down_paired(constant MoEParams& p [[buffer(0)]],
     device const half* inter [[buffer(1)]], device const uint* count [[buffer(2)]],
     device const uint* unique_ids [[buffer(3)]], device const uint* masks [[buffer(4)]],
     device const int* slots [[buffer(5)]], device const float* weights [[buffer(6)]],
@@ -5093,10 +5166,18 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
     // All threads must reach the route barrier, even on a partial column tile.
     if (group.y >= (p.rows + 1u) / 2u || p.rows > 8u || p.hidden_size != h ||
         p.top_k != top || p.intermediate_size != mid || p.shared_intermediate_size != mid) return;
-    const uint row = group.y * 2u;
-    const bool two = row + 1u < p.rows;
+    const uint first = group.y * 2u;
+    uint row = first, second = first + 1u;
+    if constexpr (Adaptive) {
+        const uint idx = p.rows < 4u ? 0u : reinterpret_cast<device const uint*>(sums)[p.rows * 64u];
+        const uint limit = p.rows <= 4u ? 3u : p.rows <= 6u ? 15u : 105u;
+        const uint code = down_matchings[idx < limit ? idx : 0u];
+        row = (code >> (4u * first)) & 7u;
+        second = (code >> (4u * first + 4u)) & 7u;
+    }
+    const bool two = second < p.rows;
     threadgroup Q3DownPairRoutes routes;
-    if (sg == 0u) build_down_pair_routes(p, count, unique_ids, masks, slots, weights, routes, row, lane);
+    if (sg == 0u) build_down_pair_routes(p, count, unique_ids, masks, slots, weights, routes, row, second, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint block = lane & 7u;
     const uint col = (group.x * simds + sg) * 4u + lane / 8u;
@@ -5119,8 +5200,8 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
             accumulate_down_pair_row(a, full_a, sa, routes.weight_a[i], block_sum(row, sa),
                                      x_slot(row, sa & 7u), vec_base, f, g);
         if (two && sb < 16u)
-            accumulate_down_pair_row(b, full_b, sb, routes.weight_b[i], block_sum(row + 1u, sb),
-                                     x_slot(row + 1u, sb & 7u), vec_base, f, g);
+            accumulate_down_pair_row(b, full_b, sb, routes.weight_b[i], block_sum(second, sb),
+                                     x_slot(second, sb & 7u), vec_base, f, g);
     }
 
     const auto w = shared_down + ulong(col) * shared_bytes;
@@ -5140,10 +5221,22 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
         return full_row ? q4_sum<8>(acc.x + acc.y) : q4_sum<8>(acc.x) + q4_sum<8>(acc.y);
     };
     const float a_out = finish(a, row, full_a);
-    const float b_out = two ? finish(b, row + 1u, full_b) : 0.0f;
-    const uint stream = row * 4u + block;
+    const float b_out = two ? finish(b, second, full_b) : 0.0f;
+    const uint stream = row * 4u + block, stream_b = second * 4u + block;
     if (block < 4u) {
         output[stream * h + col] = fma(inject[stream], a_out, output[stream * h + col]);
-        if (two) output[(stream + 4u) * h + col] = fma(inject[stream + 4u], b_out, output[(stream + 4u) * h + col]);
+        if (two) output[stream_b * h + col] = fma(inject[stream_b], b_out, output[stream_b * h + col]);
     }
 }
+
+template [[host_name("moe_q3_down_paired_kernel")]]
+kernel void moe_q3_down_paired<false>(constant MoEParams&, device const half*, device const uint*,
+    device const uint*, device const uint*, device const int*, device const float*, device const float*,
+    device const uint*, device const uchar*, device float*, device const float*, device const float*,
+    uint2, uint, uint, uint);
+
+template [[host_name("moe_q3_down_matched_kernel")]]
+kernel void moe_q3_down_paired<true>(constant MoEParams&, device const half*, device const uint*,
+    device const uint*, device const uint*, device const int*, device const float*, device const float*,
+    device const uint*, device const uchar*, device float*, device const float*, device const float*,
+    uint2, uint, uint, uint);
