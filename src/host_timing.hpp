@@ -51,7 +51,7 @@ struct Request {
     Window window{};
     Time mark{};
     double selector = 0, ane = 0, ane_exposed = 0, slots = 0;
-    unsigned cycles = 0;
+    unsigned cycles = 0, slot_builds = 0;
 
     void start(Time t) { mark = t; window = {}; }
     void finish(unsigned phase, Time end) {
@@ -67,7 +67,8 @@ struct Request {
     void write(std::ostream& out) const {
         constexpr std::array names{"draft", "target", "commit"};
         out << " timed_cycles=" << cycles << " selector_ms=" << selector
-            << " ane_call_ms=" << ane << " ane_exposed_ms=" << ane_exposed << " slot_ms=" << slots;
+            << " ane_call_ms=" << ane << " ane_exposed_ms=" << ane_exposed << " slot_ms=" << slots
+            << " slot_builds=" << slot_builds;
         for (unsigned i = 0; i < phases.size(); ++i) {
             const auto& p = phases[i];
             out << ' ' << names[i] << "_setup_ms=" << p.setup << ' ' << names[i] << "_queue_ms=" << p.queue

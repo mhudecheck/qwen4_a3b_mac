@@ -134,6 +134,13 @@ build/test-ane-ple: tests/ane_ple.cpp build/ane_ple.mm.o build/cpu_ref.cpp.o Mak
 build/test-ane-draft-context: tests/ane_draft_context.cpp build/ane_draft_context.mm.o build/cpu_ref.cpp.o Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $(filter-out Makefile,$^) $(FRAMEWORKS) $(LDLIBS)
 
+.PHONY: test-prefill-reuse
+test-prefill-reuse: build/test-prefill-reuse
+	./build/test-prefill-reuse
+
+build/test-prefill-reuse: tests/prefill_reuse.cpp src/engine_model.hpp build/metal4_runtime.mm.o Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< build/metal4_runtime.mm.o $(FRAMEWORKS) $(LDLIBS)
+
 build/test-ane-draft-resume: tests/ane_draft_resume.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
 
@@ -148,7 +155,7 @@ build/test-context-parking: tests/context_parking.cpp $(filter-out build/main.cp
 build/test-mtp-parity: tests/mtp_parity.cpp $(filter-out build/main.cpp.o,$(OBJECTS)) Makefile | build
 	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out build/main.cpp.o,$(OBJECTS)) $(FRAMEWORKS) $(LDLIBS)
 
-test: $(TARGET) build/test-metal-compile test-q3-clipping test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
+test: $(TARGET) build/test-metal-compile test-prefill-reuse test-q3-clipping test-think-loop-guard test-draft-shortlist test-bounds test-python test-packer-output
 	./build/test-metal-compile
 	./$(TARGET) verify
 
@@ -156,6 +163,6 @@ bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/collect_hessian build/diag/engine.mm.o build/diag/engine.mm.d build/qwen4_host_timing $(HOST_TIMING_OBJECTS) $(HOST_TIMING_OBJECTS:.o=.d) build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/collect_hessian build/diag/engine.mm.o build/diag/engine.mm.d build/qwen4_host_timing $(HOST_TIMING_OBJECTS) $(HOST_TIMING_OBJECTS:.o=.d) build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/test-prefill-reuse build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include build/diag/engine.mm.d $(OBJECTS:.o=.d) $(HOST_TIMING_OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)

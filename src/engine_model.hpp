@@ -395,5 +395,38 @@ struct Sequence {
     std::size_t prompt_length = 0;
     std::size_t next_copy_source = 0, next_copy_position = 0;
     bool valid = true;
+
+    // Only for a completed DFlash2 sequence with both verifier banks allocated.
+    // Preserve buffer identities referenced by the verifier's reusable batches.
+    void restart_dflash2() {
+        valid = false;
+        const auto clear = [&](BufferSlice slice) {
+            std::ranges::fill(arena.rt.map_shared(slice), std::byte{});
+        };
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            const auto& layer = layers[i];
+            if (layer_types[i] == LayerType::linear_attention) {
+                clear(layer.conv);
+                clear(layer.recurrent);
+                clear(layer.recurrent_alt);
+                clear(layer.conv_backup);
+            } else {
+                // Like a prefix restore to position zero, no QSA KV or
+                // compressed group is live. The unfinished raw ring is state.
+                clear(layer.raw_keys);
+                clear(layer.raw_keys_backup);
+            }
+        }
+        clear(ple_history);
+        clear(ple_history_backup);
+        for (auto slice : dflash2_k_cache) clear(slice);
+        for (auto slice : dflash2_v_cache) clear(slice);
+        clear(dflash2_pending_taps);
+        state_bank = 0;
+        dflash2_kv_pos = dflash2_pending_count = 0;
+        tokens.clear();
+        prompt_length = next_copy_source = next_copy_position = 0;
+        valid = true;
+    }
 };
 } // namespace qwen4::engine_detail

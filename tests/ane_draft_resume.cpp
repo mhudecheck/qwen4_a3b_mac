@@ -74,6 +74,25 @@ void check(Qwen4Engine& engine) {
     const auto check_next = engine.decode_speculative_step(owned.greedy_token, spec);
     if (next.tokens != check_next.tokens || next.accepted_count != check_next.accepted_count)
         throw std::runtime_error("Draft after continuation changed");
+
+    // A different, shorter prompt invalidates snapshots and leaves old KV
+    // beyond the new end. Compare the retained verifier with a cold reset.
+    const std::array<TokenId, 9> other{248045, 872, 198, 42, 248046, 198, 248045, 77091, 198};
+    const auto before_warm = engine.ane_draft_rows();
+    const auto warm = engine.prefill(other);
+    if (engine.restore_prefix_checkpoint(requested) || engine.restore_prefix_checkpoint(longer, 1))
+        throw std::runtime_error("Fresh prefill retained a previous prompt snapshot");
+    const auto warm_step = engine.decode_speculative_step(warm.greedy_token, spec);
+    const auto warm_rows = engine.ane_draft_rows() - before_warm;
+
+    engine.reset_sequence();
+    const auto before_cold = engine.ane_draft_rows();
+    const auto cold = engine.prefill(other);
+    const auto cold_step = engine.decode_speculative_step(cold.greedy_token, spec);
+    if (warm.logits != cold.logits || warm.greedy_token != cold.greedy_token ||
+        warm_step.tokens != cold_step.tokens || warm_step.accepted_count != cold_step.accepted_count ||
+        warm_step.draft_count != cold_step.draft_count || engine.ane_draft_rows() - before_cold != warm_rows)
+        throw std::runtime_error("Fresh prefill differs from a cold verifier reset");
     engine.reset_sequence();
     if (engine.restore_prefix_checkpoint(requested) != 0 || engine.prefill(prompt).greedy_token != first_input)
         throw std::runtime_error("Sequence reset retained old draft state");

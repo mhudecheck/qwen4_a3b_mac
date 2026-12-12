@@ -563,6 +563,12 @@ struct PrefixCheckpoint {
 
 std::uint64_t bytes_for_weights(SyntheticMode mode);
 
+std::uint64_t prefill_work_bytes(const Metal4Runtime& rt, const EngineOptions& opts) {
+    const auto mpp = opts.prefill_chunk_tokens >= 32u && rt.device_info().supports_mpp_matmul
+        ? (40ull << 20) : 0ull;
+    return std::uint64_t{opts.prefill_chunk_tokens} * (450ull << 10) + (8ull << 20) + mpp;
+}
+
 void check_weight_budget(const Metal4Runtime& rt, std::uint64_t base_weights, const EngineOptions& opts,
                          std::uint64_t engram_row_stride = format::engram_row_q4_g64_bytes,
                          std::uint64_t base_extra_bytes = 0, bool with_mtp = false,
@@ -588,13 +594,11 @@ void check_weight_budget(const Metal4Runtime& rt, std::uint64_t base_weights, co
     const auto engram_slots = std::uint64_t{opts.engram.slot_count} * opts.engram.tokens_per_slot *
                               ngram_heads * engram_row_stride;
     const auto decode_work_est = std::uint64_t{4} << 20; // Fused decode plan + legacy scratch
-    const auto prefill_mpp_est = (opts.prefill_chunk_tokens >= 32u && rt.device_info().supports_mpp_matmul)
-        ? (40ull << 20) : 0ull;
-    const auto prefill_work_est = std::uint64_t{opts.prefill_chunk_tokens} * (450ull << 10) + (8ull << 20) + prefill_mpp_est;
+    const auto prefill_work_est = prefill_work_bytes(rt, opts);
     const auto constant_arenas = std::uint64_t{std::max<std::uint32_t>(opts.runtime.max_in_flight, 1u)} * (512ull << 10)
                                  + (1ull << 20);
-    // prefill() always resets sequence/spec_plan before allocating prefill_work, so prefill and
-    // speculative verify buffers do not coexist in residency_base.
+    // Cold prefill releases verifier storage. Reuse needs a separate live
+    // headroom check, so it cannot raise the minimum load-time budget.
     const auto base_total = base_weights + base_extra_bytes + recurrent + std::max(prefill_work_est, spec_state_est) +
                             base_kv_and_index + ple_history + engram_slots + decode_work_est + constant_arenas;
     const auto budget = rt.device_info().recommended_working_set_bytes;
@@ -627,12 +631,10 @@ bool can_use_unified_residency(const Metal4Runtime& rt, std::uint64_t base_weigh
     const auto df2_kv_and_plan = with_dflash2 ? (28ull << 20) : 0ull;
     const auto recurrent = std::uint64_t{num_hidden_layers - full_layers} *
         (DQKV * C * sizeof(Half) + DH * DKD * DVD * sizeof(float));
-    // Accurate spec_state + SpecVerifyPlan + ICB footprint (~84 MB at M=8; does not coexist with prefill_work).
+    // Accurate spec_state + SpecVerifyPlan + ICB footprint (~84 MB at M=8, cold prefill).
     const auto spec_state_est = std::uint64_t{num_hidden_layers - full_layers} *
         (DH * DKD * DVD * sizeof(float) + (512ull << 10)) + (8ull << 20);
-    const auto prefill_mpp_est = (opts.prefill_chunk_tokens >= 32u && rt.device_info().supports_mpp_matmul)
-        ? (40ull << 20) : 0ull;
-    const auto prefill_work_est = std::uint64_t{opts.prefill_chunk_tokens} * (450ull << 10) + (8ull << 20) + prefill_mpp_est;
+    const auto prefill_work_est = prefill_work_bytes(rt, opts);
     const auto ple_history = std::uint64_t{SH} * ple_conv_history * sizeof(float) * 2u;
     const auto engram_slots = std::uint64_t{opts.engram.slot_count} * opts.engram.tokens_per_slot *
                               ngram_heads * engram_row_stride;
@@ -1445,9 +1447,15 @@ struct Qwen4Engine::Impl {
                 slot.bound_engram = sub_slice(plan.engram_local, 0, std::uint64_t{M} * bytes_tok);
             }
         }
+        const auto begin = [&](std::string_view label) {
+#ifdef QWEN4_HOST_TIMING
+            ++host_timing::request.slot_builds;
+#endif
+            rt.begin_reusable_batch(label);
+        };
         try {
             if (!batch_a.id) {
-                rt.begin_reusable_batch("Qwen4 Spec Batch A (Layer 0)");
+                begin("Qwen4 Spec Batch A (Layer 0)");
                 encode_spec_batch_a(rt, model_cache, *sequence, plan, M, bank, norm_topk, interleaved_gate_up);
                 batch_a = rt.finish_reusable_batch();
             }
@@ -1455,14 +1463,14 @@ struct Qwen4Engine::Impl {
                 const auto key = std::size_t{need_qsa_topk};
                 constexpr auto after_taps = dflash2_tap_layers.back() + 1;
                 if (!slot.early_context[key].id) {
-                    rt.begin_reusable_batch("Qwen4 verifier through DFlash2 taps");
+                    begin("Qwen4 verifier through DFlash2 taps");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up,
                                         need_qsa_topk, options.q4_kv_cache, path, true, {}, 1u, after_taps);
                     slot.early_context[key] = rt.finish_reusable_batch();
                 }
                 if (!slot.after_context[key].id) {
-                    rt.begin_reusable_batch("Qwen4 verifier after DFlash2 taps");
+                    begin("Qwen4 verifier after DFlash2 taps");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up,
                                         need_qsa_topk, options.q4_kv_cache, path, false, {},
@@ -1475,14 +1483,14 @@ struct Qwen4Engine::Impl {
                 sampling.ensure_buffers(rt);
                 plan.ensure_topk_buffers();
                 if (!need_qsa_topk && !slot.batch_b_sample.id) {
-                    rt.begin_reusable_batch("Qwen4 Spec Batch B Sample (Layers 1..39 + TopK)");
+                    begin("Qwen4 Spec Batch B Sample (Layers 1..39 + TopK)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
                                         options.q4_kv_cache, path, dflash2_cache.loaded, sampling.token_seen_buf);
                     slot.batch_b_sample = rt.finish_reusable_batch();
                 }
                 if (need_qsa_topk && !slot.batch_b_long_sample.id) {
-                    rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx Sample (Layers 1..39 + TopK)");
+                    begin("Qwen4 Spec Batch B Long-Ctx Sample (Layers 1..39 + TopK)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
                                         options.q4_kv_cache, path, dflash2_cache.loaded, sampling.token_seen_buf);
@@ -1490,14 +1498,14 @@ struct Qwen4Engine::Impl {
                 }
             } else {
                 if (!need_qsa_topk && !slot.batch_b.id) {
-                    rt.begin_reusable_batch("Qwen4 Spec Batch B (Layers 1..39 + LM)");
+                    begin("Qwen4 Spec Batch B (Layers 1..39 + LM)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, false,
                                         options.q4_kv_cache, path, dflash2_cache.loaded);
                     slot.batch_b = rt.finish_reusable_batch();
                 }
                 if (need_qsa_topk && !slot.batch_b_long.id) {
-                    rt.begin_reusable_batch("Qwen4 Spec Batch B Long-Ctx (Layers 1..39 + LM)");
+                    begin("Qwen4 Spec Batch B Long-Ctx (Layers 1..39 + LM)");
                     encode_spec_batch_b(rt, model_cache, *sequence, plan, slot.bound_engram, row_format,
                                         M, bank, options.max_context_tokens, norm_topk, interleaved_gate_up, true,
                                         options.q4_kv_cache, path, dflash2_cache.loaded);
@@ -1511,16 +1519,40 @@ struct Qwen4Engine::Impl {
         return slot;
     }
 
-    // Monotonic capacities avoid moving GPU-resident KV between submissions.
-    void reset() {
-        // Snapshots borrow the append-only KV prefix from this sequence's buffers.
+    bool can_reuse_verifier() const {
+        // The checkpoint, KV layout, Engram binding and execution options
+        // are fixed for this sequence. A parked context owns different arenas.
+        if (!loaded || parked || !sequence || !sequence->valid || !sequence->spec_allocated ||
+            !dflash2_cache.loaded || mtp_cache.loaded || !spec_plan || sampling.opts.active() ||
+            spec_plan->topk_params.buffer.id) return false;
+#ifdef QWEN4_HOST_TIMING
+        if (std::getenv("QWEN4_PROFILE_COLD_PREFILL")) return false;
+#endif
+        // Keep enough headroom for the full configured chunk (including
+        // later appends), transient allocation rounding and command storage.
+        const auto budget = rt.device_info().recommended_working_set_bytes;
+        const auto allocated = rt.current_allocated_bytes();
+        const auto reserve = prefill_work_bytes(rt, options) + (32ull << 20);
+        return allocated < budget && reserve <= budget - allocated;
+    }
+
+    void reset(bool fresh_prefill = false) {
+        const bool reuse = fresh_prefill && can_reuse_verifier();
         for (auto& cp : prefix_checkpoints) cp.valid = false;
-        spec_plan.reset();
+        lookup_checkpoint.valid = false;
+        if (!reuse) spec_plan.reset();
+        // Draft shortlist allocations and pending ANE projections are
+        // request-local. Verifier commands never bind those buffers.
         dflash2_plan.reset();
         mtp_plan.reset();
         fused_plan.reset();
         sampling.reset_history(rt, true);
         if (!loaded) { sequence.reset(); return; }
+        if (reuse) {
+            sequence->restart_dflash2();
+            rt.commit_residency(false);
+            return;
+        }
         if (sequence) { sequence.reset(); rt.commit_residency(); }
         auto s = std::make_unique<Sequence>(rt);
         const auto cap = options.max_context_tokens;
@@ -1966,7 +1998,7 @@ DecodeResult Qwen4Engine::prefill(std::span<const TokenId> tokens,
         std::ranges::any_of(tokens, [](TokenId t) { return t >= V; }))
         throw std::invalid_argument("prompt must contain 1..max_context_tokens valid text token IDs");
     const auto start = Clock::now();
-    p.reset();
+    p.reset(/*fresh_prefill=*/true);
     DecodeResult result{};
     double total_stall_ms = 0.0;
     std::optional<double> total_gpu = 0.0;
