@@ -3652,6 +3652,140 @@ kernel void qsa_norm_rope_cache_batch_q4kv_kernel(
     }
 }
 
+// Verifier-only Q4 KV path. The buffers match the batch kernel above.
+// Grid {1 + 20 * query_tokens, 1}, 256 threads per group.
+kernel void qsa_norm_rope_cache_parallel_q4kv_kernel(
+    constant DecodeStepState& step [[buffer(0)]],
+    device const float* projected_qg [[buffer(1)]],
+    device const float* projected_k [[buffer(2)]],
+    device const float* projected_v [[buffer(3)]],
+    device const float* projected_iqk [[buffer(4)]],
+    device const half* q_norm [[buffer(5)]],
+    device const half* k_norm [[buffer(6)]],
+    device const half* idx_q_norm [[buffer(7)]],
+    device const half* idx_k_norm [[buffer(8)]],
+    device half* query_out [[buffer(9)]],
+    device half* gate_out [[buffer(10)]],
+    device uchar* key_cache [[buffer(11)]],
+    device uchar* value_cache [[buffer(12)]],
+    device half* idx_query_out [[buffer(13)]],
+    device half* raw_keys_ring [[buffer(14)]],
+    device half* compressed_keys [[buffer(15)]],
+    device half* raw_keys_backup [[buffer(16)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint d = 256, idx_d = 128, pairs = 32, gs = 4;
+    const uint rows = step.query_tokens, start = step.pos;
+    if (step.head_dim != d || step.rotary_dim != 64u || step.group_size != gs ||
+        rows < 1u || rows > 8u || rows > step.kv_capacity || start > step.kv_capacity - rows ||
+        group.y != 0u || group.x > 20u * rows) return;
+
+    threadgroup float partial[8];
+    threadgroup float c[32], s[32];
+    const float denom = pow(step.rope_theta, float(lane) / float(pairs));
+    if (group.x == 0u) {
+        // Snapshot before replacing any ring slots. Keep pending rows in
+        // chronological order, just like the rollback buffer.
+        threadgroup half staged[12][256];
+        threadgroup float mean[256];
+        for (uint j = 0; j < gs; ++j) {
+            const half old = raw_keys_ring[j * d + tid];
+            staged[j][tid] = old;
+            raw_keys_backup[j * d + tid] = old;
+        }
+        if (sg < rows) {
+            for (uint j = lane; j < idx_d; j += 32u)
+                staged[gs + sg][j] = half(projected_iqk[sg * 640u + 512u + j]);
+            float cos_value;
+            const float sin_value = sincos(float(start + sg) / denom, cos_value);
+            staged[gs + sg][128u + lane] = staged[gs + sg][160u + lane] = half(cos_value);
+            staged[gs + sg][192u + lane] = staged[gs + sg][224u + lane] = half(sin_value);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        for (uint m = 0; m < rows; ++m) {
+            const half v = staged[gs + m][tid];
+            raw_keys_backup[(gs + m) * d + tid] = v;
+            if (m + gs >= rows) raw_keys_ring[((start + m) % gs) * d + tid] = v;
+        }
+
+        // At most two groups can complete in eight rows. Each half of the
+        // threadgroup reduces one group, preserving the last,0,1,2 sum order.
+        const uint g = start / gs + tid / idx_d;
+        const uint j = tid % idx_d;
+        const bool active = g < (start + rows) / gs && g < step.group_capacity;
+        uint first = 0;
+        float value = 0.0f;
+        if (active) {
+            const uint base = g * gs;
+            first = base < start ? 0u : gs + base - start;
+            value = float(staged[gs + base + 3u - start][j]);
+            for (uint k = 0; k < 3u; ++k) {
+                const uint src = base + k < start ? k : gs + base + k - start;
+                value += float(staged[src][j]);
+            }
+            value /= float(gs);
+            mean[tid] = value;
+        }
+        const float ss = simd_sum(value * value);
+        if (lane == 0u) partial[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            const uint b = sg & ~3u;
+            const float sum = (partial[b] + partial[b + 1u]) + (partial[b + 2u] + partial[b + 3u]);
+            const float inv = rsqrt(sum / float(idx_d) + step.rms_eps);
+            float y = (value * inv) * (1.0f + float(idx_k_norm[j]));
+            if (j < 64u) {
+                const float rotated = (mean[tid ^ pairs] * inv) * (1.0f + float(idx_k_norm[j ^ pairs]));
+                y = y * float(staged[first][idx_d + j]) +
+                    (j < pairs ? -rotated : rotated) * float(staged[first][idx_d + 64u + j]);
+            }
+            compressed_keys[ulong(g) * idx_d + j] = half(y);
+        }
+        return;
+    }
+
+    // One group per token and Q/KV head. The final two groups for a
+    // token each handle two 128-channel index queries.
+    const uint m = (group.x - 1u) / 20u;
+    const uint head = (group.x - 1u) % 20u;
+    const bool query = head < 16u;
+    const bool index = head >= 18u;
+    const uint j = index ? tid % idx_d : tid;
+    const uint off = index ? m * 512u + (head - 18u) * d + tid - j :
+                     query ? (m * 16u + head) * d : (m * 2u + head - 16u) * d;
+    const uint src = index ? off + m * idx_d : query ? 2u * off : off;
+    device const float* data = (index ? projected_iqk : query ? projected_qg : projected_k) + src;
+    device const half* norm = index ? idx_q_norm : query ? q_norm : k_norm;
+    if (tid < pairs) {
+        float cos_value;
+        s[tid] = sincos(float(start + m) / denom, cos_value);
+        c[tid] = cos_value;
+    }
+    const float x = data[j];
+    const float ss = simd_sum(x * x);
+    if (lane == 0u) partial[sg] = ss;
+    if (query) gate_out[off + tid] = half(data[d + tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint b = index ? sg & ~3u : 0u;
+    float sum = (partial[b] + partial[b + 1u]) + (partial[b + 2u] + partial[b + 3u]);
+    if (!index) sum += (partial[4] + partial[5]) + (partial[6] + partial[7]);
+    const float inv = rsqrt(sum / float(index ? idx_d : d) + step.rms_eps);
+    float y = (x * inv) * (1.0f + float(norm[j]));
+    if (j < 64u) {
+        const float rotated = (data[j ^ pairs] * inv) * (1.0f + float(norm[j ^ pairs]));
+        y = y * c[lane] + (j < pairs ? -rotated : rotated) * s[lane];
+    }
+    if (index) idx_query_out[off + j] = half(y);
+    else if (query) query_out[off + j] = half(y);
+    else {
+        const ulong dst = (ulong(start + m) * 2u + head - 16u) * qsa_q4_head_bytes(d);
+        qsa_q4_quant_store_group(projected_v[off + tid], value_cache + dst, d, sg, lane);
+        qsa_q4_quant_store_group(y, key_cache + dst, d, sg, lane);
+    }
+}
+
 // Prefill sparse attention reading Q4_0 K/V cache.
 // Identical ABI/Grid/TG to qsa_sparse_attn_kernel, except key/value caches store
 // Q4_0 packed [B, kv_capacity, kv_heads, head_bytes] (144 B/head for D=256).

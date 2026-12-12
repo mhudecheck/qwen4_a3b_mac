@@ -99,8 +99,13 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
            qp, {ceil_div(total_qsa_rows, packed ? 8u : 16u), 1}, tg128, groups,
            {input, w.q.slice, w.k.slice, w.v.slice, w.index.slice,
             plan.qsa_qg, plan.qsa_k, plan.qsa_v, plan.qsa_iqk});
-    launch(rt, q4_kv ? pipes.get<qsa_norm_rope_batch_q4kv>() : pipes.get<qsa_norm_rope_batch>(),
-           plan.step_state, {19, 1}, tg256, groups,
+    static_assert(rotary_dim == 64u && indexer_compress_ratio == 4u && indexer_head_dim == 128u &&
+                  indexer_n_heads == 4u && indexer_kv_heads == 1u && num_attention_heads == 16u &&
+                  num_key_value_heads == 2u);
+    const bool parallel = q4_kv && M >= 2u && M <= max_spec_m;
+    const auto& norm = parallel ? pipes.get<qsa_norm_rope_parallel_q4kv>() :
+                       q4_kv ? pipes.get<qsa_norm_rope_batch_q4kv>() : pipes.get<qsa_norm_rope_batch>();
+    launch(rt, norm, plan.step_state, {parallel ? 1u + 20u * M : 19u, 1}, tg256, groups,
            {plan.qsa_qg, plan.qsa_k, plan.qsa_v, plan.qsa_iqk,
             w.q_norm.slice, w.k_norm.slice, w.index_q_norm.slice, w.index_k_norm.slice,
             plan.qsa_query, plan.qsa_gate, state.keys, state.values,

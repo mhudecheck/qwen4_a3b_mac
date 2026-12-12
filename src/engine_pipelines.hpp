@@ -93,6 +93,7 @@ inline constexpr auto ple_history_rollback = "ple_history_rollback_kernel"sv;
 // Wave 1 (Part D): Q4_0 QSA KV cache, Q3_G64 MoE v2/dedup, and M5 MPP neural prefill kernels:
 inline constexpr auto qsa_norm_cache_q4kv = "qsa_norm_rope_cache_q4kv_prefill_kernel"sv;
 inline constexpr auto qsa_norm_rope_fused_q4kv = "qsa_norm_rope_cache_fused_q4kv_kernel"sv;
+inline constexpr auto qsa_norm_rope_parallel_q4kv = "qsa_norm_rope_cache_parallel_q4kv_kernel"sv;
 inline constexpr auto qsa_norm_rope_batch_q4kv = "qsa_norm_rope_cache_batch_q4kv_kernel"sv;
 inline constexpr auto qsa_sparse_prefill_q4kv = "qsa_sparse_attn_q4kv_prefill_kernel"sv;
 inline constexpr auto qsa_sparse_flash_q4kv = "qsa_sparse_attn_flash_q4kv_kernel"sv;
@@ -169,7 +170,7 @@ inline constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2
     qsa_qkv_idx_proj_batch, qsa_qkv_idx_proj_packed, qsa_norm_rope_batch, qsa_ring_rollback,
     qsa_idx_score_batch, qsa_idx_topk_batch, qsa_sparse_flash_batch, qsa_sparse_combine_batch,
     ple_fp32_batch, ple_history_rollback,
-    qsa_norm_cache_q4kv, qsa_norm_rope_fused_q4kv, qsa_norm_rope_batch_q4kv,
+    qsa_norm_cache_q4kv, qsa_norm_rope_fused_q4kv, qsa_norm_rope_batch_q4kv, qsa_norm_rope_parallel_q4kv,
     qsa_sparse_prefill_q4kv, qsa_sparse_flash_q4kv, qsa_sparse_flash_batch_q4kv, qsa_query_pair_q4kv,
     qsa_query_pair_wide_q4kv,
     qsa_verify_union, qsa_verify_sparse_fallback,

@@ -839,7 +839,7 @@ void verify_part_e(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             }
             {
                 Batch batch(rt, "Part E M=8 QSA Q4KV verify + rollback");
-                launch(rt, pipes.get<qsa_norm_rope_batch_q4kv>(), st8_buf, {19, 1u}, tg256, groups,
+                launch(rt, pipes.get<qsa_norm_rope_parallel_q4kv>(), st8_buf, {1u + 20u * M, 1u}, tg256, groups,
                        {qg8, k8, v8, iqk8, qn.buffer, kn.buffer, iqn.buffer, ikn.buffer,
                         q8, g8, st_m8.keys, st_m8.values, iq8, st_m8.raw_keys, st_m8.group_keys, st_m8.raw_keys_backup});
                 launch(rt, pipes.get<qsa_idx_score_batch>(), st8_buf, {SpecVerifyPlan::idx_score_tgs, M, 1u}, tg256, groups,
