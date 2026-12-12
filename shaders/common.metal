@@ -2900,6 +2900,62 @@ kernel void argmax_stage2_safe_batch_kernel(constant uint& num_groups [[buffer(0
 //   6: device uint* partial_has_nan       ([rows, num_groups])
 // Grid: {num_groups, rows} (recommended {128, 1} or {256, 1} for 32K shortlist)
 // Threadgroup: {256} (8 SIMDs/TG; full SIMD32 multiple <= 1024)
+// Research path only. This scores the selected rows using the same Q4 arithmetic
+// as the full packed head. Selection itself is approximate.
+struct ScreenedHeadParams { uint rows, hidden_size, vocab_size, picks_per_half; };
+kernel void lm_head_screened_pairs(constant ScreenedHeadParams& p [[buffer(0)]],
+                                   device const float4* hidden [[buffer(1)]],
+                                   device const uchar* weights [[buffer(2)]],
+                                   device const uint* candidates [[buffer(3)]],
+                                   device float* partial_vals [[buffer(4)]],
+                                   device uint* partial_ids [[buffer(5)]],
+                                   device uint* partial_bad [[buffer(6)]],
+                                   uint2 g [[threadgroup_position_in_grid]],
+                                   uint2 grid [[threadgroups_per_grid]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint sgs [[simdgroups_per_threadgroup]]) {
+    // Candidates are [vocabulary half, row, picks]. Each SIMD takes two.
+    const uint picks = p.picks_per_half;
+    const uint k = p.hidden_size;
+    const uint stride = q4_row_bytes<64>(k);
+    const BatchAlignedFloatIn x{hidden + g.y * (k / 4u), k / 4u};
+    ArgmaxPair best = {-INFINITY, ~0u};
+    uint bad = 0;
+    for (uint i = g.x * sgs + sg; i < picks; i += grid.x * sgs) {
+        const uint j = 2u * i;
+        const uint base = ((j >= picks ? p.rows : 0u) + g.y) * picks + (j % picks);
+        const uint a = candidates[base], b = candidates[base + 1u];
+        if (a >= p.vocab_size || b >= p.vocab_size) {
+            bad = 1u;
+            continue;
+        }
+        float va[1], vb[1];
+        q4_dot_batch_2row<64, 1, 1>(x, weights + ulong(a) * stride, weights + ulong(b) * stride, k, lane, va, vb);
+        if (is_nonfinite_bits(va[0]) || is_nonfinite_bits(vb[0])) bad = 1u;
+        best = argmax_best(best, argmax_best({va[0], a}, {vb[0], b}));
+    }
+    threadgroup ArgmaxPair local[32];
+    threadgroup uint errors[32];
+    if (lane == 0u) {
+        local[sg] = best;
+        errors[sg] = bad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        ArgmaxPair value = {-INFINITY, ~0u};
+        if (lane < sgs) value = local[lane];
+        value = argmax_simd(value, 32u);
+        const uint invalid = simd_or(lane < sgs ? errors[lane] : 0u);
+        if (lane == 0u) {
+            const uint out = g.y * grid.x + g.x;
+            partial_vals[out] = value.value;
+            partial_ids[out] = value.index;
+            partial_bad[out] = invalid;
+        }
+    }
+}
+
 kernel void lm_head_q4_g64_shortlist_argmax_kernel(constant LmHeadParams& p [[buffer(0)]],
                                                    device const float* hidden [[buffer(1)]],
                                                    device const uchar* lm_head_q4_g64 [[buffer(2)]],

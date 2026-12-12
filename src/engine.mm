@@ -1190,7 +1190,13 @@ struct Qwen4Engine::Impl {
         if (dflash2_cache.screen.basis.buffer.id) {
             using W = DraftScreenWeights;
             plan->screen.projected = mem.elements(max_k_drafts * W::rank);
-            plan->screen.scores = mem.elements(max_k_drafts * V);
+            if (options.approx_target_screen) {
+                auto& scores = sequence->screen_scores;
+                if (!scores.buffer.id) scores = sequence->arena.elements(max_k_drafts * V);
+                plan->screen.scores = scores;
+            } else {
+                plan->screen.scores = mem.elements(max_k_drafts * V);
+            }
             plan->screen.rms = mem.elements(max_k_drafts);
             plan->screen.candidates = mem.elements<TokenId>(max_k_drafts * W::partitions * W::picks);
             plan->screen.ordered_vals = mem.elements(max_k_drafts * W::merge_groups * dflash2_selector_top_k);
@@ -1416,6 +1422,11 @@ struct Qwen4Engine::Impl {
             plan->lm_partial_has_nan = mem.elements<std::uint32_t>(std::uint64_t{max_spec_m} * SpecVerifyPlan::lm_groups);
             plan->argmax_out = mem.elements<std::uint32_t>(std::uint64_t{max_spec_m} * 2);
             if (dflash2_cache.loaded) plan->dflash2_taps = mem.elements(std::uint64_t{max_spec_m} * dflash2_fc_in_dim);
+            if (options.approx_target_screen) {
+                ensure_dflash2_plan();
+                plan->head_screen = dflash2_cache.screen;
+                plan->head_scores = sequence->screen_scores;
+            }
             spec_plan = std::move(plan);
         }
         rt.commit_residency(false);
@@ -1684,6 +1695,8 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
     const bool has_dflash2 = !df2_path.empty();
     if (!p.options.draft_screen.empty() && (!has_dflash2 || !p.rt.device_info().supports_mpp_matmul))
         throw std::invalid_argument("the projected draft vocabulary requires DFlash2 and Metal matrix pipelines");
+    if (p.options.approx_target_screen && (p.options.draft_screen.empty() || !p.options.consistent_verify))
+        throw std::invalid_argument("--approx-target-screen requires --draft-screen and --consistent-verify");
     std::vector<std::uint32_t> draft_prior;
     if (!p.options.draft_shortlist_prior.empty()) {
         if (!has_dflash2) throw std::invalid_argument("draft shortlist prior requires a DFlash2 checkpoint");
@@ -1855,6 +1868,9 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
                                                         "dflash2_gpu_prefix", ResidencyGroup::mtp);
             p.wrapped_weights.push_back(df_buf);
             p.dflash2_cache.resolve(df, df_buf, dflash2_layout.gpu_prefix_bytes, dflash2_layout.is_q4);
+            if (p.options.approx_target_screen)
+                std::cerr << "Approximate target vocabulary enabled for batched greedy verification. "
+                             "Outputs can differ from full verification.\n";
             if (!p.options.draft_screen.empty()) {
                 p.dflash2_cache.screen = load_draft_screen(p.mtp_weights, p.options.draft_screen,
                                                            p.rt.map_shared(p.model_cache.lm_head.slice), df);

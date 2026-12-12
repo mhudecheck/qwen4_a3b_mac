@@ -465,6 +465,8 @@ class EngineBackend:
             cmd.extend(["--min-draft-confidence", str(self.args.min_draft_confidence)])
         if self.args.draft_screen:
             cmd.extend(["--draft-screen", str(self.args.draft_screen.resolve())])
+        if self.args.approx_target_screen:
+            cmd.append("--approx-target-screen")
         if self.args.consistent_verify:
             cmd.append("--consistent-verify")
         if self.args.matrix_delta_verify:
@@ -1250,6 +1252,9 @@ def parse_args(argv=None):
                         help="DFlash2 prefix confidence cutoff for parallel verification (0 disables it)")
     parser.add_argument("--consistent-verify", action="store_true",
                         help="use consistent router, attention and DeltaNet arithmetic across verifier widths")
+    parser.add_argument("--approx-target-screen", action="store_true",
+                        help="opt into approximate vocabulary selection in greedy parallel verification. "
+                             "Can change outputs. Requires a fitted DFlash2 screen and --consistent-verify")
     parser.add_argument("--draft-screen", type=Path, help="projected vocabulary catalog for greedy DFlash2 drafts")
     parser.add_argument("--matrix-delta-verify", action="store_true",
                         help="use SIMD matrix projection for seven or eight DeltaNet verifier rows")
@@ -1309,6 +1314,9 @@ def parse_args(argv=None):
         args.spec = "mtp"
     if args.spec == "mtp" and (args.mtp is None or not args.mtp.is_file()):
         args.spec = "none"
+    if args.approx_target_screen and not (args.spec == "dflash2" and args.draft_screen
+                                          and args.parallel_verify and args.consistent_verify):
+        parser.error("--approx-target-screen requires DFlash2, --draft-screen, --parallel-verify and --consistent-verify")
     if args.draft_k is None:
         args.draft_k = 3 if args.spec == "dflash2" else 2
 

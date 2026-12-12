@@ -64,6 +64,7 @@ inline constexpr auto lm_q4_g64_argmax_packed = "lm_head_q4_g64_argmax_packed_ke
 inline constexpr auto lm_q4_g64_argmax_batch = "lm_head_q4_g64_argmax_batch_kernel"sv;
 inline constexpr auto logits_argmax_stripes = "logits_argmax_stripes_kernel"sv;
 inline constexpr auto argmax2_safe_batch = "argmax_stage2_safe_batch_kernel"sv;
+inline constexpr auto lm_screened_pairs = "lm_head_screened_pairs"sv;
 inline constexpr auto lm_q4_g64_shortlist_argmax = "lm_head_q4_g64_shortlist_argmax_kernel"sv;
 inline constexpr auto mtp_pre_fc_norm = "mtp_pre_fc_norm_kernel"sv;
 inline constexpr auto mtp_fc_proj_sq = "mtp_fc_proj_sq_q4_g64_kernel"sv;
@@ -164,6 +165,7 @@ inline constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2
     qsa_sparse_flash, qsa_sparse_combine, ple_fp32,
     linear_q4_batch, linear_q4_half_inject_batch, linear_q4_half_inject_sq_batch, linear_q4_inject_sq_batch,
     hc_pack_streams, hc_q4_down_fused_batch, hc_q4_up_repacked_batch, lm_q4_g64_argmax_batch, lm_head_pack_input, lm_q4_g64_argmax_packed, argmax2_safe_batch, logits_argmax_stripes,
+    lm_screened_pairs,
     lm_q4_g64_shortlist_argmax, mtp_pre_fc_norm, mtp_fc_proj_sq,
     moe_router_proj_batch, moe_dedup_plan, moe_q4_gu_dedup, moe_q4_dr_dedup,
     dn_in_proj_conv_batch, dn_pack_verify_fragments, dn_in_proj_conv_packed, dn_conv_rollback, dn_regtiled_verify, dn_regtiled_commit, dn_verify_rows, dn_commit_rows,
@@ -206,6 +208,9 @@ inline constexpr std::uint32_t df2_conv_add_residual = 1u << 1;
 struct alignas(16) DFlash2NormParams {
     std::uint32_t rows, width, first_row;
     float eps;
+};
+struct alignas(16) ScreenedHeadParams {
+    std::uint32_t rows, hidden_size, vocab_size, picks_per_half;
 };
 struct alignas(16) DFlash2LinearParams {
     std::uint32_t m, n, k, first_row;

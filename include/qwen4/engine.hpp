@@ -32,6 +32,7 @@ struct EngineOptions {
     std::uint32_t ane_min_rows = 64; // Minimum real rows per submission to the dedicated Neural Engine.
     std::filesystem::path draft_screen{};
     bool consistent_verify = false; // Common router and attention arithmetic across batched verifier widths.
+    bool approx_target_screen = false; // Opt-in, greedy M=2..8 only. Can miss the full-vocabulary winner.
     bool matrix_delta_verify = false; // FP32 SIMD-matrix projection for seven or eight verifier rows.
 };
 

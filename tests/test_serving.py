@@ -84,7 +84,7 @@ def launch_args():
         kv_cache="q4", prefill_chunk=512, spec="none", dflash2=None, mtp=None, ane_ple=None,
         ane_draft_context=None, draft_shortlist_prior=Path("prior.ids"), prompt_lookup_width=0,
         min_draft_confidence=0, matrix_delta_verify=True, parallel_verify=True,
-        consistent_verify=True, draft_screen=Path("draft.q4ds"),
+        consistent_verify=True, draft_screen=Path("draft.q4ds"), approx_target_screen=False,
         shortlist=None, temp=0, top_k=20, top_p=1, presence_penalty=0, repeat_penalty=1,
         repeat_last_n=256, seed=17, think_loop_guard=False, max_think_tokens=0, host="localhost", port=8080)
 
@@ -153,6 +153,7 @@ class PrefillRecoveryTests(unittest.TestCase):
         self.assertEqual(command[command.index("--weights") + 1], "weights")
         self.assertEqual(command[command.index("--draft-shortlist-prior") + 1], str(Path("prior.ids").resolve()))
         self.assertEqual(command[command.index("--draft-screen") + 1], str(Path("draft.q4ds").resolve()))
+        self.assertNotIn("--approx-target-screen", command)
         self.assertIn("--consistent-verify", command)
         self.assertIn("--matrix-delta-verify", command)
         self.assertIn("--parallel-verify", command)
@@ -447,6 +448,10 @@ class ServingTests(unittest.TestCase):
             self.assertEqual((args.temp, args.presence_penalty, args.repeat_penalty), (0, 0, 1))
             self.assertEqual((args.draft_k, args.prompt_lookup_width, args.min_draft_confidence), (7, 128, 0.45))
             self.assertTrue(args.parallel_verify and args.consistent_verify and args.matrix_delta_verify)
+            self.assertFalse(args.approx_target_screen)
+            self.assertTrue(server.parse_args(["--profile", "fast", "--approx-target-screen"]).approx_target_screen)
+            with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                server.parse_args(["--approx-target-screen"])
             self.assertTrue(args.ane_ple and args.ane_draft_context)
             self.assertEqual(args.dflash2.name, "qwen4_a3b_dflash2_q4_coding_affine.q4m5")
             self.assertEqual(args.draft_screen.name, "qwen4_a3b_kitani_draft_screen_coding_affine.q4ds")

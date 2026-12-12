@@ -388,6 +388,9 @@ struct Sequence {
     // + pending target hidden taps [<=max_spec_m, 5*H]. Invariant: dflash2_kv_pos + dflash2_pending_count == tokens.size().
     std::array<BufferSlice, dflash2_num_layers> dflash2_k_cache{};
     std::array<BufferSlice, dflash2_num_layers> dflash2_v_cache{};
+    // A screened verifier and the draft share the catalog score scratch.
+    // Verifier commands can outlive the request-local draft plan.
+    BufferSlice screen_scores{};
     BufferSlice dflash2_pending_taps{};
     std::uint32_t dflash2_kv_pos = 0;
     std::uint32_t dflash2_pending_count = 0;
