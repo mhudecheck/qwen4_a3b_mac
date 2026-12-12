@@ -1899,3 +1899,33 @@ Only the refitted pair entered the live coding test on this changed target. The 
 All three original-weight runs had identical answers, lengths, stop reasons and verdicts. GPU execution varied by 6.12 seconds. Time outside measured GPU work was 3.19, 3.21 and 3.12 seconds. No thermal or performance warning was recorded by `pmset -g therm` between the two restored runs. This cannot rule out different power or clock states. No GPU frequency or memory-controller counter was recorded. These separate sessions do not establish a speedup for the changed model.
 
 The candidate changed every answer. It gained `exact_steps` and `first_or_change`. It lost `merge_streams`, `independent_sum`, `depth_totals`, `price_drops` and `ancestor_depth`. The two held-out losses were `depth_totals` and `ancestor_depth`. No response reached the length limit. The lower task score excludes this candidate from production even though the file size and kernel selection stayed the same.
+
+## Parallel verifier QSA normalization and rotary embedding
+
+For Q4 KV at widths 2–8 the verifier replaces a 19-group loop over rows with one group per token and Q or KV head, two groups per token for the index queries and one group for the compression ring. The ring group snapshots four old slots, stages up to eight additions in chronological order and computes up to two completed groups. Its backup keeps the prior rollback layout. Each head uses the same RMS reduction tree, RoPE math and Q4 codec. The projection and attention stay separate.
+
+The [M5 Pro measurements](reference/qsa-parallel.csv) use synthetic projections and norm vectors. All 96 cases matched byte for byte on Q, gate, Q4 keys, Q4 values, index queries, ring, compressed keys and rollback buffer, including untouched slots and guards. Cases cover widths 1–8, every starting ring slot and positions 0–3, 2048–2051 and 4100–4103. The standalone harness pads the new grid by one group for parity only. Width 1 remains on its existing production path.
+
+| Verifier rows | Batch µs | Parallel µs | Paired latency reduction |
+|---:|---:|---:|---:|
+| 2 | 5.28 | 3.32 | 36.96% |
+| 3 | 6.67 | 3.71 | 44.29% |
+| 4 | 7.80 | 3.93 | 49.69% |
+| 5 | 8.91 | 4.52 | 49.27% |
+| 6 | 10.28 | 4.96 | 51.75% |
+| 7 | 11.61 | 5.42 | 53.34% |
+| 8 | 12.73 | 5.83 | 54.24% |
+
+The parallel path won all 28 paired measurements at widths 2–8, with a median latency reduction of 49.74%. At width 8 the 6.90 µs difference per layer would save about 69 µs across ten QSA layers if it carries over unchanged.
+
+Timings use GPU command duration divided by 96 barrier-separated dispatches over the same buffers. Four warmups precede 13 alternating measurements per arm. The table takes the median of per-position medians at positions 2048–2051. The percentage column takes the median of the paired reductions. Results exclude projection, attention, rollback execution, host work and model loading. They measure latency for one kernel on warm buffers. Physical DRAM traffic and end-to-end token throughput require independent measurements.
+
+Run from the repository root with an idle GPU.
+
+```sh
+mkdir -p build
+clang++ -isysroot "$(make -s print-sdkroot)" -mmacosx-version-min=26.0 -std=c++20 -fobjc-arc -O3 \
+    -Iinclude -Wall -Wextra -Werror -framework Metal -framework Foundation \
+    tests/qsa_parallel.mm -o build/qsa-parallel
+./build/qsa-parallel > build/qsa-parallel.csv
+```
