@@ -5286,7 +5286,7 @@ kernel void moe_q3_down_sums_kernel(constant MoEParams& p [[buffer(0)]],
 // A compact pair-local union of the planner's sorted expert IDs.
 // Slot codes keep the original slot in bits 0–2 and the stable expert-order
 // parity in bit 3. A negative slot denotes absence in that row.
-struct Q3DownPairRoutes {
+struct DownPairRoutes {
     ushort experts[16];
     char slots_a[16];
     char slots_b[16];
@@ -5304,14 +5304,15 @@ inline void build_down_pair_routes(constant MoEParams& p,
                                   device const uint* unique_count,
                                   device const uint* expert_ids, device const uint* masks,
                                   device const int* slots, device const float* weights,
-                                  threadgroup Q3DownPairRoutes& routes,
+                                  threadgroup DownPairRoutes& routes,
                                   uint row, uint lane) {
-    const uint count = min(unique_count[0], 64u);
+    const uint count = min(unique_count[0], p.rows * p.top_k);
     const uint u0 = lane, u1 = lane + 32u;
     const uint mask0 = u0 < count ? masks[u0] >> row : 0u;
     const uint mask1 = u1 < count ? masks[u1] >> row : 0u;
-    const uint a0 = mask0 & 1u, b0 = (mask0 >> 1u) & 1u;
-    const uint a1 = mask1 & 1u, b1 = (mask1 >> 1u) & 1u;
+    const uint second = uint(row + 1u < p.rows);
+    const uint a0 = mask0 & 1u, b0 = (mask0 >> 1u) & second;
+    const uint a1 = mask1 & 1u, b1 = (mask1 >> 1u) & second;
     const uint pair0 = a0 | b0, pair1 = a1 | b1;
     const uint total0 = simd_sum(pair0);
     const uint rank0 = simd_prefix_exclusive_sum(pair0);
@@ -5320,10 +5321,15 @@ inline void build_down_pair_routes(constant MoEParams& p,
     const uint ar1 = simd_sum(a0) + simd_prefix_exclusive_sum(a1);
     const uint br1 = simd_sum(b0) + simd_prefix_exclusive_sum(b1);
     const auto store = [&](uint u, uint r, uint a, uint b, uint ra, uint rb) {
+        if (r >= 16u) return;
         const auto base = u * p.rows + row;
         const auto sa = a ? uint(slots[base]) : 0u;
         const auto sb = b ? uint(slots[base + 1u]) : 0u;
-        routes.experts[r] = ushort(expert_ids[u]);
+        const uint expert = expert_ids[u];
+        const bool valid = expert < p.num_experts;
+        a &= uint(valid && sa < p.top_k);
+        b &= uint(valid && sb < p.top_k);
+        routes.experts[r] = valid ? ushort(expert) : 0;
         routes.slots_a[r] = char(pair_route_code(a, sa, ra));
         routes.slots_b[r] = char(pair_route_code(b, sb, rb));
         routes.weight_a[r] = a ? weights[row * 8u + sa] : 0.0f;
@@ -5335,7 +5341,7 @@ inline void build_down_pair_routes(constant MoEParams& p,
     const auto count_a = simd_sum(a0 + a1);
     const auto count_b = simd_sum(b0 + b1);
     if (lane == 0u) {
-        routes.count = total;
+        routes.count = min(total, 16u);
         routes.count_a = count_a;
         routes.count_b = count_b;
     }
@@ -5357,7 +5363,26 @@ inline void accumulate_down_pair_row(thread float2& acc, bool full_row, uint slo
     }
 }
 
-kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
+// Q2's 64 codes occupy four words, with one half2 scale/bias stored
+// separately. q2_word_accum1 expands codes as q-1. Apply (bias+scale)
+// once per block using the same input sums as the paired Q3 path.
+inline void accumulate_q2_down_pair(thread float2& acc, uint slot, float weight, float xs,
+                                    device const half* input, uint vec_base, uint4 codes, float2 sb) {
+    const auto x = reinterpret_cast<device const half4*>(input) + vec_base;
+    float4 q = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        const auto v = x + 4u * j;
+        q2_word_accum1(codes[j], float4(v[0]), float4(v[1]), float4(v[2]), float4(v[3]), q);
+    }
+    const float qs = (q.x + q.y) + (q.z + q.w);
+    const float y = fma(qs, sb.x, xs * (sb.x + sb.y));
+    if (slot & 8u) acc.y = fma(weight, y, acc.y);
+    else acc.x = fma(weight, y, acc.x);
+}
+
+template <bool Q2>
+kernel void moe_down_paired(constant MoEParams& p [[buffer(0)]],
     device const half* inter [[buffer(1)]], device const uint* count [[buffer(2)]],
     device const uint* unique_ids [[buffer(3)]], device const uint* masks [[buffer(4)]],
     device const int* slots [[buffer(5)]], device const float* weights [[buffer(6)]],
@@ -5367,38 +5392,49 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]]) {
-    constexpr uint h = 2048u, mid = 512u, top = 8u, words = 56u, shared_bytes = 288u;
+    constexpr uint h = 2048u, mid = 512u, top = 8u, words = Q2 ? 40u : 56u, shared_bytes = 288u;
     // All threads must reach the route barrier, even on a partial column tile.
-    if (group.y >= (p.rows + 1u) / 2u || p.rows > 8u || p.hidden_size != h ||
+    if (!p.num_experts || group.y >= (p.rows + 1u) / 2u || p.rows > 8u || p.hidden_size != h ||
         p.top_k != top || p.intermediate_size != mid || p.shared_intermediate_size != mid) return;
     const uint row = group.y * 2u;
     const bool two = row + 1u < p.rows;
-    threadgroup Q3DownPairRoutes routes;
+    threadgroup DownPairRoutes routes;
     if (sg == 0u) build_down_pair_routes(p, count, unique_ids, masks, slots, weights, routes, row, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint block = lane & 7u;
     const uint col = (group.x * simds + sg) * 4u + lane / 8u;
     if (col >= h || row >= p.rows) return;
     const uint vec_base = block * 16u;
-    const bool full_a = routes.count_a == top, full_b = routes.count_b == top;
+    const bool full_a = Q2 || routes.count_a == top, full_b = Q2 || routes.count_b == top;
     const auto x_slot = [&](uint r, uint slot) { return inter + ulong(r * (top + 1u) + slot) * mid; };
 
     const auto block_sum = [&](uint r, uint slot) {
         return sums[(r * top + (slot & 7u)) * 8u + block];
     };
-    const auto down = routed_down + ulong(col) * words + block * 7u;
+    const auto down = routed_down + ulong(col) * words + (Q2 ? 0u : block * 7u);
     float2 a(0.0f), b(0.0f);
     for (uint i = 0; i < routes.count; ++i) {
         const uint sa = uchar(routes.slots_a[i]), sb = uchar(routes.slots_b[i]);
         const auto w = down + ulong(routes.experts[i]) * (h * words);
-        const uint4 f = uint4(*reinterpret_cast<device const packed_uint4*>(w));
-        const uint3 g = uint3(*reinterpret_cast<device const packed_uint3*>(w + 4u));
-        if (sa < 16u)
-            accumulate_down_pair_row(a, full_a, sa, routes.weight_a[i], block_sum(row, sa),
-                                     x_slot(row, sa & 7u), vec_base, f, g);
-        if (two && sb < 16u)
-            accumulate_down_pair_row(b, full_b, sb, routes.weight_b[i], block_sum(row + 1u, sb),
-                                     x_slot(row + 1u, sb & 7u), vec_base, f, g);
+        if constexpr (Q2) {
+            const auto codes = reinterpret_cast<device const uint4*>(w)[block];
+            const auto meta = float2(as_type<half2>(w[32u + block]));
+            if (sa < 16u)
+                accumulate_q2_down_pair(a, sa, routes.weight_a[i], block_sum(row, sa),
+                                        x_slot(row, sa & 7u), vec_base, codes, meta);
+            if (two && sb < 16u)
+                accumulate_q2_down_pair(b, sb, routes.weight_b[i], block_sum(row + 1u, sb),
+                                        x_slot(row + 1u, sb & 7u), vec_base, codes, meta);
+        } else {
+            const uint4 f = uint4(*reinterpret_cast<device const packed_uint4*>(w));
+            const uint3 g = uint3(*reinterpret_cast<device const packed_uint3*>(w + 4u));
+            if (sa < 16u)
+                accumulate_down_pair_row(a, full_a, sa, routes.weight_a[i], block_sum(row, sa),
+                                         x_slot(row, sa & 7u), vec_base, f, g);
+            if (two && sb < 16u)
+                accumulate_down_pair_row(b, full_b, sb, routes.weight_b[i], block_sum(row + 1u, sb),
+                                         x_slot(row + 1u, sb & 7u), vec_base, f, g);
+        }
     }
 
     const auto w = shared_down + ulong(col) * shared_bytes;
@@ -5425,3 +5461,15 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
         if (two) output[(stream + 4u) * h + col] = fma(inject[stream + 4u], b_out, output[(stream + 4u) * h + col]);
     }
 }
+
+template [[host_name("moe_q3_down_paired_kernel")]]
+kernel void moe_down_paired<false>(constant MoEParams&, device const half*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const float*, device const float*, device const uint*, device const uchar*,
+    device float*, device const float*, device const float*, uint2, uint, uint, uint);
+
+template [[host_name("moe_q2_down_paired_kernel")]]
+kernel void moe_down_paired<true>(constant MoEParams&, device const half*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const float*, device const float*, device const uint*, device const uchar*,
+    device float*, device const float*, device const float*, uint2, uint, uint, uint);

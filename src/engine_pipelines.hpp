@@ -70,6 +70,7 @@ inline constexpr auto mtp_fc_proj_sq = "mtp_fc_proj_sq_q4_g64_kernel"sv;
 inline constexpr auto moe_router_proj_batch = "moe_router_proj_batch_kernel"sv;
 inline constexpr auto moe_dedup_plan = "moe_dedup_plan_kernel"sv;
 inline constexpr auto moe_q2_gu_dedup = "moe_q2_gate_up_dedup_kernel"sv;
+inline constexpr auto moe_q2_dr_paired = "moe_q2_down_paired_kernel"sv;
 inline constexpr auto moe_q2_dr_dedup = "moe_q2_down_dedup_kernel"sv;
 inline constexpr auto moe_fwht512_inter = "moe_fwht512_inter_kernel"sv;
 inline constexpr auto moe_q4_gu_dedup = "moe_q4_gate_up_dedup_kernel"sv;
@@ -169,7 +170,7 @@ inline constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2
     hc_pack_streams, hc_q4_down_fused_batch, hc_q4_up_repacked_batch, lm_q4_g64_argmax_batch, lm_head_pack_input, lm_q4_g64_argmax_packed, argmax2_safe_batch, logits_argmax_stripes,
     lm_q4_g64_shortlist_argmax, mtp_pre_fc_norm, mtp_fc_proj_sq,
     moe_router_proj_batch, moe_dedup_plan, moe_q4_gu_dedup, moe_q4_dr_dedup,
-    moe_q2_gu_dedup, moe_q2_dr_dedup, moe_fwht512_inter,
+    moe_q2_gu_dedup, moe_q2_dr_dedup, moe_q2_dr_paired, moe_fwht512_inter,
     dn_in_proj_conv_batch, dn_pack_verify_fragments, dn_in_proj_conv_packed, dn_conv_rollback, dn_regtiled_verify, dn_regtiled_commit, dn_verify_rows, dn_commit_rows,
     qsa_qkv_idx_proj_batch, qsa_qkv_idx_proj_packed, qsa_norm_rope_batch, qsa_ring_rollback,
     qsa_idx_score_batch, qsa_idx_topk_batch, qsa_sparse_flash_batch, qsa_sparse_combine_batch,

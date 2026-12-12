@@ -4,6 +4,8 @@
 #include "moe_reference.hpp"
 #include "matmul.hpp"
 #include <numeric>
+#include <cstdlib>
+#include <iostream>
 
 namespace qwen4::engine_detail {
 using namespace verify_detail;
@@ -484,7 +486,7 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
-    vr.test("Q2_G64 deduplicated MoE widths 1..8 vs FP32", [&](Comparison& check) {
+    vr.test("Q2_G64 deduplicated and paired MoE widths 1..8 vs FP32", [&](Comparison& check) {
         Arena mem(rt);
         auto fixture_rng = rng;
         constexpr std::uint32_t experts = 16;
@@ -524,13 +526,23 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const auto masks = mem.elements<std::uint32_t>(experts), slots = mem.elements<std::int32_t>(experts * max_spec_m);
         const auto indirect = mem.elements<std::uint32_t>(3), shared = mem.elements(max_spec_m);
         const auto inter = mem.elements<Half>(max_spec_m * (TopK + 1) * I);
+        const auto paired = mem.elements((max_spec_m + 1) * SH);
+        constexpr auto sums_per_row = TopK * (I / 64u);
+        const auto sums = mem.elements((max_spec_m + 1u) * sums_per_row);
         const auto project = [&](MoEParams mp) {
+            std::copy(initial.begin(), initial.end(), mapped<float>(rt, paired));
+            std::fill_n(mapped<float>(rt, paired) + max_spec_m * SH, SH, -123.f);
+            std::fill_n(mapped<float>(rt, sums), (max_spec_m + 1) * sums_per_row, -123.f);
             mp.reserved = moe_flag_interleaved_gate_up;
             launch(rt, pipes.get<moe_q2_gu_dedup>(), mp, {I / 16u, TopK * mp.rows + 1u}, tg256, groups,
                    {x, count, unique, masks, slots, gu.buffer, sg.buffer, su.buffer, sw.buffer, inter, shared});
             mp.reserved = moe_flag_fuse_hc_inject;
             launch(rt, pipes.get<moe_q2_dr_dedup>(), mp, {H / 4u}, Grid{64}, groups,
                    {inter, count, unique, masks, slots, probs, shared, down.buffer, sd.buffer, output, inject, sq}, false);
+            // Oversized launches exercise the odd-row tail and column bounds.
+            launch(rt, pipes.get<moe_q3_dr_sums>(), mp, {mp.rows + 1u}, Grid{64}, groups, {inter, sums});
+            launch(rt, pipes.get<moe_q2_dr_paired>(), mp, {H / 16u + 1u, ceil_div(mp.rows, 2u) + 1u}, tg128, groups,
+                   {inter, count, unique, masks, slots, probs, shared, down.buffer, sd.buffer, paired, inject, sums}, false);
         };
         for (std::uint32_t rows = 1; rows <= max_spec_m; ++rows) {
             std::copy(initial.begin(), initial.end(), mapped<float>(rt, output));
@@ -546,6 +558,16 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
             check.compare(std::span(result).first(rows * SH), mapped<const float>(rt, output));
             check.require(std::equal(initial.begin() + rows * SH, initial.end(), mapped<const float>(rt, output) + rows * SH),
                           "Q2 down wrote beyond live rows");
+            const auto* actual = mapped<const float>(rt, paired);
+            check.compare(std::span(result).first(rows * SH), actual);
+            check.compare(std::span(mapped<const float>(rt, output), rows * SH), actual);
+            check.require(std::equal(initial.begin() + rows * SH, initial.end(), actual + rows * SH),
+                          "Q2 paired down wrote beyond live rows");
+            const auto guard = [](float v) { return v == -123.f; };
+            const auto* tail = mapped<const float>(rt, sums) + rows * sums_per_row;
+            check.require(std::all_of(tail, tail + sums_per_row, guard) &&
+                          std::all_of(actual + max_spec_m * SH, actual + (max_spec_m + 1) * SH, guard),
+                          "Q2 paired down overwrote guard rows");
         }
 
         // No valid routed experts. Compare against a shared-only dispatch.
@@ -565,6 +587,7 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const std::vector<Half> guard(activations.begin(), activations.end());
         const auto* values = mapped<const float>(rt, output);
         const std::vector<float> shared_only(values, values + rows * SH);
+        check.compare(shared_only, mapped<const float>(rt, paired));
         auto* route = mapped<std::int32_t>(rt, slots);
         std::fill_n(route, 2 * rows, 0);
         route[0] = TopK + 1;
@@ -575,6 +598,7 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         run(2);
         check.require(std::equal(guard.begin(), guard.end(), activations.begin()), "Q2 gate accepted invalid route");
         check.require(std::equal(shared_only.begin(), shared_only.end(), values), "Q2 down accepted invalid route");
+        check.compare(shared_only, mapped<const float>(rt, paired));
     });
 
     vr.test("FWHT-512 routed and grouped MoE vs CPU with shared and padding guards", [&](Comparison& check) {
@@ -693,10 +717,13 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
-    vr.test("Paired Q3 expert down projection preserves routed FP32 sums", [&](Comparison& check) {
+    vr.test("Paired Q3 exact and Q2 numerical down parity with missing routes", [&](Comparison& check) {
         Arena mem(rt);
         auto fixture_rng = rng;
-        constexpr std::uint32_t experts = 25;
+        // Timing is opt-in. The sweep uses identical routed IDs for all three
+        // paths and includes the sums dispatch in both paired measurements.
+        const bool timing = std::getenv("QWEN4_Q2_PAIR_BENCH") != nullptr;
+        const std::uint32_t experts = timing ? 40u : 25u;
         const auto routed = small_q3(mem, fixture_rng, experts * H, I);
         const auto shared = affine_q4(mem, fixture_rng, H, SI, 64, 0.02f);
         const auto inter = half_random(mem, fixture_rng, max_spec_m * (TopK + 1) * I, 0.4f);
@@ -707,6 +734,9 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const auto paired = mem.elements(max_spec_m * SH);
         const auto unused_squares = mem.elements(max_spec_m * S, true);
         const std::array<BufferSlice, 6> packed{{{}, routed.buffer, {}, {}, shared.buffer, {}}};
+        const auto q2 = affine_q2(mem, fixture_rng, experts * H, I, 0x1p-7f);
+        const std::array<BufferSlice, 6> q2_weights{{{}, q2.buffer, {}, {}, shared.buffer, {}}};
+        const auto zero_shared = mem.elements(max_spec_m, true);
         constexpr auto sums_per_row = TopK * (I / 64u);
         const auto sums = mem.elements((max_spec_m + 1u) * sums_per_row);
         for (std::uint32_t rows = 2u; rows <= max_spec_m; ++rows) {
@@ -716,7 +746,9 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 for (std::uint32_t row = 0; row < rows; ++row) {
                     for (std::uint32_t slot = 0; slot < TopK; ++slot) {
                         if (missing && (row == 1u || (row % 3u == 2u && slot % 3u == 0u))) continue;
-                        ids[row * TopK + slot] = static_cast<std::int32_t>((3u * slot + 5u * row) % experts);
+                        // Four shared experts per pair, up to 36 distinct IDs at M=8.
+                        ids[row * TopK + slot] = static_cast<std::int32_t>(
+                            timing && !missing ? slot + 4u * row : (3u * slot + 5u * row) % experts);
                         weights[row * TopK + slot] = 0.07f + 0.012f * float(slot);
                     }
                 }
@@ -763,6 +795,53 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 check.require(std::memcmp(mapped<const float>(rt, reference), mapped<const float>(rt, paired),
                                           initial.size() * sizeof(float)) == 0,
                               "paired expert injection changed the FP32 stream or wrote past the last row");
+
+                const auto dispatch = [&](unsigned mode, BufferSlice out, BufferSlice coeff) {
+                    if (mode == 0) {
+                        launch(rt, pipes.get<moe_q2_dr_dedup>(), mp, {H / 4u}, Grid{64}, groups,
+                               {inter.buffer, count, experts_buf, masks_buf, slots_buf, top_weights, coeff,
+                                q2.buffer, shared.buffer, out, injection, unused_squares});
+                        return;
+                    }
+                    launch(rt, pipes.get<moe_q3_dr_sums>(), mp, {rows}, Grid{64}, groups, {inter.buffer, sums});
+                    launch(rt, mode == 1 ? pipes.get<moe_q2_dr_paired>() : pipes.get<moe_q3_dr_paired>(),
+                           mp, {H / 16u, ceil_div(rows, 2u)}, tg128, groups,
+                           {inter.buffer, count, experts_buf, masks_buf, slots_buf, top_weights, coeff,
+                            mode == 1 ? q2.buffer : routed.buffer, shared.buffer, out, injection, sums});
+                };
+                // The full-union kernel rounds shared Q4 weights to half. The paired
+                // and single-token paths use FP32 affine corrections. Compare routed
+                // terms alone with the union, and the full output with single-token math.
+                for (const bool routed_only : {false, true}) {
+                    for (auto slice : {reference, paired}) std::ranges::copy(initial, mapped<float>(rt, slice));
+                    Batch comparison(rt, "Q2 paired down parity");
+                    if (routed_only) dispatch(0, reference, zero_shared);
+                    else moe_down_q2_v2(rt, pipes, mp, inter.buffer, top_ids, top_weights, shared_weights,
+                                        q2_weights, reference, injection, unused_squares, false);
+                    dispatch(1, paired, routed_only ? zero_shared : shared_weights);
+                    (void)comparison.finish();
+                    check.compare(std::span(mapped<const float>(rt, reference), initial.size()), mapped<const float>(rt, paired));
+                }
+                if (timing && !missing) {
+                    constexpr unsigned loops = 16, repeats = 9, warmup = 3;
+                    std::array<std::array<double, repeats>, 3> timings{};
+                    for (unsigned pass = 0; pass < repeats + warmup; ++pass) {
+                        for (unsigned order = 0; order < 3; ++order) {
+                            const auto mode = (pass + order) % 3;
+                            std::ranges::copy(initial, mapped<float>(rt, paired));
+                            Batch run(rt, "Q2/Q3 matched routed down");
+                            for (unsigned rep = 0; rep < loops; ++rep) dispatch(mode, paired, shared_weights);
+                            const auto elapsed = run.finish().gpu_ms;
+                            if (!elapsed) throw std::runtime_error("missing Metal timestamp");
+                            if (pass >= warmup) timings[mode][pass - warmup] = *elapsed * 1000.0 / loops;
+                        }
+                    }
+                    for (auto& t : timings) std::ranges::sort(t);
+                    std::cerr << "moe_down M=" << rows << " unique=" << unique.size()
+                              << " q2_unpaired_us=" << timings[0][repeats / 2]
+                              << " q2_paired_us=" << timings[1][repeats / 2]
+                              << " q3_paired_us=" << timings[2][repeats / 2] << '\n';
+                }
             }
         }
     });

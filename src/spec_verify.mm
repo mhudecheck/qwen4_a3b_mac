@@ -1,5 +1,6 @@
 #include "spec_verify.hpp"
 #include "fused_layers.hpp"
+#include <cstdlib>
 
 namespace qwen4::engine_detail {
 // Batched target verification for two to eight rows using reusable Metal commands.
@@ -174,16 +175,20 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
            {plan.mixed, plan.moe_unique_count, plan.moe_unique_ids, plan.moe_unique_mask,
             plan.moe_unique_slot_map, w.gate_up.slice, w.shared_gate.slice, w.shared_up.slice,
             w.shared_coeff.slice, plan.moe_inter, plan.moe_shared});
-    // Rotate before any consumer, including the Q3 paired path's block sums.
+    // Rotate before any consumer, including the paired paths' block sums.
     if (w.fwht_moe_down) encode_moe_fwht(rt, pipes, mp, plan.moe_inter);
     auto mp_dr = mp;
     mp_dr.reserved = moe_flag_fuse_hc_inject;
-    if (w.q3 && w.shared_down.type == DType::Q4_G64 && M >= 2u && M != 3u && M <= max_spec_m) {
+    // The fallback override permits paired vs full-union comparisons in the
+    // same build. Plans are captured once, so use a fresh process for each.
+    static const bool paired_q2 = std::getenv("QWEN4_Q2_UNPAIRED") == nullptr;
+    if (((w.q2 && paired_q2) || (w.q3 && M != 3u)) &&
+        w.shared_down.type == DType::Q4_G64 && M >= 2u && M <= max_spec_m) {
         // Routing has finished. Reuse the logits scratch for 64 sums per row.
         static_assert(TopK * (I / 64u) == 64u && E >= 64u);
         const auto sums = plan.moe_logits;
         launch(rt, pipes.get<moe_q3_dr_sums>(), mp_dr, {M}, Grid{64}, groups, {plan.moe_inter, sums});
-        launch(rt, pipes.get<moe_q3_dr_paired>(), mp_dr, {H / 16u, ceil_div(M, 2u)}, tg128, groups,
+        launch(rt, w.q2 ? pipes.get<moe_q2_dr_paired>() : pipes.get<moe_q3_dr_paired>(), mp_dr, {H / 16u, ceil_div(M, 2u)}, tg128, groups,
                {plan.moe_inter, plan.moe_unique_count, plan.moe_unique_ids, plan.moe_unique_mask,
                 plan.moe_unique_slot_map, plan.moe_topk_w, plan.moe_shared, w.down.slice, w.shared_down.slice,
                 plan.streams, plan.inject, sums}, barrier_after_down);
