@@ -1,9 +1,22 @@
 #include "spec_verify.hpp"
+#include <cstdlib>
 
 namespace qwen4::engine_detail {
+// The switch is fixed when this process records its first verification batch.
+static bool direct_attention_input() {
+    static const bool enabled = [] {
+        const auto* option = std::getenv("QWEN4_HC_DIRECT");
+        return option && std::string_view(option) == "1";
+    }();
+    return enabled;
+}
+
+enum class MixOutput { rows, delta, qsa };
+
 // Batched target verification for two to eight rows using reusable Metal commands.
 void encode_spec_hc(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVerifyPlan& plan,
-                    const MixerWeights& w, std::uint32_t M, bool injection, std::uint32_t sq_in_idx) {
+                    const MixerWeights& w, std::uint32_t M, bool injection, std::uint32_t sq_in_idx,
+                    MixOutput output = MixOutput::rows, int tap = -1) {
     HyperConnParams hp{M, H, S, R, rms_norm_eps, std::uint32_t(injection),
                              {hc_flag_stream_sq_norm | hc_flag_repacked_mix_up, 0}};
     const std::uint32_t projections = R + (injection ? S : 0u);
@@ -28,9 +41,22 @@ void encode_spec_hc(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVer
     launch(rt, pipes.get<hc_q4_down_fused_batch>(), hp, {ceil_div(projections, 2u), M == 8u ? 2u : 1u}, tg128, groups,
            {down_input, w.norm.slice, norm_input, w.down.slice,
             injection ? w.inject.slice : plan.dummy, plan.low, injection ? plan.inject : plan.dummy});
+    if (output != MixOutput::rows) {
+        static_assert(dflash2_tap_layers.size() == 5u && dflash2_fc_in_dim == H * 5u);
+        // Reuse the dead down input. The inverse norms at packed_bytes remain live.
+        const auto dst = sub_slice(plan.qsa_partial_o, 0, std::uint64_t{max_spec_m} * H * sizeof(float));
+        if (output == MixOutput::qsa) hp.reserved[0] |= hc_flag_qsa_projection;
+        hp.reserved[1] = static_cast<std::uint32_t>(tap + 1);
+        launch(rt, pipes.get<hc_q4_up_attention>(), hp, {H / 16u}, tg256, groups,
+               {plan.streams, w.norm.slice, norm_input, plan.low, w.up_repacked,
+                plan.stream_sq[sq_in_idx ^ 1u], dst, tap >= 0 ? plan.dflash2_taps : plan.dummy});
+        return;
+    }
     launch(rt, pipes.get<hc_q4_up_repacked_batch>(), hp, {ceil_div(H, 16u)}, tg256, groups,
            {plan.streams, w.norm.slice, norm_input, plan.low, w.up_repacked,
             plan.stream_sq[sq_in_idx ^ 1u], plan.mixed});
+    if (tap >= 0)
+        encode_scatter_tap(rt, pipes, plan.mixed, plan.dflash2_taps, M, static_cast<std::uint32_t>(tap));
 }
 
 void encode_spec_attention_output(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVerifyPlan& plan,
@@ -49,16 +75,21 @@ void encode_spec_attention_output(Metal4Runtime& rt, const PipelineCache& pipes,
 }
 
 void encode_spec_deltanet(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVerifyPlan& plan,
-                          const DeltaWeights& w, const LayerState& state, std::uint32_t M,
+                          const MixerWeights& mix, int tap, const DeltaWeights& w, const LayerState& state, std::uint32_t M,
                           std::uint32_t state_bank, std::uint32_t sq_out_idx) {
     auto dp = delta_params(M);
     constexpr std::uint32_t total_proj_rows = DQKV + DV + 2 * DH;
     const bool matrix = plan.consistent_verify || (plan.matrix_delta_verify && (M == 7 || M == 8));
     dp.reserved_tail = std::uint32_t(matrix);
-    if (matrix && w.packed_proj[0].buffer.id) {
+    const bool packed = matrix && w.packed_proj[0].buffer.id;
+    const bool direct = packed && direct_attention_input();
+    encode_spec_hc(rt, pipes, plan, mix, M, true, 0u, direct ? MixOutput::delta : MixOutput::rows, tap);
+    if (packed) {
         // HC and QSA no longer read this scratch. One fragment holds eight positions.
         const auto fragments = sub_slice(plan.qsa_partial_o, 0, std::uint64_t{max_spec_m} * H * sizeof(float));
-        launch(rt, pipes.get<dn_pack_verify_fragments>(), dp, {1, H / 8u}, {32}, groups, {plan.mixed, fragments});
+        if (!direct) {
+            launch(rt, pipes.get<dn_pack_verify_fragments>(), dp, {1, H / 8u}, {32}, groups, {plan.mixed, fragments});
+        }
         launch(rt, pipes.get<dn_in_proj_conv_packed>(), dp, {ceil_div(total_proj_rows, 32u)}, tg128, groups,
                {fragments, w.packed_proj[0], w.packed_proj[1], w.packed_proj[2], w.packed_proj[3],
                 state.conv, state.conv_backup, w.conv.slice,
@@ -80,7 +111,7 @@ void encode_spec_deltanet(Metal4Runtime& rt, const PipelineCache& pipes, const S
 }
 
 void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVerifyPlan& plan,
-                     const QsaWeights& w, const LayerState& state, std::uint32_t M,
+                     const MixerWeights& mix, int tap, const QsaWeights& w, const LayerState& state, std::uint32_t M,
                      std::uint32_t max_context, std::uint32_t sq_out_idx, bool include_topk, bool q4_kv,
                      SpecQsaPath path) {
     const QSAParams qp{1, M, 1, max_context, H, num_attention_heads, num_key_value_heads, head_dim, rotary_dim, 0,
@@ -88,12 +119,16 @@ void encode_spec_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
     constexpr std::uint32_t total_qsa_rows = 2 * Q + 2 * KV + indexer_qk_dim;
     static_assert(H == 2048u && head_dim == 256u && max_spec_m == 8u);
     const bool packed = pipes.has_mpp && M >= 2u && M <= max_spec_m;
+    const bool direct = packed && direct_attention_input();
+    encode_spec_hc(rt, pipes, plan, mix, M, true, 0u, direct ? MixOutput::qsa : MixOutput::rows, tap);
     auto input = plan.mixed;
     if (packed) {
         // Reuse HC scratch after the mix and before attention writes its partials.
         input = sub_slice(plan.qsa_partial_o, 0, std::uint64_t{M} * H * sizeof(float));
-        launch(rt, pipes.get<lm_head_pack_input>(), LmHeadParams{M, H, 0, 0},
-               {H / 4u, M}, tg256, threads, {plan.mixed, input});
+        if (!direct) {
+            launch(rt, pipes.get<lm_head_pack_input>(), LmHeadParams{M, H, 0, 0},
+                   {H / 4u, M}, tg256, threads, {plan.mixed, input});
+        }
     }
     launch(rt, packed ? pipes.get<qsa_qkv_idx_proj_packed>() : pipes.get<qsa_qkv_idx_proj_batch>(),
            qp, {ceil_div(total_qsa_rows, packed ? 8u : 16u), 1}, tg128, groups,
@@ -210,8 +245,7 @@ void encode_spec_batch_a(Metal4Runtime& rt, const ModelCache& model_cache, const
     const auto& pipes = model_cache.pipes;
     const auto& layer0 = model_cache.layers[0];
     const auto& state0 = seq.layers[0];
-    encode_spec_hc(rt, pipes, plan, layer0.attn_mix, M, true, 0u);
-    encode_spec_deltanet(rt, pipes, plan, layer0.delta, state0, M, state_bank, 1u);
+    encode_spec_deltanet(rt, pipes, plan, layer0.attn_mix, -1, layer0.delta, state0, M, state_bank, 1u);
     encode_spec_hc(rt, pipes, plan, layer0.mlp_mix, M, true, 1u);
     encode_spec_moe(rt, pipes, plan, layer0.moe, M, norm_topk, interleaved_gate_up, 0u, false);
 }
@@ -283,17 +317,12 @@ void encode_spec_batch_b(Metal4Runtime& rt, const ModelCache& model_cache, const
     for (std::uint32_t l = first_layer; l < end_layer; ++l) {
         const auto& layer = model_cache.layers[l];
         const auto& state = seq.layers[l];
-        encode_spec_hc(rt, pipes, plan, layer.attn_mix, M, true, 0u);
-        if (capture_dflash2) {
-            if (const int tap = dflash2_tap_index(l); tap >= 0) {
-                encode_scatter_tap(rt, pipes, plan.mixed, plan.dflash2_taps, M, static_cast<std::uint32_t>(tap));
-            }
-        }
+        const int tap = capture_dflash2 ? dflash2_tap_index(l) : -1;
         if (layer_types[l] == LayerType::linear_attention) {
-            encode_spec_deltanet(rt, pipes, plan, layer.delta, state, M, state_bank, 1u);
+            encode_spec_deltanet(rt, pipes, plan, layer.attn_mix, tap, layer.delta, state, M, state_bank, 1u);
         } else {
-            encode_spec_qsa(rt, pipes, plan, layer.qsa, state, M, max_context, 1u, include_qsa_topk, q4_kv,
-                            path);
+            encode_spec_qsa(rt, pipes, plan, layer.attn_mix, tap, layer.qsa, state, M, max_context, 1u,
+                            include_qsa_topk, q4_kv, path);
         }
         encode_spec_hc(rt, pipes, plan, layer.mlp_mix, M, true, 1u);
         encode_spec_moe(rt, pipes, plan, layer.moe, M, norm_topk, interleaved_gate_up, 0u, true);

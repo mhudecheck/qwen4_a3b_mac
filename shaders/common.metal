@@ -2211,7 +2211,7 @@ inline void hc_mix_down_batch_4stream_chunk(constant HyperConnParams& p,
 }
 
 // Fast batched HC mix_up for hc_count == 4, rank == 256, 2 cols/SIMD, 1x weight read across M tokens.
-template <uint M, bool Inverse = false>
+template <uint M, bool Inverse = false, bool Attention = false>
 inline void hc_mix_up_repacked_batch_chunk_fast(constant HyperConnParams& p,
                                                 device const float* streams,
                                                 device const half* hc_norm_w,
@@ -2219,7 +2219,8 @@ inline void hc_mix_up_repacked_batch_chunk_fast(constant HyperConnParams& p,
                                                 device const float* low,
                                                 device const uchar* mix_up_repacked_q4_g64,
                                                 device float* mixed_out,
-                                                uint base_row, uint col0, bool has_col1, uint lane) {
+                                                uint base_row, uint col0, bool has_col1, uint lane,
+                                                device float2* taps = nullptr) {
     const uint h = p.hidden_size;
     const uint s = lane >> 3;
     const uint sub = lane & 7u;
@@ -2283,7 +2284,31 @@ inline void hc_mix_up_repacked_batch_chunk_fast(constant HyperConnParams& p,
     }
     result += simd_shuffle_xor(result, 8u);
     result += simd_shuffle_xor(result, 16u);
-    if (lane < M) {
+    if constexpr (Attention) {
+        // simd_shuffle_xor broadcasts two adjacent output channels to all four
+        // streams. Each token owns one lane in the first stream. Only the store
+        // layout changes; both projection paths consume the same FP32 pair.
+        const float2 pair = result * 0.25f;
+        if (p.reserved[1] && lane < M)
+            taps[(lane * 5u + p.reserved[1] - 1u) * 1024u + col0 / 2u] = pair;
+        if (p.reserved[0] & hc_flag_qsa_projection) {
+            if (lane < M) {
+                const uint pair_index = 2u * packed_projection_index(lane, M, col0 / 4u) + ((col0 / 2u) & 1u);
+                reinterpret_cast<device float2*>(mixed_out)[pair_index] = pair;
+            }
+        } else {
+            // Inverse of deltanet_pack_verify_fragments_kernel. The two entries
+            // in a fragment lane are adjacent tokens for a single channel.
+            // Replicate the last live token in every padded row.
+            const float2 padded = M == 8u ? pair : simd_shuffle(pair, min(lane, M - 1u));
+            if (lane < 8u) {
+                const uint offset = (col0 / 8u) * 64u + (col0 & 4u) * 8u + (col0 & 2u) * 4u
+                                  + (lane & 4u) * 4u + (lane & 3u);
+                mixed_out[offset] = padded.x;
+                mixed_out[offset + 4u] = padded.y;
+            }
+        }
+    } else if (lane < M) {
         device float* dst = mixed_out + ulong(base_row + lane) * h + col0;
         dst[0] = result.x * 0.25f;
         if (has_col1) dst[1] = result.y * 0.25f;
@@ -2632,6 +2657,45 @@ kernel void hc_mix_down_fused_q4_g64_batch_kernel(constant HyperConnParams& p [[
                 else low_out[ulong(row) * rank + r1] = z1 * qwen_sigmoid<true>(z1);
             }
         }
+    }
+}
+
+// Native verifier only. Emit packed attention inputs instead of a temporary
+// [M,H] matrix. The low-rank projection has finished reading its packed input,
+// so the first 64 KiB of that allocation is available as the destination.
+kernel void hc_mix_up_attention_kernel(constant HyperConnParams& p [[buffer(0)]],
+                                       device const float* streams [[buffer(1)]],
+                                       device const half* norm [[buffer(2)]],
+                                       device const float* squares_or_inverse [[buffer(3)]],
+                                       device const float* low [[buffer(4)]],
+                                       device const uchar* weights [[buffer(5)]],
+                                       device float* next_sq [[buffer(6)]],
+                                       device float* output [[buffer(7)]],
+                                       device float2* taps [[buffer(8)]],
+                                       uint group [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]],
+                                       uint simd_count [[simdgroups_per_threadgroup]]) {
+    const uint col = 2u * (group * simd_count + sg);
+    if (col >= 2048u || p.rows < 2u || p.rows > 8u || p.hidden_size != 2048u ||
+        p.hc_count != 4u || p.hc_lowrank != 256u || p.reserved[1] > 5u) return;
+    if (group == 0u && p.compute_injection && tid < p.rows * 4u) next_sq[tid] = 0.0f;
+    switch (p.rows) {
+        case 2u: hc_mix_up_repacked_batch_chunk_fast<2, false, true>(p, streams, norm,
+            squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
+        case 3u: hc_mix_up_repacked_batch_chunk_fast<3, false, true>(p, streams, norm,
+            squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
+        case 4u: hc_mix_up_repacked_batch_chunk_fast<4, false, true>(p, streams, norm,
+            squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
+        case 5u: hc_mix_up_repacked_batch_chunk_fast<5, false, true>(p, streams, norm,
+            squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
+        case 6u: hc_mix_up_repacked_batch_chunk_fast<6, true, true>(p, streams, norm,
+            squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
+        case 7u: hc_mix_up_repacked_batch_chunk_fast<7, true, true>(p, streams, norm,
+            squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
+        case 8u: hc_mix_up_repacked_batch_chunk_fast<8, true, true>(p, streams, norm,
+            squares_or_inverse, low, weights, output, 0u, col, true, lane, taps); break;
     }
 }
 

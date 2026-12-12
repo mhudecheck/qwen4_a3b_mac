@@ -36,12 +36,13 @@ enum HyperConnFlags : u32 {
     hc_flag_stream_sq_norm = 1u << 0,
     hc_flag_repacked_mix_up = 1u << 1,
     hc_flag_packed_streams = 1u << 2,
+    hc_flag_qsa_projection = 1u << 3, // Attention epilogue only. Otherwise emit DeltaNet fragments.
 };
 struct alignas(16) HyperConnParams {
     u32 rows, hidden_size, hc_count, hc_lowrank; // Streams [rows,hc_count,H].
     float eps;
     u32 compute_injection; // 0 for the final mixer; 1 for a sublayer.
-    u32 reserved[2];       // [0]: HyperConnFlags bitmask; [1]: reserved (zero).
+    u32 reserved[2];       // [0]: HyperConnFlags bitmask; [1]: optional one-based DFlash2 tap for attention epilogue.
 };
 
 struct alignas(16) DeltaNetParams {
