@@ -3676,7 +3676,9 @@ kernel void moe_q3_down_reduce_v2_kernel(constant MoEParams& p [[buffer(0)]],
 //  11: device float* shared_weight_out            ([M], FP32)
 // Grid: {ceil_div(max(I, shared_I), 2 * simd_count), U + 1} (indirect) or {..., top_k * M + 1} (fixed)
 // Threadgroup: {256} (8 SIMDs/TG -> grid.x = 32 for I=512, matches default indirect_dispatch_args[0]) or {128}
-template <bool Native>
+// A narrow verifier never dispatches the three largest specializations.
+// Compile those cases out of both switches to reduce register pressure.
+template <bool Native, bool Narrow = false>
 kernel void moe_q3_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
                                         device const float* hidden [[buffer(1)]],
                                         device const uint* unique_count [[buffer(2)]],
@@ -3693,6 +3695,7 @@ kernel void moe_q3_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
                                         uint lane [[thread_index_in_simdgroup]],
                                         uint sg [[simdgroup_index_in_threadgroup]],
                                         uint simd_count [[simdgroups_per_threadgroup]]) {
+    if constexpr (Narrow) { if (p.rows > 5u) return; }
     const uint slot = group.y;
     const uint U = unique_count[0];
     if (slot > U || p.rows == 0 || p.rows > moe_max_batch || p.hidden_size == 0 || (p.hidden_size % 64u) != 0u) return;
@@ -3714,11 +3717,11 @@ kernel void moe_q3_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
                 inter_out, shared_weight_out, col0, col1, stride, group.x, sg, lane); break;
             case 5u: moe_gu_shared_batch<5>(p, hidden, shared_gate_q4_g64, shared_up_q4_g64, shared_gate_proj_q4_g64,
                 inter_out, shared_weight_out, col0, col1, stride, group.x, sg, lane); break;
-            case 6u: moe_gu_shared_batch<6>(p, hidden, shared_gate_q4_g64, shared_up_q4_g64, shared_gate_proj_q4_g64,
+            case 6u: if constexpr (!Narrow) moe_gu_shared_batch<6>(p, hidden, shared_gate_q4_g64, shared_up_q4_g64, shared_gate_proj_q4_g64,
                 inter_out, shared_weight_out, col0, col1, stride, group.x, sg, lane); break;
-            case 7u: moe_gu_shared_batch<7>(p, hidden, shared_gate_q4_g64, shared_up_q4_g64, shared_gate_proj_q4_g64,
+            case 7u: if constexpr (!Narrow) moe_gu_shared_batch<7>(p, hidden, shared_gate_q4_g64, shared_up_q4_g64, shared_gate_proj_q4_g64,
                 inter_out, shared_weight_out, col0, col1, stride, group.x, sg, lane); break;
-            default: moe_gu_shared_batch<8>(p, hidden, shared_gate_q4_g64, shared_up_q4_g64, shared_gate_proj_q4_g64,
+            default: if constexpr (!Narrow) moe_gu_shared_batch<8>(p, hidden, shared_gate_q4_g64, shared_up_q4_g64, shared_gate_proj_q4_g64,
                 inter_out, shared_weight_out, col0, col1, stride, group.x, sg, lane); break;
         }
         return;
@@ -3743,11 +3746,11 @@ kernel void moe_q3_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
             inter_out, col0, col1, stride, interleaved, lane); break;
         case 5u: moe_gu_q3_routed_dedup_batch<5, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 6u: moe_gu_q3_routed_dedup_batch<6, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 6u: if constexpr (!Narrow) moe_gu_q3_routed_dedup_batch<6, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 7u: moe_gu_q3_routed_dedup_batch<7, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        case 7u: if constexpr (!Narrow) moe_gu_q3_routed_dedup_batch<7, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        default: moe_gu_q3_routed_dedup_batch<8, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
+        default: if constexpr (!Narrow) moe_gu_q3_routed_dedup_batch<8, Native>(p, hidden, expert, mask, slots, experts_gate_up_q3_g64,
             inter_out, col0, col1, stride, interleaved, lane); break;
     }
 }
@@ -3759,6 +3762,12 @@ kernel void moe_q3_gate_up_dedup<false>(constant MoEParams&, device const float*
     device half*, device float*, uint2, uint, uint, uint);
 template [[host_name("moe_q3_gate_up_native_kernel")]]
 kernel void moe_q3_gate_up_dedup<true>(constant MoEParams&, device const float*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device half*, device float*, uint2, uint, uint, uint);
+
+template [[host_name("moe_q3_gate_up_narrow_kernel")]]
+kernel void moe_q3_gate_up_dedup<true, true>(constant MoEParams&, device const float*,
     device const uint*, device const uint*, device const uint*, device const int*,
     device const uchar*, device const uchar*, device const uchar*, device const uchar*,
     device half*, device float*, uint2, uint, uint, uint);

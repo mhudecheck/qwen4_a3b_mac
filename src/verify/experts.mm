@@ -560,7 +560,8 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                            {input, count, id, mask, slots, gu.buffer, sg.buffer, su.buffer, sw.buffer, y, weights});
                 };
                 run(pipes.get<moe_q3_gu_dedup>(), reference, ref_weights);
-                run(pipes.get<moe_q3_gu_native>(), native, native_weights);
+                run(rows <= 5u ? pipes.get<moe_q3_gu_narrow>() : pipes.get<moe_q3_gu_native>(),
+                    native, native_weights);
                 (void)batch.finish();
                 check.require(std::memcmp(mapped<const Half>(rt, reference), mapped<const Half>(rt, native),
                                           elements * sizeof(Half)) == 0, "native Q3 gate/up changed output bytes");
