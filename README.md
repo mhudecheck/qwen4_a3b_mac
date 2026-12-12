@@ -37,6 +37,12 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | [Strict release at `fe673c3`](docs/reference/strict-fe673c3.csv) | 175.64 | 139.38 | 174.35 | 31/36 |
 | [Regular Pi draft at `8f0e319`](docs/reference/draft-distill-control.csv) | 180.59 | 143.31 | 178.70 | 31/36 |
 | [Experimental joint fit](docs/reference/draft-distill-trial.csv) | 180.95 | 143.60 | 179.44 | 31/36 |
+| [Mixed Q2/Q3/Q4 with rotation](docs/reference/precision-mixed.csv) | 135.86 | 67.89 | 123.65 | 24/36 |
+| [Direct Q3 with three Q4 layers](docs/reference/precision-direct.csv) | 160.47 | 117.61 | 162.75 | 29/36 |
+| [Mixed with grouped Q2 prefill](docs/reference/precision-grouped.csv) | 138.86 | 81.55 | 133.19 | 27/36 |
+| [Restored Kitani at `36f0864`](docs/reference/precision-production.csv) | 145.75 | 115.66 | 149.82 | 31/36 |
+
+Pi keeps the production native engine and original Kitani weights. The [mixed precision trials](docs/BENCHMARKS.md#mixed-expert-precision-on-real-weights) fell short on coding accuracy. The restored worker matched all 36 prior replies, including nine held-out passes. [Review and repeated measurements](wiki.md#real-checkpoint-trials-and-release-decision)
 
 The [joint selector fit](docs/BENCHMARKS.md#joint-dflash2-selector-and-final-layer-fit) reproduced all 36 replies but needed 18 extra verification cycles. The 0.20% wall difference was inconclusive. Pi keeps the regular draft. [Selective fast math and an FP32 QSA matrix trial](docs/BENCHMARKS.md#selective-fast-math-and-fp32-matrix-projections) both lost coding checks and remain experimental.
 
