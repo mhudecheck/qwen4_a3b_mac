@@ -162,8 +162,10 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
     auto mp_gu = mp;
     if (interleaved_gate_up) mp_gu.reserved |= moe_flag_interleaved_gate_up;
     static_assert(H == 2048u && I == 512u && SI == 512u && TopK == 8u);
-    const bool narrow = w.q3 && interleaved_gate_up && M >= 2u && M <= 6u;
-    const auto& gu_pipe = narrow ? pipes.get<moe_q3_gu_native>()
+    // Each native SIMD owns two adjacent columns of interleaved gate/up weights.
+    static_assert(max_spec_m == 8u);
+    const bool native = w.q3 && interleaved_gate_up && M >= 2u && M <= max_spec_m;
+    const auto& gu_pipe = native ? pipes.get<moe_q3_gu_native>()
                                  : w.q3 ? pipes.get<moe_q3_gu_dedup>() : pipes.get<moe_q4_gu_dedup>();
     launch(rt, gu_pipe, mp_gu,
            {ceil_div(std::max(I, SI), 16u), TopK * M + 1}, tg256, groups,
@@ -172,12 +174,15 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
             w.shared_coeff.slice, plan.moe_inter, plan.moe_shared});
     auto mp_dr = mp;
     mp_dr.reserved = moe_flag_fuse_hc_inject;
-    if (w.q3 && w.shared_down.type == DType::Q4_G64 && M >= 4u && M % 2u == 0u) {
-        static_assert(H == 2048u && I == 512u && SI == 512u && TopK == 8u);
-        launch(rt, pipes.get<moe_q3_dr_paired>(), mp_dr, {H / 16u, M / 2u}, tg128, groups,
+    if (w.q3 && w.shared_down.type == DType::Q4_G64 && M >= 2u && M != 3u && M <= max_spec_m) {
+        // Routing has finished. Reuse the logits scratch for 64 sums per row.
+        static_assert(TopK * (I / 64u) == 64u && E >= 64u);
+        const auto sums = plan.moe_logits;
+        launch(rt, pipes.get<moe_q3_dr_sums>(), mp_dr, {M}, Grid{64}, groups, {plan.moe_inter, sums});
+        launch(rt, pipes.get<moe_q3_dr_paired>(), mp_dr, {H / 16u, ceil_div(M, 2u)}, tg128, groups,
                {plan.moe_inter, plan.moe_unique_count, plan.moe_unique_ids, plan.moe_unique_mask,
                 plan.moe_unique_slot_map, plan.moe_topk_w, plan.moe_shared, w.down.slice, w.shared_down.slice,
-                plan.streams, plan.inject}, barrier_after_down);
+                plan.streams, plan.inject, sums}, barrier_after_down);
         return;
     }
     if (w.q3) {

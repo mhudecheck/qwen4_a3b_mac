@@ -525,6 +525,51 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         }
     });
 
+    vr.test("Native Q3 gate/up matches all route counts at widths two through eight", [&](Comparison& check) {
+        Arena mem(rt);
+        auto fixture_rng = rng;
+        const auto gu = small_q3(mem, fixture_rng, 2 * I, H, 0x1p-11f);
+        const auto sg = affine_q4(mem, fixture_rng, SI, H, 64, 0x1p-12f);
+        const auto su = affine_q4(mem, fixture_rng, SI, H, 64, 0x1p-12f);
+        const auto sw = affine_q4(mem, fixture_rng, 1, H, 64, 0x1p-12f);
+        const auto input = upload(mem, floats(fixture_rng, max_spec_m * H, 0.35f));
+        const auto count = mem.elements<std::uint32_t>(1);
+        const auto id = mem.elements<std::uint32_t>(1);
+        const auto mask = mem.elements<std::uint32_t>(1);
+        const auto slots = mem.elements<std::int32_t>(max_spec_m);
+        *mapped<std::uint32_t>(rt, count) = 1u;
+        *mapped<std::uint32_t>(rt, id) = 0u;
+
+        // Include one unwritten guard row and leave every unselected slot marked.
+        constexpr auto capacity = max_spec_m + 1u;
+        constexpr auto elements = capacity * (TopK + 1u) * I;
+        const auto reference = mem.elements<Half>(elements), native = mem.elements<Half>(elements);
+        const auto ref_weights = mem.elements(capacity), native_weights = mem.elements(capacity);
+        for (std::uint32_t rows = 2; rows <= max_spec_m; ++rows) {
+            const MoEParams params{rows, H, TopK, TopK, I, SI, 1u, moe_flag_interleaved_gate_up};
+            for (std::uint32_t active = 1; active <= rows; ++active) {
+                // Select from the last row backwards, exercising bit seven even at count one.
+                *mapped<std::uint32_t>(rt, mask) = ((1u << active) - 1u) << (rows - active);
+                for (std::uint32_t row = 0; row < rows; ++row)
+                    mapped<std::int32_t>(rt, slots)[row] = row < rows - active ? -1 : int((3u * row + 1u) % TopK);
+                for (auto b : {reference, native}) std::fill_n(mapped<Half>(rt, b), elements, Half(-123.0f));
+                for (auto b : {ref_weights, native_weights}) std::fill_n(mapped<float>(rt, b), capacity, -123.0f);
+                Batch batch(rt, "Native Q3 gate/up widths");
+                const auto run = [&](const PipelineInfo& pipe, BufferSlice y, BufferSlice weights) {
+                    launch(rt, pipe, params, {I / 16u, TopK * rows + 1u}, tg256, groups,
+                           {input, count, id, mask, slots, gu.buffer, sg.buffer, su.buffer, sw.buffer, y, weights});
+                };
+                run(pipes.get<moe_q3_gu_dedup>(), reference, ref_weights);
+                run(pipes.get<moe_q3_gu_native>(), native, native_weights);
+                (void)batch.finish();
+                check.require(std::memcmp(mapped<const Half>(rt, reference), mapped<const Half>(rt, native),
+                                          elements * sizeof(Half)) == 0, "native Q3 gate/up changed output bytes");
+                check.require(std::memcmp(mapped<const float>(rt, ref_weights), mapped<const float>(rt, native_weights),
+                                          capacity * sizeof(float)) == 0, "native Q3 shared gate changed");
+            }
+        }
+    });
+
     vr.test("Paired Q3 expert down projection preserves routed FP32 sums", [&](Comparison& check) {
         Arena mem(rt);
         auto fixture_rng = rng;
@@ -539,7 +584,9 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
         const auto paired = mem.elements(max_spec_m * SH);
         const auto unused_squares = mem.elements(max_spec_m * S, true);
         const std::array<BufferSlice, 6> packed{{{}, routed.buffer, {}, {}, shared.buffer, {}}};
-        for (const std::uint32_t rows : {4u, 6u, 8u}) {
+        constexpr auto sums_per_row = TopK * (I / 64u);
+        const auto sums = mem.elements((max_spec_m + 1u) * sums_per_row);
+        for (std::uint32_t rows = 2u; rows <= max_spec_m; ++rows) {
             for (const bool missing : {false, true}) {
                 std::vector<std::int32_t> ids(rows * TopK, -1);
                 std::vector<float> weights(rows * TopK);
@@ -578,16 +625,21 @@ void verify_part_d(Metal4Runtime& rt, const PipelineCache& pipes, VerifyRun& vr,
                 std::ranges::copy(initial, mapped<float>(rt, reference));
                 std::ranges::copy(initial, mapped<float>(rt, paired));
                 const MoEParams mp{rows, H, experts, TopK, I, SI, 1u, moe_flag_fuse_hc_inject};
+                auto* guard = mapped<float>(rt, sums) + rows * sums_per_row;
+                std::fill_n(guard, sums_per_row, -123.0f);
                 Batch batch(rt, "Paired Q3 expert parity");
                 moe_down_q3_v2(rt, pipes, mp, inter.buffer, top_ids, top_weights, shared_weights,
                                packed, reference, injection, unused_squares, false);
-                launch(rt, pipes.get<moe_q3_dr_paired>(), mp, {H / 16u + 1u, rows / 2u + 1u}, tg128, groups,
+                launch(rt, pipes.get<moe_q3_dr_sums>(), mp, {rows + 1u}, Grid{64}, groups, {inter.buffer, sums});
+                launch(rt, pipes.get<moe_q3_dr_paired>(), mp, {H / 16u + 1u, ceil_div(rows, 2u) + 1u}, tg128, groups,
                        {inter.buffer, count, experts_buf, masks_buf, slots_buf, top_weights, shared_weights,
-                        routed.buffer, shared.buffer, paired, injection}, false);
+                        routed.buffer, shared.buffer, paired, injection, sums}, false);
                 (void)batch.finish();
+                check.require(std::all_of(guard, guard + sums_per_row, [](float v) { return v == -123.0f; }),
+                              "Q3 input sums wrote past the last row");
                 check.require(std::memcmp(mapped<const float>(rt, reference), mapped<const float>(rt, paired),
                                           initial.size() * sizeof(float)) == 0,
-                              "paired expert injection changed the FP32 stream");
+                              "paired expert injection changed the FP32 stream or wrote past the last row");
             }
         }
     });

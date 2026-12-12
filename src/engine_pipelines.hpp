@@ -105,6 +105,7 @@ inline constexpr auto moe_q3_gu_v2 = "moe_q3_gate_up_swiglu_v2_kernel"sv;
 inline constexpr auto moe_q3_dr_v2 = "moe_q3_down_reduce_v2_kernel"sv;
 inline constexpr auto moe_q3_gu_native = "moe_q3_gate_up_native_kernel"sv;
 inline constexpr auto moe_q3_gu_dedup = "moe_q3_gate_up_dedup_kernel"sv;
+inline constexpr auto moe_q3_dr_sums = "moe_q3_down_sums_kernel"sv;
 inline constexpr auto moe_q3_dr_paired = "moe_q3_down_paired_kernel"sv;
 inline constexpr auto moe_q3_dr_dedup = "moe_q3_down_dedup_kernel"sv;
 inline constexpr auto q4_dequant_half = "q4_g64_dequant_to_half_kernel"sv;
@@ -171,7 +172,7 @@ inline constexpr std::array kernels{moe_router_proj_compact, df2_screen_rms, df2
     qsa_sparse_prefill_q4kv, qsa_sparse_flash_q4kv, qsa_sparse_flash_batch_q4kv, qsa_query_pair_q4kv,
     qsa_query_pair_wide_q4kv,
     qsa_verify_union, qsa_verify_sparse_fallback,
-    moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_native, moe_q3_gu_dedup, moe_q3_dr_dedup, moe_q3_dr_paired,
+    moe_q3_gu_v2, moe_q3_dr_v2, moe_q3_gu_native, moe_q3_gu_dedup, moe_q3_dr_dedup, moe_q3_dr_sums, moe_q3_dr_paired,
     q4_dequant_half, cast_f32_to_f16, moe_prefill_plan, moe_prefill_gather, moe_prefill_scatter,
     dn_prefill_conv_prep, dn_prefill_out_norm, qsa_sparse_prefill_q4kv_gqa,
     df2_rmsnorm, df2_lin_f16, df2_mlp_f16, df2_dynconv, df2_q_rope, df2_kv_rope,
