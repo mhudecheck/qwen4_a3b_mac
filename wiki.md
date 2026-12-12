@@ -1,16 +1,18 @@
 # Qwen4 A3B on M5 Pro
 
-Technical review for December 11, 2026. The production comparison used `36f0864` with the same production profile as `fe673c3` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
+Technical review for December 11, 2026. The production comparison used `36f0864` with the same production profile as `fe673c3` on a 24 GiB M5 Pro with macOS 26.6.2. The comparison baseline is `17758c6`. The latest [paired measurements](#december-11-paired-decode-trials) cover the selector and gate/up changes at `c18dada`. [Benchmark record](docs/BENCHMARKS.md) · [Release checks](docs/RELEASE_CHECKS.md)
 
 ## Release assessment
 
-**Pi keeps the production native engine and original Kitani weights.** The opt-in [single-block stop](#throughput-review-and-next-experiments) passed **32/36** with the original prompts. The default stayed at **31/36**. Both passed **9/12** held out. Two instrumented runs reached **178.93 and 176.11 wall tok/s** with identical replies. [Host time and memory comparison](#accounting-for-time-outside-the-gpu) · [BF16 conversion](#direct-bf16-weights-and-a-protected-precision-floor) · [Q2 kernels and causal drafting](#paired-q2-and-causal-drafting)
+**The updated native worker is live on Pi.** The [release at `c18dada`](docs/reference/release-c18dada.csv) passed **31/36**, including **9/12 held out**, with all 36 answers identical to production. It delivered **178.47 wall tok/s**, 191.41 GPU tok/s and 141.63 passing tok/s. All three fixed prompts passed after deployment. Across two [paired comparisons](#december-11-paired-decode-trials), greedy scoring, caching and the narrow expert path together increased throughput **0.69%**. The earlier DeltaNet peak remains faster than this standalone release. The new results support a modest improvement within a session.
+
+**Pi keeps the original Kitani weights.** The opt-in [single-block stop](#throughput-review-and-next-experiments) passed **32/36** with the original prompts. The default stayed at **31/36**. Both passed **9/12** held out. Two instrumented runs reached **178.93 and 176.11 wall tok/s** with identical replies. [Host time and memory comparison](#accounting-for-time-outside-the-gpu) · [BF16 conversion](#direct-bf16-weights-and-a-protected-precision-floor) · [Q2 kernels and causal drafting](#paired-q2-and-causal-drafting)
 
 The [restored worker at `36f0864`](docs/reference/precision-production.csv) ran at **145.75 wall tok/s**, **157.39 GPU tok/s** and **115.66 passing tok/s**. All 36 replies matched the release, with **31/36 passing and 9/12 held out**. The mixed and direct Q3/Q4 trials scored 24, 27 and 29 out of 36. The subsequent one-layer BF16 conversion scored 23. [Full review of the mixed precision work](#real-checkpoint-trials-and-release-decision) · [Same-weight speed comparison](#same-weight-speed-check)
 
 The [regular worker at `8f0e319`](docs/reference/draft-distill-control.csv) reached **180.59 wall tok/s**, **194.76 GPU tok/s** and **143.31 passing tok/s**. The [earlier strict run](docs/reference/strict-fe673c3.csv) reached 175.64 wall tok/s with the same profile. That run matched all 36 previous replies and passed **31/36**, including **9/12** held out. SQLite accounts for four of the five failures. Metal runs the main model and draft. The Neural Engine handles Engram and draft-context projections.
 
-The reference release at `17758c6` delivered **180.12 decode tok/s** and **142.94 passing tok/s** on 36 fresh coding tasks. It passed 31, including nine of the 12 held-out tasks. All replies matched the earlier **182.41 tok/s** DeltaNet run, which remains the highest recorded rate on this suite. The parallel mixer improved wall throughput by 1.70% in its paired comparison. The routed expert kernel added 0.99% in two further paired rounds. [Mixer comparison](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Expert comparison](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Per-task timings and reply hashes](docs/reference/experts-17758c6.csv)
+The reference release at `17758c6` delivered **180.12 decode tok/s** and **142.94 passing tok/s** on 36 fresh coding tasks. It passed 31, including nine of the 12 held-out tasks. All replies matched the earlier **182.41 tok/s** DeltaNet run, the earlier peak before the December 11 paired trials. The parallel mixer improved wall throughput by 1.70% in its paired comparison. The routed expert kernel added 0.99% in two further paired rounds. [Mixer comparison](docs/BENCHMARKS.md#parallel-hyperconnection-mixing) · [Expert comparison](docs/BENCHMARKS.md#parallel-q3-expert-activation-and-scatter) · [Per-task timings and reply hashes](docs/reference/experts-17758c6.csv)
 
 | Same 8,415 generated tokens | Earlier DeltaNet peak | Reference `17758c6` | Audit `9b6ad69` | Experts `717ed57` | Draft replay `aafb392`, first | Strict `fe673c3` | Regular draft `8f0e319` |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -24,13 +26,36 @@ The reference release at `17758c6` delivered **180.12 decode tok/s** and **142.9
 
 The reference run took 0.58 seconds longer than the earlier peak, with 1.19 extra seconds outside measured GPU work. That interval includes CPU execution and waiting. Comparing separate sessions cannot isolate the effect of scheduling or memory pressure. The paired comparisons alternate request order and keep weights, prompts and output settings fixed. [Earlier run](docs/BENCHMARKS.md#packing-deltanet-verifier-matrix-operands)
 
-**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 29.69 seconds sooner than the restored worker. GPU work alone exceeded that budget by 25.42 seconds. Reducing host overhead alone cannot close the gap.
+**300 tok/s remains open.** The same 8,415 tokens would need to finish decoding in 28.05 seconds, 19.10 seconds sooner than the latest release. GPU work alone exceeded that budget by 15.91 seconds. Reducing host overhead alone cannot close the gap.
 
 In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds across 1,973 verifier cycles. At that target cost, free drafting and rollback would still require at least 5.92 output tokens per cycle, up from 4.27. The 425 fully accepted eight-row cycles in that trace averaged 270.1 tok/s, 2.95 ms per cycle over budget. [Cost by verifier width](docs/BENCHMARKS.md#cost-of-fully-accepted-verifier-cycles)
 
 A second measure matters for coding. The reference suite spent 9.86 seconds generating 1,737 tokens in five failed answers. Even if those five answers had passed at the same length and speed, useful throughput would rise only to 180.12 tok/s. Getting 300 useful tokens per second at the current passing-token share would require about 378 raw tok/s. The stated decode target remains 300 raw tok/s.
 
 The earlier 578.77 tok/s result verified code already in the prompt. It measures an editing workload where most text can be copied. [Prompt copy](docs/BENCHMARKS.md#verifying-code-copied-from-the-prompt)
+
+## December 11 paired decode trials
+
+Each comparison used one native Metal worker with the same Kitani weights and DFlash2 screen. Every task ran twice with a fresh prefill, the same seed and the original prompt. Order alternated control first, then candidate first on the next task. Timing covers decode only. The [tables and method](docs/BENCHMARKS.md#paired-decode-trials) include all 36 tasks per arm. Tiny differences between sessions remain hard to interpret.
+
+| Same 8,415 tokens | Wall tok/s | Target GPU s | Selection s | Outside GPU s |
+|---|---:|---:|---:|---:|
+| [Control](docs/reference/exact-control.csv) | 177.64 | 39.724 | 0.422 | 2.880 |
+| [New selector and expert path](docs/reference/exact-trial.csv) | 179.31 | 39.526 | 0.272 | 2.649 |
+| [Reverse order, control](docs/reference/reverse-control.csv) | 179.72 | 39.070 | 0.651 | 3.050 |
+| [Reverse order, new path](docs/reference/reverse-trial.csv) | 180.51 | 38.987 | 0.453 | 2.923 |
+
+Each run took 1,973 verifier cycles and accepted 6,477 of 8,187 proposals. Both rounds reduced selector and target time. Pooling the measurements by task gives 178.67 → 179.91 wall tok/s. The 95% task bootstrap interval spans +0.33% to +1.11%. The reverse round alone includes zero. Each comparison has the same answers and acceptance decisions, so none of this gain comes from less output or a better draft. The standalone release omits phase instrumentation and the comparison worker's second codebook cache.
+
+**Rollback queueing.** The verifier tail decides both acceptance and the next anchor. A correct draft cannot use that anchor before the tail finishes. [The experiment](https://github.com/mhudecheck/qwen4_a3b_mac/commit/0d023e4) queues the next greedy draft behind a partial rollback before the CPU waits. It uses only committed context rows. The engine waits for both submissions before returning and invalidates cached draft output on restore or a mismatched anchor, position, width or shortlist. A real-weight regression exercised rejection, restore, shorter budgets, width changes and reset.
+
+All 780 queued drafts were reused. Both arms matched every production reply and passed 31/36 including 9/12 held out. Decode time fell by 138.50 ms while GPU time grew by 15.42 ms. The 0.30% wall-rate increase was inconclusive across tasks, so the change stays experimental.
+
+**Expert gate and up projections.** The native verifier can exclude paths for six to eight rows when its width is at most five. The narrower kernel matched every byte on 84 recorded plans and 24 synthetic fixtures. All 48 eligible recorded cases improved in an interleaved GPU test. Median paired reductions at widths two through five were 4.95%, 4.58%, 4.31% and 3.94%. The original path still handles wider batches. Unrolling only the two-row expert case had little effect on the full mix.
+
+**Draft scoring.** The new greedy loop stops scoring once cumulative confidence excludes a row. Sampling still evaluates every row to preserve random draws. A four-way cache holds the same number of codebook rows with 80 KiB more metadata. On 3,574 recorded windows the cut skipped 9,811 of 24,963 rows. Combined mapped row reads fell from 30,374 to 24,697, with all 92,759 comparisons matching across confidence boundaries. A warm CPU replay took 2.39 instead of 3.40 µs per window. These figures measure row accesses and CPU time. They provide no page-fault count.
+
+**Hyperconnection mixing.** [The matrix experiment](https://github.com/mhudecheck/qwen4_a3b_mac/commit/ee638e1) uses a 512-thread down projection at widths six to eight. Four synthetic trials measured the complete mixer with injection at 28.10 → 26.19, 34.00 → 27.03 and 35.86 → 27.53 µs, respectively. The maximum observed absolute difference was 1.2 × 10⁻⁷. The [full run](docs/reference/hc-matrix.csv) changed 31 replies and dropped to 29/36 at 177.31 wall tok/s. Two previously failing tasks passed and four previously passing tasks failed. The release keeps its original summation order.
 
 ## Throughput review and next experiments
 
@@ -87,6 +112,8 @@ The old mixed map used Q2 at 20, 23 and 27–37. That last interval covers 11 co
 [The planner and BF16 packer](https://github.com/mhudecheck/qwen4_a3b_mac/blob/2af6f8e6fb4521742ba7e85f08336e1db4516805/tools/precision/policy.py) now default to at least Q3 and reject Q2 on layers 20–39. Earlier Q2 selections require the exact set of layers and joint verification evidence. This check validates a supplied report. It does not generate the evidence. The archived unconstrained mode is for reproduction. No new Q2 assignment qualified, and none of the new targets justified refitting the production draft.
 
 ### Paired Q2 and causal drafting
+
+**Q2 gate/up follow-up.** The [interleaved verifier kernel](https://github.com/mhudecheck/qwen4_a3b_mac/commit/6c32d19) expands two-bit codes using FP16 mantissas, then applies the original FP32 scale and bias and retains the dot-product order. It matched the existing output byte for byte on [35 synthetic routing patterns](docs/reference/q2-gate-patterns.csv). Median time fell 22.32%. An [independent native sweep](docs/reference/q2-gate-down.csv) measured 179.91 → 139.52 µs for gate/up at eight rows with 36 distinct experts. Paired down took 66.20 µs. All 104 checks passed on each of four seeds. These timings justify a faster experimental kernel. They give no evidence that the Q2 checkpoint meets the 31/36 quality floor, so Pi keeps Q3.
 
 [Paired Q2 down projection](https://github.com/mhudecheck/qwen4_a3b_mac/commit/1188e28) reuses the input sums and reads weights across two verifier rows. At width eight, the median GPU time fell from **145.76 to 66.51 µs** including input sums, versus 79.40 µs for paired Q3. It was faster at each tested width from two through eight. The [seven measurements](docs/reference/q2-paired.csv) used four experts shared per row pair, 36 unique experts at width eight, three warmups and nine interleaved batches of 16 iterations. Run `QWEN4_Q2_PAIR_BENCH=1 build/qwen4_m5 verify --seed 0` on the experimental branch. Gate/up, FWHT and the rest of the model are excluded. The paired path uses the same FP32 shared-weight correction as single-token decode. The old path rounded those shared weights to FP16. All four seeds passed 104/104 numerical checks. There is no demonstrated full-model Q2 speedup.
 

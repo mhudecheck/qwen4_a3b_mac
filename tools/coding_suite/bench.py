@@ -6,9 +6,11 @@ import hashlib
 import http.client
 import json
 import math
+import random
 import re
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from catalog import TASKS
@@ -77,11 +79,26 @@ def timing(lines, usage, finish="stop"):
     return stats
 
 
-def capture(port, log, out, code_only=False):
+def paired_order(paired, reverse=False):
+    tasks = list(enumerate(TASKS.values()))
+    if reverse:
+        tasks.reverse()
+    for n, (i, task) in enumerate(tasks):
+        # Control then candidate on odd-numbered tasks. Reverse the next pair.
+        for arm in ((n % 2, 1 - n % 2) if paired else (0,)):
+            yield i, task, arm
+
+
+def capture(port, log, out, code_only=False, *, paired_stat=None, candidate_out=None, reverse=False):
+    if bool(paired_stat) != bool(candidate_out):
+        raise ValueError("Paired capture requires a worker statistic and both output paths")
     if not CHECK_JS.is_file() or sys.version_info < (3, 11):
         raise SystemExit("Run make test-coding-suite with Python 3.11 or newer first.")
-    with log.open("rb") as stream, out.open("x", encoding="utf-8", newline="") as output:
-        for i, task in enumerate(TASKS.values()):
+    with log.open("rb") as stream, ExitStack() as stack:
+        files = [stack.enter_context(path.open("x", encoding="utf-8", newline=""))
+                 for path in (out, candidate_out) if path is not None]
+        writers = {}
+        for i, task, arm in paired_order(paired_stat, reverse):
             stream.seek(0, 2)
             response = complete(port, task, 836400 + i, code_only)
             # The adapter writes its timing line immediately after sending the JSON.
@@ -115,12 +132,19 @@ def capture(port, log, out, code_only=False):
             if "timed_cycles" in stats:
                 for field in TRACE_FIELDS:
                     row[field] = stats[field]
-            if i == 0:
-                writer = csv.DictWriter(output, fieldnames=row, lineterminator="\n")
-                writer.writeheader()
-            writer.writerow(row)
-            output.flush()
-            print(f"{i + 1}/{len(TASKS)} {task['id']} passed={row['passed']}", flush=True)
+            if paired_stat:
+                if stats.get(paired_stat) != str(arm):
+                    raise ValueError(f"Missing or out-of-order {paired_stat} in native timing")
+                if paired_stat == "chain_enabled":
+                    for field in ("chained", "reused"):
+                        row[field] = stats[field]
+            if arm not in writers:
+                writers[arm] = csv.DictWriter(files[arm], fieldnames=row, lineterminator="\n")
+                writers[arm].writeheader()
+            writers[arm].writerow(row)
+            files[arm].flush()
+            label = (" candidate" if arm else " control") if paired_stat else ""
+            print(f"{i + 1}/{len(TASKS)} {task['id']}{label} passed={row['passed']}", flush=True)
 
 
 def load(path):
@@ -186,6 +210,32 @@ def compare(rows, reference):
     print(f"All {len(rows)} replies, lengths, finish reasons and verdicts match.")
 
 
+def paired_change(control, trial, repeats=()):
+    """Estimate throughput change on identical output by resampling whole task pairs."""
+    rounds = [(control, trial), *repeats]
+    for a, b in rounds:
+        if a is not control:
+            compare(a, control)
+        compare(b, control)
+        for rows in (a, b):
+            for row in rows.values():
+                t = float(row["release_ms"])
+                if not math.isfinite(t) or t <= 0:
+                    raise ValueError("Paired measurements need positive finite timings")
+    # Cluster repeated observations by task ID even if the catalog was reversed.
+    pairs = [(sum(float(a[k]["release_ms"]) for a, _ in rounds),
+              sum(float(b[k]["release_ms"]) for _, b in rounds)) for k in control]
+
+    def effect(sample):
+        return 100 * (sum(a for a, _ in sample) / sum(b for _, b in sample) - 1)
+
+    rng = random.Random(20261211)
+    estimates = sorted(effect(rng.choices(pairs, k=len(pairs))) for _ in range(10_000))
+    wins = sum(a > b for a, b in pairs)
+    print(f"Paired throughput {effect(pairs):+.3f}%, task bootstrap 95% interval "
+          f"[{estimates[250]:+.3f}%, {estimates[9750]:+.3f}%], {wins}/{len(pairs)} faster")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     mode = p.add_mutually_exclusive_group(required=True)
@@ -195,18 +245,39 @@ def main():
     p.add_argument("--out", type=Path, help="New CSV to create in live mode")
     p.add_argument("--compare", type=Path, help="Require parity with this release CSV")
     p.add_argument("--code-only", action="store_true", help="Run the separate single-block system-prompt variant")
+    p.add_argument("--paired-stat", choices=("chain_enabled", "pair_trial"),
+                   help="Require alternating control and trial requests on a diagnostic worker")
+    p.add_argument("--candidate-out", type=Path, help="Second output in paired capture mode")
+    p.add_argument("--paired-csv", type=Path, help="Compare an offline candidate to --csv as paired trials")
+    p.add_argument("--reverse-order", action="store_true",
+                   help="Run task pairs in reverse catalog order while retaining per-task seeds")
+    p.add_argument("--repeat-pair", type=Path, nargs=2, action="append", default=[],
+                   metavar=("CONTROL", "TRIAL"), help="Pool another paired round by task ID")
     args = p.parse_args()
+    if args.repeat_pair and not args.paired_csv:
+        p.error("--repeat-pair requires --paired-csv")
+    if args.reverse_order and not args.paired_stat:
+        p.error("--reverse-order requires --paired-stat")
+    if bool(args.paired_stat) != bool(args.candidate_out) or (args.paired_stat and not args.server_log):
+        p.error("--paired-stat and --candidate-out require live capture together")
+    if args.paired_csv and not args.csv:
+        p.error("--paired-csv requires --csv")
     if args.code_only and not args.server_log:
         p.error("--code-only requires a live benchmark")
     if bool(args.server_log) != bool(args.out):
         p.error("--server-log and --out must be used together")
     reference = load(args.compare) if args.compare else None
     if args.server_log:
-        capture(args.port, args.server_log, args.out, args.code_only)
+        capture(args.port, args.server_log, args.out, args.code_only,
+                paired_stat=args.paired_stat, candidate_out=args.candidate_out, reverse=args.reverse_order)
     rows = load(args.csv or args.out)
     report(rows)
     if reference is not None:
         compare(rows, reference)
+    if args.candidate_out or args.paired_csv:
+        candidate = load(args.candidate_out or args.paired_csv)
+        report(candidate)
+        paired_change(rows, candidate, [(load(a), load(b)) for a, b in args.repeat_pair])
 
 
 if __name__ == "__main__":

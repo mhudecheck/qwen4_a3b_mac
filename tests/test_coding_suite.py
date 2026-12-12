@@ -90,6 +90,64 @@ class CodingSuiteTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     bench.load(out)
 
+    def test_paired_capture_order_and_seeds(self):
+        first = list(bench.paired_order(True))
+        repeat = list(bench.paired_order(True, reverse=True))
+        self.assertEqual(len(first), 72)
+        self.assertEqual([arm for _, _, arm in first], [0, 1, 1, 0] * 18)
+        tasks = list(bench.TASKS.values())
+        for (i, task, arm), (j, other, other_arm) in zip(first, reversed(repeat)):
+            self.assertEqual((i, task, arm), (j, other, other_arm))
+            self.assertIs(tasks[i], task)
+
+    def test_paired_capture_rejects_missing_or_wrong_arm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "server.log"
+            log.touch()
+
+            def complete(port, task, seed, code_only):
+                with log.open("a") as f:
+                    f.write("[serve_openai] prompt=11 gen=2 STATS decoded=2 wall_ms=25 decode_gpu_tps=100 pair_trial=1\n")
+                return {"choices": [{"finish_reason": "stop", "message": {"content": "x"}}],
+                        "usage": {"prompt_tokens": 11, "completion_tokens": 2}}
+
+            with (patch.object(bench, "complete", complete), patch.object(bench, "check", return_value=True),
+                  patch.object(bench, "CHECK_JS", log), patch.object(sys, "version_info", (3, 11))):
+                for stat in ("pair_trial", "chain_enabled"):
+                    with self.assertRaisesRegex(ValueError, "out-of-order"):
+                        bench.capture(8080, log, root / (stat + "-a"), paired_stat=stat,
+                                      candidate_out=root / (stat + "-b"))
+
+    def test_recorded_pair_parity(self):
+        reference = bench.load(ROOT / "docs/reference/precision-production.csv")
+        for run in ("chain", "exact", "reverse"):
+            control, candidate = (bench.load(ROOT / f"docs/reference/{run}-{arm}.csv")
+                                  for arm in ("control", "trial"))
+            with patch("builtins.print"):
+                bench.compare(control, reference)
+                bench.paired_change(control, candidate)
+            if run != "chain":
+                for rows in (control, candidate):
+                    data = host_profile.aggregate(rows)
+                    self.assertEqual((data["cycles"], data["accepted"], data["proposed"]), (1973, 6477, 8187))
+            else:
+                self.assertEqual(sum(int(row["reused"]) for row in candidate.values()), 780)
+                self.assertTrue(all(r["reused"] == r["chained"] for r in candidate.values()))
+
+    def test_repeated_pairs_are_joined_by_task_id(self):
+        same = dict(reply_sha256="x", decoded_tokens="10", finish="stop", passed="1")
+        a = {"x": dict(same, release_ms="10"), "y": dict(same, release_ms="100")}
+        b = {"x": dict(same, release_ms="11"), "y": dict(same, release_ms="99")}
+        c = dict(reversed(list(a.items())))
+        d = {"y": dict(same, release_ms="101"), "x": dict(same, release_ms="9")}
+        with patch("builtins.print") as output:
+            bench.paired_change(a, b, [(c, d)])
+            self.assertIn("0/2 faster", output.call_args.args[0])
+        with patch.dict(d["x"], release_ms="nan"), patch("builtins.print"):
+            with self.assertRaises(ValueError):
+                bench.paired_change(a, b, [(c, d)])
+
     def test_code_only_is_a_separate_prompt_variant(self):
         task = next(iter(bench.TASKS.values()))
         original = [{"role": "user", "content": task["prompt"]}]

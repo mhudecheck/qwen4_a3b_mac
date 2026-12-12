@@ -41,6 +41,13 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | [Direct Q3 with three Q4 layers](docs/reference/precision-direct.csv) | 160.47 | 117.61 | 162.75 | 29/36 |
 | [Mixed with grouped Q2 prefill](docs/reference/precision-grouped.csv) | 138.86 | 81.55 | 133.19 | 27/36 |
 | [Restored Kitani at `36f0864`](docs/reference/precision-production.csv) | 145.75 | 115.66 | 149.82 | 31/36 |
+| [Selector and narrow Q3, first control](docs/reference/exact-control.csv) | 177.64 | 140.97 | 171.25 | 31/36 |
+| [Selector and narrow Q3, first trial](docs/reference/exact-trial.csv) | 179.31 | 142.30 | 173.71 | 31/36 |
+| [Reverse order, control](docs/reference/reverse-control.csv) | 179.72 | 142.62 | 174.65 | 31/36 |
+| [Reverse order, trial](docs/reference/reverse-trial.csv) | 180.51 | 143.25 | 175.01 | 31/36 |
+| [Native release at `c18dada`](docs/reference/release-c18dada.csv) | 178.47 | 141.63 | 174.90 | 31/36 |
+
+The [two paired rounds](docs/BENCHMARKS.md#paired-decode-trials) averaged 178.67 → 179.91 wall tok/s **(+0.69%)**. Both preserved all 36 replies. Greedy draft scoring now stops at the confidence cutoff, codebook rows use four-way caching, and the Q3 expert gate/up kernel specializes for two to five verifier rows. Rollback queueing and matrix mixing stay experimental.
 
 The [host timing runs](wiki.md#accounting-for-time-outside-the-gpu) measured 178.93 and 176.11 wall tok/s with all 36 production replies unchanged. An optional `"stop_after_code_block": true` request passed **32/36** including **9/12** held out with the original prompts. This separate response policy stops at the first complete closing fence. It has no directly comparable native decode rate. [Trials and instructions](tools/coding_suite/README.md#single-block-experiments)
 

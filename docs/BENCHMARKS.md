@@ -1807,3 +1807,54 @@ The [full review](../wiki.md#throughput-review-and-next-experiments) describes t
 The [one-block stop](reference/fence-stop.csv) passed 32/36 and 9/12 held out with 7,454 reported completion tokens. This opt-in policy can cancel generation before a native timing record is available. Its 56.75 seconds measure client time and include prefill. [Reproduction steps and timing definitions](../tools/coding_suite/README.md#measuring-host-time)
 
 The separate [Q2 kernel timings](reference/q2-paired.csv) cover the down projection at widths 2–8 with no FWHT. They exclude gate/up, attention, drafting and rollback. The deployed profile uses Q3 experts. [Measurement procedure and selector comparison](../wiki.md#paired-q2-and-causal-drafting)
+
+## Paired decode trials
+
+December 11, 2026 · M5 Pro · native Metal 4 + Core ML projections · original Kitani hybrid Q3e, K=7, cutoff 0.45, consistent verification, 262,144 context capacity. Each arm uses all 36 original tasks at temperature zero. Each task has a fresh prefill, its original seed and a 768-token cap. The clocks measure decode, excluding prompt work, network and grading.
+
+| Worker and arm | Pass | Held out | Output | Wall s | GPU s | Outside GPU s | Wall tok/s | Passing tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Rollback control](reference/chain-control.csv) | 31 | 9 | 8,415 | 45.969 | 43.326 | 2.643 | 183.06 | 145.27 |
+| [Queue next draft](reference/chain-trial.csv) | 31 | 9 | 8,415 | 45.830 | 43.341 | 2.489 | 183.61 | 145.71 |
+| [Instrumented control](reference/exact-control.csv) | 31 | 9 | 8,415 | 47.371 | 44.491 | 2.880 | 177.64 | 140.97 |
+| [Selector + narrow Q3](reference/exact-trial.csv) | 31 | 9 | 8,415 | 46.930 | 44.281 | 2.649 | 179.31 | 142.30 |
+| [Reverse control](reference/reverse-control.csv) | 31 | 9 | 8,415 | 46.823 | 43.773 | 3.050 | 179.72 | 142.62 |
+| [Reverse selector + Q3](reference/reverse-trial.csv) | 31 | 9 | 8,415 | 46.617 | 43.694 | 2.923 | 180.51 | 143.25 |
+
+The [standalone release at `c18dada`](reference/release-c18dada.csv) scored 31/36 and 9/12 held out. All replies matched. Its 47.152 wall seconds included 43.964 GPU seconds and 3.188 seconds outside measured GPU work. The worker delivered 178.47 wall tok/s and 141.63 passing tok/s. This is a separate session with the regular executable.
+
+Each pair used the same worker process. Requests ran control then candidate for the first task, candidate then control for the next, alternating throughout the suite. The adapter reports the actual arm. Capture rejects an unexpected order, a reused prefill or more than one timing record. The comparisons require all answer digests, lengths, finish reasons and executable verdicts to match. Wall-rate change is control time divided by candidate time minus one. The interval uses 10,000 bootstrap resamples of whole task pairs with replacement and seed 20261211. It describes variation across this suite. It cannot bound differences between hardware sessions.
+
+- [Rollback chain](https://github.com/mhudecheck/qwen4_a3b_mac/commit/0d023e4) improved wall rate by 0.302% across 20 faster tasks. The 95% interval spans −0.335% to +0.907%. All 780 queued drafts were consumed. This experiment charges the draft to the step that queued it. The queue is drained before returning to the caller.
+- [Paired selector and Q3 worker](https://github.com/mhudecheck/qwen4_a3b_mac/commit/387f2ee) improved wall rate by 0.940% across 26 faster tasks. The interval spans +0.367% to +1.559%. Both arms ran 1,973 cycles and accepted 6,477 of 8,187 proposals. The control retained the old greedy loop and direct-mapped cache. The candidate used the confidence cut, four-way cache and narrower gate/up path. Each arm had its own cache. The target took 39.724 → 39.526 GPU seconds, and selection took 422.0 → 271.9 ms. This comparison estimates the **combined** effect.
+
+The reverse-order comparison gained 0.442% with 21 faster tasks. Its interval spans −0.389% to +1.243%. Selection took 650.8 → 453.1 ms and the target took 39.070 → 38.987 GPU seconds. Summing both rounds by task ID before resampling yields 178.67 → 179.91 wall tok/s, **+0.692%**, with 29 faster tasks and an interval of +0.326% to +1.111%. GPU and host time both fell. The two changes leave proposal counts and arithmetic unchanged.
+
+The [gate/up measurements](reference/q3-narrow-kernels.csv) compare 84 recorded and 24 synthetic routing cases. The narrow dispatch applies at widths two through five. Six warmups preceded 25 interleaved commands per arm. All cases matched byte for byte. The median paired GPU-time reduction across the 48 eligible recorded cases was 4.47%. Absolute times include the first fixtures during the clock ramp.
+
+### Matrix mixer counterexample
+
+The [matrix mixer](https://github.com/mhudecheck/qwen4_a3b_mac/commit/ee638e1) changes FP32 reduction order. The [microbenchmark](reference/hc-matrix-kernels.csv) times the entire mixer with three warmups and 11 rotated batches of 32 calls per variant over four trials. With injection enabled at width eight, using both matrix projections cut the median from 35.86 to 27.53 µs. Down alone took 30.02 µs and up alone 33.60 µs. Run `make bench-hc-matrix` in the experimental worktree.
+
+The [standalone suite](reference/hc-matrix.csv) with `QWEN4_HC_MATRIX=1` scored 29/36, including 9/12 held out, at 177.31 wall tok/s and 137.29 passing tok/s. It generated 8,291 tokens in 46.76 seconds and changed 31 replies. It fixed `exact_steps` and `exact_tags`, but lost `merge_streams`, `depth_totals`, `previous_revision` and `price_drops`. Different output prevents a paired speed claim. This kernel stays off the release path.
+
+### Repeating the comparison
+
+Build the rollback branch with `make` and set `QWEN4_CHAIN_COMPARE=1` for its worker. For the selector comparison, use the dedicated `perf/paired-decode` branch and `make build/qwen4_host_timing`. Run each adapter from its own checkout for matching shaders. Start with an idle worker and no requests before capture. Use the benchmark driver on main. The reverse round starts a fresh worker, reverses the task order and keeps each task's seed. Replace `pair_trial` with `chain_enabled` for the rollback comparison.
+
+```sh
+python3 -B tools/coding_suite/bench.py --server-log "$LOG" --out control.csv \
+    --candidate-out trial.csv --paired-stat pair_trial --compare docs/reference/precision-production.csv
+python3 -B tools/coding_suite/bench.py --server-log "$NEW_LOG" --out reverse-control.csv \
+    --candidate-out reverse-trial.csv --paired-stat pair_trial --reverse-order
+python3 -B tools/coding_suite/bench.py --csv docs/reference/exact-control.csv \
+    --paired-csv docs/reference/exact-trial.csv \
+    --repeat-pair docs/reference/reverse-control.csv docs/reference/reverse-trial.csv
+python3 -B tools/coding_suite/host_profile.py docs/reference/exact-{control,trial}.csv
+```
+
+### Q2 gate and up projections on the experimental branch
+
+[The specialized interleaved Q2 verifier](https://github.com/mhudecheck/qwen4_a3b_mac/commit/6c32d19) keeps layout, routing and FP32 reduction order. The [five routing patterns](reference/q2-gate-patterns.csv) shift an eight-expert set by 0, 1, 2, 4 or 8 per row. Three warmups and nine shuffled measurements of eight dispatches per configuration covered all widths 2–8. All 35 cases were byte-exact and faster, with a median paired GPU reduction of 22.32%.
+
+Run `QWEN4_Q2_PAIR_BENCH=1 build/qwen4_m5 verify --seed 0` on `perf/sota-integration` for the [independent Metal 4 comparison](reference/q2-gate-down.csv) on the paired down fixture. At M=8 gate/up fell from 179.91 to 139.52 µs. Q2 down took 66.20 µs with input sums, compared with 144.68 µs for the unpaired path and 79.45 µs for paired Q3 down. These are separate kernel timings. Q3 gate/up, FWHT, dense layers, the draft and host costs are outside this comparison. The Q2 target remains unqualified.
