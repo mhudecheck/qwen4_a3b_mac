@@ -65,6 +65,20 @@ check-headers:
 	        -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c++ -; \
 	done
 
+.PHONY: test-fwht-q2
+test-fwht-q2: build/test-fwht-q2
+	./build/test-fwht-q2
+
+build/test-fwht-q2: tests/fwht_and_q2_contract.cpp build/cpu_ref.cpp.o $(HEADERS) Makefile | build
+	$(CXX) -Iinclude $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< build/cpu_ref.cpp.o $(LDLIBS)
+
+.PHONY: test-suffix-lookup
+test-suffix-lookup: build/test-suffix-lookup
+	./build/test-suffix-lookup
+
+build/test-suffix-lookup: tests/suffix_lookup.cpp src/suffix_lookup.hpp Makefile | build
+	$(CXX) -Iinclude -Isrc $(CPPFLAGS) $(COMPILE_FLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+
 .PHONY: test-q3-clipping
 test-q3-clipping: build/test-q3-clipping
 	./build/test-q3-clipping
@@ -139,6 +153,6 @@ bench: $(TARGET)
 	./$(TARGET) bench
 
 clean:
-	rm -f $(TARGET) build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f $(TARGET) build/qwen4_draft_collect $(COLLECTOR_OBJECTS) $(COLLECTOR_OBJECTS:.o=.d) build/test-fwht-q2 build/test-suffix-lookup build/test-q3-clipping build/test-metal-compile build/test-context-parking build/test-ane-draft-resume build/coding-check-js build/test-think-loop-guard build/test-ane-ple build/test-ane-draft-context build/test-packer-destination build/test-bounds build/test-mtp-parity build/pack_mlx_qwen4 build/pack_mtp_qwen4 build/pack_dflash2_qwen4 $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include $(OBJECTS:.o=.d) $(COLLECTOR_OBJECTS:.o=.d)

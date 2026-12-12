@@ -135,11 +135,21 @@ kernel void helpers(device float* out [[buffer(0)]], uint i [[thread_position_in
         if (output[32 + i] != i || output[34 + i] != i || output[36 + i] != 0.5f ||
             output[38 + i] != i || !std::isnan(output[40 + i]))
             throw std::runtime_error("sigmoid edge cases changed");
+
+    // Compile the production MoE source, including both dedup specializations,
+    // without allocating model weights or dispatching inference.
+    TestSources moe;
+    fs::create_symlink(fs::absolute("shaders/moe_kernels.metal"), moe.dir / "moe.metal");
+    opts.source_dir = moe.dir;
+    opts.project_include_dir = "include";
+    rt.compile_shaders(std::array{"moe_q2_gate_up_dedup_kernel"sv, "moe_q2_down_dedup_kernel"sv,
+                                  "moe_q4_gate_up_dedup_kernel"sv, "moe_q4_down_dedup_kernel"sv,
+                                  "moe_q3_down_paired_kernel"sv, "moe_fwht512_inter_kernel"sv}, opts);
 }
 } // namespace
 
 int main() {
     try { check(); }
     catch (const std::exception& ex) { std::cerr << ex.what() << '\n'; return 1; }
-    std::cout << "PASS Metal compilation errors, deterministic handles, recovery, selective math, Q4 decode and sigmoid\n";
+    std::cout << "PASS Metal compilation errors, deterministic handles, recovery, selective math, Q4 decode, sigmoid and MoE pipelines\n";
 }

@@ -89,11 +89,13 @@ struct alignas(16) QSAIndexerParams {
 //   bit 1: interleaved [E, I, 2, H] gate/up rows (P2.2)
 //   bit 2: fuse router top-8 prologue into gate_up (P2.5)
 //   bit 3: accumulate stream_sq[4] in MoE down+inject epilogue (P2.1)
+//   bit 4: routed down projections use normalized FWHT-512 intermediates
 enum MoEFlags : u32 {
     moe_flag_fuse_hc_inject = 1u << 0,
     moe_flag_interleaved_gate_up = 1u << 1,
     moe_flag_fuse_router_topk = 1u << 2,
     moe_flag_accum_stream_sq = 1u << 3,
+    moe_flag_fwht_down = 1u << 4,
 };
 struct alignas(16) MoEParams {
     u32 rows, hidden_size, num_experts, top_k;

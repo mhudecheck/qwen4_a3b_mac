@@ -41,6 +41,11 @@ struct MoeWeights {
     WeightSlice gate_up, down;
     std::array<BufferSlice, 6> fused;
     bool q4 = false, q3 = false, q2 = false, split_shared = false;
+    bool fwht_moe_down = false;
+
+    // All three v2 pairs have the same multi-row ABI, including a Q4_G64 shared slot.
+    auto gate_up_v2() const { return q2 ? moe_gate_up_q2_v2 : q3 ? moe_gate_up_q3_v2 : moe_gate_up_q4_v2; }
+    auto down_v2() const { return q2 ? moe_down_q2_v2 : q3 ? moe_down_q3_v2 : moe_down_q4_v2; }
 };
 
 struct LayerCache {
@@ -93,7 +98,7 @@ struct ModelCache {
     template<class Lookup, class HostHcUp = std::nullptr_t>
     void resolve(Arena& weights, Lookup lookup, const std::byte* mapped_embed,
                  const engram::EngramStreamer* streamer, std::uint64_t seed,
-                 HostHcUp host_hc_up = nullptr) {
+                 HostHcUp host_hc_up = nullptr, bool fwht_moe_down = false) {
         auto& rt = weights.rt;
         pipes.resolve(rt);
         embed = lookup(hf_keys::embed_tokens, "");
@@ -165,13 +170,17 @@ struct ModelCache {
             m.fused = {m.gate_up.slice, m.down.slice, m.shared_gate.slice, m.shared_up.slice, m.shared_down.slice, m.shared_coeff.slice};
             m.q4 = m.gate_up.type == DType::Q4_G128 && m.down.type == DType::Q4_G128;
             m.q3 = m.gate_up.type == DType::Q3_G64 && m.down.type == DType::Q3_G64;
+            m.q2 = m.gate_up.type == DType::Q2_G64 && m.down.type == DType::Q2_G64;
+            m.fwht_moe_down = fwht_moe_down;
             const bool shared_q4 = m.shared_gate.type == DType::Q4_G64 && m.shared_up.type == DType::Q4_G64 &&
                                    m.shared_down.type == DType::Q4_G64 && m.shared_coeff.type == DType::Q4_G64;
             const bool shared_fp16 = m.shared_gate.type == DType::FP16 && m.shared_up.type == DType::FP16 &&
                                      m.shared_down.type == DType::FP16 && m.shared_coeff.type == DType::FP16;
             const bool fused_q3_hybrid = m.q3 && shared_q4;
-            m.split_shared = (m.q4 || fused_q3_hybrid) ? !shared_q4 : !shared_fp16;
-            is_all_q4 = is_all_q4 && (m.q4 || fused_q3_hybrid) && !m.split_shared;
+            const bool fused_q2_hybrid = m.q2 && shared_q4;
+            m.split_shared = (m.q4 || m.q2 || m.q3) ? !shared_q4 : !shared_fp16;
+            // all_q4 denotes fused-path eligibility, not uniform routed precision.
+            is_all_q4 = is_all_q4 && (m.q4 || fused_q3_hybrid || fused_q2_hybrid) && !m.split_shared;
             all_routed_q3 = all_routed_q3 && m.q3;
             if (l + 1 == ple_layer_ids[0]) {
                 ple = {lin("ple.key_proj.weight"), lin("ple.value_proj.weight"), get("ple.norm_key.weight"),
@@ -217,7 +226,8 @@ struct MtpCache {
 
     template<class Lookup, class HostHcUp = std::nullptr_t>
     void resolve(Arena& weights, const PipelineCache& pipes, Lookup lookup,
-                 bool norm_topk_flag, bool interleaved_flag, HostHcUp host_hc_up = nullptr) {
+                 bool norm_topk_flag, bool interleaved_flag, HostHcUp host_hc_up = nullptr,
+                 bool fwht_moe_down = false) {
         auto& rt = weights.rt;
         pre_fc_norm_embedding = lookup("", "mtp.pre_fc_norm_embedding.weight");
         pre_fc_norm_hidden = lookup("", "mtp.pre_fc_norm_hidden.weight");
@@ -253,6 +263,7 @@ struct MtpCache {
         moe.q4 = moe.gate_up.type == DType::Q4_G128 && moe.down.type == DType::Q4_G128;
         moe.q3 = moe.gate_up.type == DType::Q3_G64 && moe.down.type == DType::Q3_G64;
         moe.q2 = moe.gate_up.type == DType::Q2_G64 && moe.down.type == DType::Q2_G64;
+        moe.fwht_moe_down = fwht_moe_down;
         moe.split_shared = moe.shared_gate.type != DType::Q4_G64 || moe.shared_up.type != DType::Q4_G64 ||
                            moe.shared_down.type != DType::Q4_G64 || moe.shared_coeff.type != DType::Q4_G64;
         const bool all_q4_mtp = fc_embedding.type == DType::Q4_G64 && fc_hidden.type == DType::Q4_G64 &&

@@ -1,4 +1,5 @@
 #include "spec_verify.hpp"
+#include "fused_layers.hpp"
 
 namespace qwen4::engine_detail {
 // Batched target verification for two to eight rows using reusable Metal commands.
@@ -165,13 +166,16 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
     // Each native SIMD owns two adjacent columns of interleaved gate/up weights.
     static_assert(max_spec_m == 8u);
     const bool native = w.q3 && interleaved_gate_up && M >= 2u && M <= max_spec_m;
-    const auto& gu_pipe = native ? pipes.get<moe_q3_gu_native>()
+    const auto& gu_pipe = w.q2 ? pipes.get<moe_q2_gu_dedup>()
+                                 : native ? pipes.get<moe_q3_gu_native>()
                                  : w.q3 ? pipes.get<moe_q3_gu_dedup>() : pipes.get<moe_q4_gu_dedup>();
     launch(rt, gu_pipe, mp_gu,
            {ceil_div(std::max(I, SI), 16u), TopK * M + 1}, tg256, groups,
            {plan.mixed, plan.moe_unique_count, plan.moe_unique_ids, plan.moe_unique_mask,
             plan.moe_unique_slot_map, w.gate_up.slice, w.shared_gate.slice, w.shared_up.slice,
             w.shared_coeff.slice, plan.moe_inter, plan.moe_shared});
+    // Rotate before any consumer, including the Q3 paired path's block sums.
+    if (w.fwht_moe_down) encode_moe_fwht(rt, pipes, mp, plan.moe_inter);
     auto mp_dr = mp;
     mp_dr.reserved = moe_flag_fuse_hc_inject;
     if (w.q3 && w.shared_down.type == DType::Q4_G64 && M >= 2u && M != 3u && M <= max_spec_m) {
@@ -191,7 +195,8 @@ void encode_spec_moe(Metal4Runtime& rt, const PipelineCache& pipes, const SpecVe
                        plan.stream_sq[sq_out_idx], barrier_after_down);
         return;
     }
-    launch(rt, pipes.get<moe_q4_dr_dedup>(), mp_dr, {ceil_div(H, 4u)}, Grid{64}, groups,
+    const auto& dr_pipe = w.q2 ? pipes.get<moe_q2_dr_dedup>() : pipes.get<moe_q4_dr_dedup>();
+    launch(rt, dr_pipe, mp_dr, {ceil_div(H, 4u)}, Grid{64}, groups,
            {plan.moe_inter, plan.moe_unique_count, plan.moe_unique_ids, plan.moe_unique_mask,
             plan.moe_unique_slot_map, plan.moe_topk_w, plan.moe_shared, w.down.slice, w.shared_down.slice,
             plan.streams, plan.inject, plan.stream_sq[sq_out_idx]}, barrier_after_down);

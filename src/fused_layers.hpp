@@ -92,6 +92,15 @@ void encode_fused_qsa(Metal4Runtime& rt, const PipelineCache& pipes, const Plan&
     on_stage(Stage::qsa);
 }
 
+inline void encode_moe_fwht(Metal4Runtime& rt, const PipelineCache& pipes, MoEParams p,
+                            BufferSlice inter, bool grouped = false) {
+    static_assert(I == 512u);
+    p.reserved |= moe_flag_fwht_down;
+    // Grouped prefill packs top_k * rows consecutive vectors, without shared slots.
+    if (grouped) p.shared_intermediate_size = 0;
+    launch(rt, pipes.get<moe_fwht512_inter>(), p, {p.top_k, p.rows}, tg256, groups, {inter});
+}
+
 template<class Plan, class StageFn>
 void encode_fused_moe(Metal4Runtime& rt, const PipelineCache& pipes, const Plan& plan,
                       const MoeWeights& w, bool norm_topk, bool interleaved_gate_up,
@@ -104,25 +113,12 @@ void encode_fused_moe(Metal4Runtime& rt, const PipelineCache& pipes, const Plan&
     // The following HC recomputes norms from the stored streams in a fixed order.
     MoEParams moe_dr{1, H, E, TopK, I, SI, std::uint32_t(norm_topk),
                      moe_flag_fuse_hc_inject};
-    if (w.q2) {
-        moe_gate_up_q2_v2(rt, pipes, moe_gu, plan.mixed, plan.router_logits, plan.ids, plan.probs,
-                          w.fused, plan.moe_inter, plan.moe_shared);
-        on_stage(Stage::moe_gate);
-        moe_down_q2_v2(rt, pipes, moe_dr, plan.moe_inter, plan.ids, plan.probs, plan.moe_shared,
-                       w.fused, plan.streams, plan.inject, plan.stream_sq[sq_out_idx], barrier_after_down);
-    } else if (w.q3) {
-        moe_gate_up_q3_v2(rt, pipes, moe_gu, plan.mixed, plan.router_logits, plan.ids, plan.probs,
-                          w.fused, plan.moe_inter, plan.moe_shared);
-        on_stage(Stage::moe_gate);
-        moe_down_q3_v2(rt, pipes, moe_dr, plan.moe_inter, plan.ids, plan.probs, plan.moe_shared,
-                       w.fused, plan.streams, plan.inject, plan.stream_sq[sq_out_idx], barrier_after_down);
-    } else {
-        moe_gate_up_q4_v2(rt, pipes, moe_gu, plan.mixed, plan.router_logits, plan.ids, plan.probs,
-                          w.fused, plan.moe_inter, plan.moe_shared);
-        on_stage(Stage::moe_gate);
-        moe_down_q4_v2(rt, pipes, moe_dr, plan.moe_inter, plan.ids, plan.probs, plan.moe_shared,
-                       w.fused, plan.streams, plan.inject, plan.stream_sq[sq_out_idx], barrier_after_down);
-    }
+    w.gate_up_v2()(rt, pipes, moe_gu, plan.mixed, plan.router_logits, plan.ids, plan.probs,
+                   w.fused, plan.moe_inter, plan.moe_shared);
+    if (w.fwht_moe_down) encode_moe_fwht(rt, pipes, moe_gu, plan.moe_inter);
+    on_stage(Stage::moe_gate);
+    w.down_v2()(rt, pipes, moe_dr, plan.moe_inter, plan.ids, plan.probs, plan.moe_shared,
+                w.fused, plan.streams, plan.inject, plan.stream_sq[sq_out_idx], barrier_after_down);
     on_stage(Stage::moe_down);
 }
 } // namespace qwen4::engine_detail

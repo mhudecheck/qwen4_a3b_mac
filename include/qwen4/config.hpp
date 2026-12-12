@@ -185,8 +185,10 @@ inline constexpr std::uint32_t q4m5_flag_norm_topk_prob = 1u << 0; // Clear: kee
 // Set: experts.gate_up_proj stores [E, I, 2, H] interleaved (gate[j], up[j])
 // row pairs per expert so gate and up sit in the same DRAM row buffer.
 inline constexpr std::uint32_t q4m5_flag_interleaved_gate_up = 1u << 1;
+// Set: routed experts.down_proj rows are pre-rotated along I by H_512 / sqrt(512).
+inline constexpr std::uint32_t q4m5_flag_fwht_moe_down = 1u << 2;
 inline constexpr std::uint32_t q4m5_valid_flags_mask =
-    q4m5_flag_norm_topk_prob | q4m5_flag_interleaved_gate_up;
+    q4m5_flag_norm_topk_prob | q4m5_flag_interleaved_gate_up | q4m5_flag_fwht_moe_down;
 
 struct Q4M5Header {
     std::array<char, 8> magic;

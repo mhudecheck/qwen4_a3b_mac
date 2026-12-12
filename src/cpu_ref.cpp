@@ -872,6 +872,36 @@ format::Q4Block32 quantize_q4_block(In values) {
     return result;
 }
 
+void fwht_512_normalized(std::span<float> x) {
+    if (x.size() != 512) throw std::invalid_argument("FWHT requires exactly 512 values");
+    for (Size stride = 1; stride < 512; stride *= 2) {
+        for (Size base = 0; base < 512; base += 2 * stride) {
+            for (Size i = base; i < base + stride; ++i) {
+                const float a = x[i], b = x[i + stride];
+                x[i] = a + b;
+                x[i + stride] = a - b;
+            }
+        }
+    }
+    const float scale = 1.0f / std::sqrt(512.0f);
+    for (float& value : x) value *= scale;
+}
+
+void dequantize_q2_g64_row(std::span<const std::byte> src, std::span<float> dst) {
+    constexpr Size group = format::q2_g64_elements;
+    if (dst.empty() || dst.size() % group || src.size() != format::q2_g64_row_bytes(dst.size()))
+        throw std::invalid_argument("invalid Q2_G64 row size");
+    for (Size first = 0; first < dst.size(); first += group) {
+        const Size affine = dst.size() / 4 + 4 * (first / group);
+        const float scale = read_fp16_le(src, affine), bias = read_fp16_le(src, affine + 2);
+        for (Size i = first; i < first + group; ++i) {
+            const auto packed = std::to_integer<unsigned>(src[i / 4]);
+            const auto code = (packed >> (2 * (i % 4))) & 3u;
+            dst[i] = static_cast<float>(code) * scale + bias;
+        }
+    }
+}
+
 void dequantize_q4_block(const format::Q4Block32& block, Out output) {
     if (output.size() > format::q4_block_elements) throw std::invalid_argument("Q4_BLOCK32 output exceeds one block");
     const float scale = from_fp16(block.scale_fp16);

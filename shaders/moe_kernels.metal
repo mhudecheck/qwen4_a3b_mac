@@ -1392,10 +1392,29 @@ inline void moe_gu_shared_batch(constant MoEParams& p, device const float* hidde
     }
 }
 
-template <uint Cnt>
+inline uint q2_g64_row_bytes(uint k) { return (k / 64u) * 20u; }
+
+// Expand all 16 LSB-first affine weights before visiting the active tokens.
+inline float4x4 moe_q2_decode_word(uint packed, half2 meta) {
+    float4x4 w;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        const uint4 codes = (uint4(packed >> (8u * j)) >> uint4(0, 2, 4, 6)) & 3u;
+        w[j] = fma(float4(codes), float4(meta.x), float4(meta.y));
+    }
+    return w;
+}
+
+template <typename X>
+inline float moe_q2_word_dot(X x, uint vec, float4x4 w) {
+    return (dot(q4_input4(x, vec), w[0]) + dot(q4_input4(x, vec + 1u), w[1])) +
+           (dot(q4_input4(x, vec + 2u), w[2]) + dot(q4_input4(x, vec + 3u), w[3]));
+}
+
+template <uint Cnt, bool Q2>
 inline void moe_gu_routed_dedup_batch(constant MoEParams& p, device const float* hidden,
                                       uint expert, thread const uint toks[8], thread const int slots_m[8],
-                                      device const uchar* experts_gate_up_q4_g128,
+                                      device const uchar* experts_gate_up,
                                       device half* inter_out,
                                       uint col0, uint col1, uint stride, bool interleaved, uint lane) {
     const uint h = p.hidden_size, mid = p.intermediate_size;
@@ -1414,12 +1433,41 @@ inline void moe_gu_routed_dedup_batch(constant MoEParams& p, device const float*
 
     const bool has_col1 = col1 < mid;
     const bool x_aligned = ((reinterpret_cast<ulong>(hidden) | ulong(h * 4u)) & 15ul) == 0ul;
-    const uint bytes = q4_row_bytes<128>(h);
-    device const uchar* base_e = experts_gate_up_q4_g128 + ulong(expert) * (2ul * mid) * bytes;
+    const uint bytes = Q2 ? q2_g64_row_bytes(h) : q4_row_bytes<128>(h);
+    device const uchar* base_e = experts_gate_up + ulong(expert) * (2ul * mid) * bytes;
     device const uchar* g0 = interleaved ? base_e + ulong(2u * col0) * bytes : base_e + ulong(col0) * bytes;
     device const uchar* u0 = interleaved ? g0 + bytes : g0 + ulong(mid) * bytes;
     device const uchar* g1 = has_col1 ? (interleaved ? g0 + 2ul * bytes : g0 + bytes) : g0;
     device const uchar* u1 = has_col1 ? (interleaved ? g0 + 3ul * bytes : u0 + bytes) : u0;
+
+    if constexpr (Q2) {
+        for (uint col = col0; col <= col1 && col < mid; ++col) {
+            auto g = col == col0 ? g0 : g1;
+            auto u = col == col0 ? u0 : u1;
+            auto gm = reinterpret_cast<device const half2*>(g + h / 4u);
+            auto um = reinterpret_cast<device const half2*>(u + h / 4u);
+            float2 gu[Cnt] = {};
+            for (uint i = lane; i < h / 16u; i += 32u) {
+                const auto gw = moe_q2_decode_word(reinterpret_cast<device const uint*>(g)[i], gm[i >> 2]);
+                const auto uw = moe_q2_decode_word(reinterpret_cast<device const uint*>(u)[i], um[i >> 2]);
+                #pragma clang loop unroll(full)
+                for (uint m = 0; m < Cnt; ++m) {
+                    auto x = hidden + ulong(toks[m]) * h;
+                    gu[m] += float2(moe_q2_word_dot(x, 4u * i, gw), moe_q2_word_dot(x, 4u * i, uw));
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < Cnt; ++m) {
+                const float2 v = simd_sum(gu[m]);
+                if (lane == 0) {
+                    auto dst = inter_out + ulong(toks[m]) * tok_stride + ulong(uint(slots_m[m])) * stride;
+                    dst[col] = half(moe_swiglu(v.x, v.y));
+                    if (!has_col1 && col1 < stride) dst[col1] = 0.0h;
+                }
+            }
+        }
+        return;
+    }
 
     if constexpr (Cnt == 1) {
         device const float* xm = hidden + ulong(toks[0]) * h;
@@ -1538,9 +1586,24 @@ inline void moe_down_accum_preloaded_shared(device const half4* inter_base, uint
 }
 
 template <uint M>
+inline void moe_q2_down_word(device const half* inter, ulong tok_stride, uint stride,
+                             uint vec, uint packed, half2 meta, uint mask,
+                             threadgroup const char* slots, threadgroup const float* weights,
+                             thread float sum[M]) {
+    const auto w = moe_q2_decode_word(packed, meta);
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < M; ++m) {
+        if (mask & (1u << m)) {
+            auto x = inter + ulong(m) * tok_stride + ulong(uint(slots[m])) * stride;
+            sum[m] = fma(weights[m], moe_q2_word_dot(x, vec, w), sum[m]);
+        }
+    }
+}
+
+template <uint M, bool Q2>
 inline void moe_down_dedup_impl(constant MoEParams& p,
                                 device const half* inter_in,
-                                device const uchar* experts_down_q4_g128,
+                                device const uchar* experts_down,
                                 device const uchar* shared_down_q4_g64,
                                 device float* output,
                                 device const float* inject_weights,
@@ -1569,10 +1632,10 @@ inline void moe_down_dedup_impl(constant MoEParams& p,
         const uint vec_base = lane16 * 8u;
 
         if (col < h) {
-            constexpr ulong dn_stride = 272ul; // q4_row_bytes<128>(512)
+            constexpr ulong dn_stride = Q2 ? 160ul : 272ul;
             constexpr ulong sh_stride = 288ul; // q4_row_bytes<64>(512)
             const ulong expert_stride = ulong(h) * dn_stride;
-            device const uchar* dn_base = experts_down_q4_g128 + ulong(col) * dn_stride;
+            device const uchar* dn_base = experts_down + ulong(col) * dn_stride;
             device const uchar* ws = shared_down_q4_g64 + ulong(col) * sh_stride;
             auto inter4 = reinterpret_cast<device const half4*>(inter_in);
             const uint tok_stride_vecs = slots * 128u;
@@ -1580,8 +1643,13 @@ inline void moe_down_dedup_impl(constant MoEParams& p,
 
             auto load_u = [&](uint idx, thread uint4& pk, thread half2& hm) {
                 device const uchar* w = dn_base + ulong(tg_expert[idx]) * expert_stride;
-                pk = reinterpret_cast<device const uint4*>(w)[lane16];
-                hm = reinterpret_cast<device const half2*>(w + 256)[grp128];
+                if constexpr (Q2) {
+                    pk.xy = reinterpret_cast<device const uint2*>(w)[lane16];
+                    hm = reinterpret_cast<device const half2*>(w + 128)[grp64];
+                } else {
+                    pk = reinterpret_cast<device const uint4*>(w)[lane16];
+                    hm = reinterpret_cast<device const half2*>(w + 256)[grp128];
+                }
             };
 
             // Compact 2-deep rotating software pipeline (1 inlined body -> tiny I-cache + minimal regs!).
@@ -1598,8 +1666,15 @@ inline void moe_down_dedup_impl(constant MoEParams& p,
                         ps = reinterpret_cast<device const uint4*>(ws)[lane16];
                         hs = reinterpret_cast<device const half2*>(ws + 256)[grp64];
                     }
-                    moe_down_accum_preloaded_mask<M>(inter4, tok_stride_vecs, vec_base, p_cur, h_cur,
-                                                     tg_mask[u], tg_slot[u], tg_weight[u], sum);
+                    if constexpr (Q2) {
+                        #pragma clang loop unroll(full)
+                        for (uint j = 0; j < 2u; ++j)
+                            moe_q2_down_word<M>(inter_in, slots * 512u, 512u, vec_base + 4u * j,
+                                                p_cur[j], h_cur, tg_mask[u], tg_slot[u], tg_weight[u], sum);
+                    } else {
+                        moe_down_accum_preloaded_mask<M>(inter4, tok_stride_vecs, vec_base, p_cur, h_cur,
+                                                         tg_mask[u], tg_slot[u], tg_weight[u], sum);
+                    }
                     p_cur = p_nxt;
                     h_cur = h_nxt;
                 }
@@ -1673,7 +1748,7 @@ inline void moe_down_dedup_impl(constant MoEParams& p,
     #pragma clang loop unroll(full)
     for (uint m = 0; m < M; ++m) { y0[m] = 0.0f; y1[m] = 0.0f; }
     {
-        const uint down_bytes = q4_row_bytes<128>(mid);
+        const uint down_bytes = Q2 ? q2_g64_row_bytes(mid) : q4_row_bytes<128>(mid);
         const uint sh_bytes = q4_row_bytes<64>(shared);
         const ulong tok_stride_elems = ulong(slots) * stride;
         for (uint d = 0; d < 2u; ++d) {
@@ -1685,7 +1760,15 @@ inline void moe_down_dedup_impl(constant MoEParams& p,
 
             for (uint u = 0; u < U; ++u) {
                 const uint mask = tg_mask[u];
-                device const uchar* w = experts_down_q4_g128 + (ulong(tg_expert[u]) * h + col) * down_bytes;
+                device const uchar* w = experts_down + (ulong(tg_expert[u]) * h + col) * down_bytes;
+                if constexpr (Q2) {
+                    auto meta = reinterpret_cast<device const half2*>(w + mid / 4u);
+                    for (uint i = lane; i < mid / 16u; i += 32u)
+                        moe_q2_down_word<M>(inter_in, tok_stride_elems, stride, 4u * i,
+                                            reinterpret_cast<device const uint*>(w)[i], meta[i >> 2],
+                                            mask, tg_slot[u], tg_weight[u], fsum);
+                    continue;
+                }
                 #pragma clang loop unroll(full)
                 for (uint m = 0; m < M; ++m) {
                     if ((mask & (1u << m)) != 0u) {
@@ -1694,6 +1777,10 @@ inline void moe_down_dedup_impl(constant MoEParams& p,
                         if (lane == 0) fsum[m] = fma(tg_weight[u][m], v, fsum[m]);
                     }
                 }
+            }
+            if constexpr (Q2) {
+                #pragma clang loop unroll(full)
+                for (uint m = 0; m < M; ++m) fsum[m] = simd_sum(fsum[m]);
             }
             device const uchar* ws = shared_down_q4_g64 + ulong(col) * sh_bytes;
             #pragma clang loop unroll(full)
@@ -2028,13 +2115,14 @@ kernel void moe_dedup_plan_kernel(constant MoEParams& p [[buffer(0)]],
 //  11: device float* shared_weight_out            ([M], FP32)
 // Grid: {ceil_div(max(I, shared_I), 2 * simd_count), U + 1} (indirect) or {..., top_k * M + 1} (fixed)
 // Threadgroup: {256} (8 SIMDs/TG -> grid.x = 32 for I=512, matches default indirect_dispatch_args[0]) or {128}
-kernel void moe_q4_gate_up_dedup_kernel(constant MoEParams& p [[buffer(0)]],
+template <bool Q2>
+kernel void moe_gate_up_dedup(constant MoEParams& p [[buffer(0)]],
                                         device const float* hidden [[buffer(1)]],
                                         device const uint* unique_count [[buffer(2)]],
                                         device const uint* unique_expert_ids [[buffer(3)]],
                                         device const uint* unique_token_mask [[buffer(4)]],
                                         device const int* unique_slot_map [[buffer(5)]],
-                                        device const uchar* experts_gate_up_q4_g128 [[buffer(6)]],
+                                        device const uchar* experts_gate_up [[buffer(6)]],
                                         device const uchar* shared_gate_q4_g64 [[buffer(7)]],
                                         device const uchar* shared_up_q4_g64 [[buffer(8)]],
                                         device const uchar* shared_gate_proj_q4_g64 [[buffer(9)]],
@@ -2049,7 +2137,7 @@ kernel void moe_q4_gate_up_dedup_kernel(constant MoEParams& p [[buffer(0)]],
     if (slot > U || p.rows == 0 || p.rows > moe_max_batch || p.hidden_size == 0) return;
 
     const bool is_shared = (slot == 0u);
-    if (p.hidden_size % (is_shared ? 64u : 128u) != 0u) return;
+    if (p.hidden_size % (is_shared || Q2 ? 64u : 128u) != 0u) return;
 
     const uint stride = max(p.intermediate_size, p.shared_intermediate_size);
     const uint col0 = 2u * (group.x * simd_count + sg);
@@ -2095,23 +2183,63 @@ kernel void moe_q4_gate_up_dedup_kernel(constant MoEParams& p [[buffer(0)]],
     }
     const bool interleaved = (p.reserved & moe_flag_interleaved_gate_up) != 0u;
     switch (cnt) {
-        case 1u: moe_gu_routed_dedup_batch<1>(p, hidden, expert, toks, slots_m, experts_gate_up_q4_g128,
+        case 1u: moe_gu_routed_dedup_batch<1, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 2u: moe_gu_routed_dedup_batch<2>(p, hidden, expert, toks, slots_m, experts_gate_up_q4_g128,
+        case 2u: moe_gu_routed_dedup_batch<2, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 3u: moe_gu_routed_dedup_batch<3>(p, hidden, expert, toks, slots_m, experts_gate_up_q4_g128,
+        case 3u: moe_gu_routed_dedup_batch<3, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 4u: moe_gu_routed_dedup_batch<4>(p, hidden, expert, toks, slots_m, experts_gate_up_q4_g128,
+        case 4u: moe_gu_routed_dedup_batch<4, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 5u: moe_gu_routed_dedup_batch<5>(p, hidden, expert, toks, slots_m, experts_gate_up_q4_g128,
+        case 5u: moe_gu_routed_dedup_batch<5, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 6u: moe_gu_routed_dedup_batch<6>(p, hidden, expert, toks, slots_m, experts_gate_up_q4_g128,
+        case 6u: moe_gu_routed_dedup_batch<6, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        case 7u: moe_gu_routed_dedup_batch<7>(p, hidden, expert, toks, slots_m, experts_gate_up_q4_g128,
+        case 7u: moe_gu_routed_dedup_batch<7, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
             inter_out, col0, col1, stride, interleaved, lane); break;
-        default: moe_gu_routed_dedup_batch<8>(p, hidden, expert, toks, slots_m, experts_gate_up_q4_g128,
+        default: moe_gu_routed_dedup_batch<8, Q2>(p, hidden, expert, toks, slots_m, experts_gate_up,
             inter_out, col0, col1, stride, interleaved, lane); break;
     }
+}
+
+template [[host_name("moe_q4_gate_up_dedup_kernel")]]
+kernel void moe_gate_up_dedup<false>(constant MoEParams&, device const float*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device half*, device float*, uint2, uint, uint, uint);
+template [[host_name("moe_q2_gate_up_dedup_kernel")]]
+kernel void moe_gate_up_dedup<true>(constant MoEParams&, device const float*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device half*, device float*, uint2, uint, uint, uint);
+
+// Grid {top_k, rows}, 256 threads. A zero shared width denotes dense grouped
+// prefill pairs; the usual row-major layout has one extra, unrotated slot.
+kernel void moe_fwht512_inter_kernel(constant MoEParams& p [[buffer(0)]],
+                                     device half* inter_in [[buffer(1)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    if (group.x >= p.top_k || group.y >= p.rows || p.intermediate_size != 512u) return;
+    const uint slots = p.top_k + uint(p.shared_intermediate_size != 0u);
+    auto x = inter_in + (ulong(group.y) * slots + group.x) * max(512u, p.shared_intermediate_size);
+    threadgroup float buf[512];
+    buf[tid] = float(x[tid]);
+    buf[tid + 256u] = float(x[tid + 256u]);
+    // Each lane exclusively owns one butterfly per stage. Insert a zero bit
+    // at the stage distance to enumerate all lower indices exactly once.
+    #pragma clang loop unroll(full)
+    for (uint d = 1u; d <= 128u; d <<= 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint i = tid + (tid & ~(d - 1u));
+        const float a = buf[i], b = buf[i + d];
+        buf[i] = a + b;
+        buf[i + d] = a - b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float a = buf[tid], b = buf[tid + 256u];
+    const float scale = 1.0f / sqrt(512.0f);
+    x[tid] = half((a + b) * scale);
+    x[tid + 256u] = half((a - b) * scale);
 }
 
 // Part C (P4): Unique-Expert Deduplicated Batched M=1..8 MoE Down Projection + HC Inject + stream_sq[M, 4].
@@ -2135,7 +2263,8 @@ kernel void moe_q4_gate_up_dedup_kernel(constant MoEParams& p [[buffer(0)]],
 //  12: device atomic_float* stream_sq_out       ([M, 4]; accumulated when fuse_hc_inject & accum_stream_sq; MUST be zeroed prior)
 // Grid: {ceil_div(p.hidden_size, 2 * simd_count)} (1D; ZERO dead TGs)
 // Threadgroup: {64} (2 SIMDs/TG -> Grid={512} for H=2048, recommended) or {128} (4 SIMDs/TG -> Grid={256})
-kernel void moe_q4_down_dedup_kernel(constant MoEParams& p [[buffer(0)]],
+template <bool Q2>
+kernel void moe_down_dedup(constant MoEParams& p [[buffer(0)]],
                                      device const half* inter_in [[buffer(1)]],
                                      device const uint* unique_count [[buffer(2)]],
                                      device const uint* unique_expert_ids [[buffer(3)]],
@@ -2143,7 +2272,7 @@ kernel void moe_q4_down_dedup_kernel(constant MoEParams& p [[buffer(0)]],
                                      device const int* unique_slot_map [[buffer(5)]],
                                      device const float* topk_weights [[buffer(6)]],
                                      device const float* shared_weight [[buffer(7)]],
-                                     device const uchar* experts_down_q4_g128 [[buffer(8)]],
+                                     device const uchar* experts_down [[buffer(8)]],
                                      device const uchar* shared_down_q4_g64 [[buffer(9)]],
                                      device float* output [[buffer(10)]],
                                      device const float* inject_weights [[buffer(11)]],
@@ -2155,7 +2284,7 @@ kernel void moe_q4_down_dedup_kernel(constant MoEParams& p [[buffer(0)]],
                                      uint simd_count [[simdgroups_per_threadgroup]]) {
     const uint h = p.hidden_size, mid = p.intermediate_size, shared = p.shared_intermediate_size;
     if (p.rows == 0 || p.rows > moe_max_batch || shared == 0 || shared % 64u != 0u ||
-        (p.top_k != 0 && (mid == 0 || mid % 128u != 0u))) return;
+        (p.top_k != 0 && (mid == 0 || mid % (Q2 ? 64u : 128u) != 0u))) return;
 
     const ulong base_col = ulong(group) * simd_count * 2ul;
     if (base_col >= h) return;
@@ -2173,57 +2302,70 @@ kernel void moe_q4_down_dedup_kernel(constant MoEParams& p [[buffer(0)]],
     // Parallel load of compact unique-expert routing table (~3.7 KiB TG SRAM -> full TG occupancy!).
     const uint threads = simd_count * 32u;
     for (uint u = tid; u < U; u += threads) {
-        tg_expert[u] = ushort(unique_expert_ids[u]);
-        tg_mask[u] = uchar(unique_token_mask[u]);
+        const uint expert = uint(unique_expert_ids[u]);
+        tg_expert[u] = ushort(expert < p.num_experts ? expert : 0u);
+        uint mask = expert < p.num_experts ? uint(unique_token_mask[u]) : 0u;
         #pragma clang loop unroll(full)
         for (uint m = 0; m < moe_max_batch; ++m) {
             const int s = m < p.rows ? unique_slot_map[u * p.rows + m] : -1;
-            tg_slot[u][m] = char(s);
-            tg_weight[u][m] = (s >= 0) ? topk_weights[ulong(m) * p.top_k + uint(s)] : 0.0f;
+            const bool valid = s >= 0 && uint(s) < p.top_k;
+            tg_slot[u][m] = valid ? char(s) : 0;
+            tg_weight[u][m] = valid ? topk_weights[ulong(m) * p.top_k + uint(s)] : 0.0f;
+            if (!valid) mask &= ~(1u << m);
         }
+        tg_mask[u] = uchar(mask);
     }
     if (tid < p.rows) tg_shared_w[tid] = shared_weight[tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const ulong weight_addr = reinterpret_cast<ulong>(experts_down_q4_g128) |
+    const ulong weight_addr = reinterpret_cast<ulong>(experts_down) |
                               reinterpret_cast<ulong>(shared_down_q4_g64);
     const bool split = (p.top_k <= moe_max_topk) && (mid == 512u) && (shared == 512u) &&
                        ((weight_addr & 15ul) == 0ul) && ((reinterpret_cast<ulong>(inter_in) & 7ul) == 0ul);
 
     switch (p.rows) {
-        case 1u: moe_down_dedup_impl<1>(p, inter_in, experts_down_q4_g128, shared_down_q4_g64, output,
+        case 1u: moe_down_dedup_impl<1, Q2>(p, inter_in, experts_down, shared_down_q4_g64, output,
             inject_weights, stream_sq_out, tg_expert, tg_mask, tg_slot, tg_weight, tg_shared_w, sq_tg,
             U, col0, col1, split, lane, sg, simd_count); break;
-        case 2u: moe_down_dedup_impl<2>(p, inter_in, experts_down_q4_g128, shared_down_q4_g64, output,
+        case 2u: moe_down_dedup_impl<2, Q2>(p, inter_in, experts_down, shared_down_q4_g64, output,
             inject_weights, stream_sq_out, tg_expert, tg_mask, tg_slot, tg_weight, tg_shared_w, sq_tg,
             U, col0, col1, split, lane, sg, simd_count); break;
-        case 3u: moe_down_dedup_impl<3>(p, inter_in, experts_down_q4_g128, shared_down_q4_g64, output,
+        case 3u: moe_down_dedup_impl<3, Q2>(p, inter_in, experts_down, shared_down_q4_g64, output,
             inject_weights, stream_sq_out, tg_expert, tg_mask, tg_slot, tg_weight, tg_shared_w, sq_tg,
             U, col0, col1, split, lane, sg, simd_count); break;
-        case 4u: moe_down_dedup_impl<4>(p, inter_in, experts_down_q4_g128, shared_down_q4_g64, output,
+        case 4u: moe_down_dedup_impl<4, Q2>(p, inter_in, experts_down, shared_down_q4_g64, output,
             inject_weights, stream_sq_out, tg_expert, tg_mask, tg_slot, tg_weight, tg_shared_w, sq_tg,
             U, col0, col1, split, lane, sg, simd_count); break;
-        case 5u: moe_down_dedup_impl<5>(p, inter_in, experts_down_q4_g128, shared_down_q4_g64, output,
+        case 5u: moe_down_dedup_impl<5, Q2>(p, inter_in, experts_down, shared_down_q4_g64, output,
             inject_weights, stream_sq_out, tg_expert, tg_mask, tg_slot, tg_weight, tg_shared_w, sq_tg,
             U, col0, col1, split, lane, sg, simd_count); break;
-        case 6u: moe_down_dedup_impl<6>(p, inter_in, experts_down_q4_g128, shared_down_q4_g64, output,
+        case 6u: moe_down_dedup_impl<6, Q2>(p, inter_in, experts_down, shared_down_q4_g64, output,
             inject_weights, stream_sq_out, tg_expert, tg_mask, tg_slot, tg_weight, tg_shared_w, sq_tg,
             U, col0, col1, split, lane, sg, simd_count); break;
-        case 7u: moe_down_dedup_impl<7>(p, inter_in, experts_down_q4_g128, shared_down_q4_g64, output,
+        case 7u: moe_down_dedup_impl<7, Q2>(p, inter_in, experts_down, shared_down_q4_g64, output,
             inject_weights, stream_sq_out, tg_expert, tg_mask, tg_slot, tg_weight, tg_shared_w, sq_tg,
             U, col0, col1, split, lane, sg, simd_count); break;
-        default: moe_down_dedup_impl<8>(p, inter_in, experts_down_q4_g128, shared_down_q4_g64, output,
+        default: moe_down_dedup_impl<8, Q2>(p, inter_in, experts_down, shared_down_q4_g64, output,
             inject_weights, stream_sq_out, tg_expert, tg_mask, tg_slot, tg_weight, tg_shared_w, sq_tg,
             U, col0, col1, split, lane, sg, simd_count); break;
     }
 }
 
+template [[host_name("moe_q4_down_dedup_kernel")]]
+kernel void moe_down_dedup<false>(constant MoEParams&, device const half*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const float*, device const float*, device const uchar*, device const uchar*,
+    device float*, device const float*, device atomic_float*, uint, uint, uint, uint, uint);
+template [[host_name("moe_q2_down_dedup_kernel")]]
+kernel void moe_down_dedup<true>(constant MoEParams&, device const half*,
+    device const uint*, device const uint*, device const uint*, device const int*,
+    device const float*, device const float*, device const uchar*, device const uchar*,
+    device float*, device const float*, device atomic_float*, uint, uint, uint, uint, uint);
+
 // ============================================================================
-// Part C (P3): Q2_G64 MTP Draft-Only MoE Kernels (2.50 bpw, 16-byte aligned!)
+// Q2_G64 per-row MoE kernels (2.50 bpw, 16-byte aligned at H=2048 and I=512)
 // ============================================================================
 namespace {
-inline uint q2_g64_row_bytes(uint k) { return (k / 64u) * 20u; }
-
 // Extract 16 unsigned 2-bit codes from packed uint32_t (LSB-first) as exact FP16
 // values centered by -1 (in {-1, 0, 1, 2}) using IEEE binary16 mantissa placement:
 //   bits 0..1, 16..17 -> exp 2^10 (0x6400) - 1025.0h => (q0-1, q8-1)
@@ -5091,7 +5233,7 @@ kernel void moe_q3_down_paired_kernel(constant MoEParams& p [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint block = lane & 7u;
     const uint col = (group.x * simds + sg) * 4u + lane / 8u;
-    if (col >= h) return;
+    if (col >= h || row >= p.rows) return;
     const uint vec_base = block * 16u;
     const bool full_a = routes.count_a == top, full_b = routes.count_b == top;
     const auto x_slot = [&](uint r, uint slot) { return inter + ulong(r * (top + 1u) + slot) * mid; };

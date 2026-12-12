@@ -322,8 +322,34 @@ private:
     bool keep_ = false;
 };
 
-constexpr std::uint32_t kFlagInterleavedGateUp = 1u << 1;
 constexpr float kFp16Max = 65504.0f;
+using LayerPrecisions = std::array<DType, num_hidden_layers>;
+
+LayerPrecisions read_layer_precisions(const fs::path& path) {
+    const InputFile file(path);
+    const Mapping map(file, 0, file.size);
+    const auto root = JsonParser({map.at(0), file.size}, path).parse();
+    if (!std::holds_alternative<Json::Object>(root.value)) fail("--layer-precision-map: expected a JSON object");
+    if (root.find("dpa"))
+        fail("per-expert DPA precision maps are not supported by Q4M5; generate a --mode per-layer map");
+    const auto* layers = root.find("layers");
+    if (!layers) layers = &root;
+    const auto* obj = std::get_if<Json::Object>(&layers->value);
+    if (!obj) fail("--layer-precision-map: expected 'layers' to be an object");
+    LayerPrecisions result{};
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        const auto key = std::to_string(i);
+        const auto* entry = layers->find(key);
+        if (!entry) fail("--layer-precision-map: missing layer " + key);
+        const auto* precision = std::get_if<std::string>(&entry->value);
+        if (precision && *precision == "q2") result[i] = DType::Q2_G64;
+        else if (precision && *precision == "q3") result[i] = DType::Q3_G64;
+        else if (precision && *precision == "q4") result[i] = DType::Q4_G128;
+        else fail("--layer-precision-map: invalid precision for layer " + key + " (expected q2, q3 or q4)");
+    }
+    if (obj->size() != result.size()) fail("--layer-precision-map: expected only layer keys 0..39");
+    return result;
+}
 
 struct ModelConfig {
     unsigned bits = 4;
@@ -491,6 +517,9 @@ struct Job {
         const auto values = product(shape), k = shape.back();
         switch (dtype) {
         case DType::FP16: return values * sizeof(Half);
+        case DType::Q2_G64:
+            if (k % q2_g64_elements) fail("Q2_G64 last dimension is not group-aligned: " + name);
+            return values / k * q2_g64_row_bytes(k);
         case DType::Q3_G64:
             if (k % q3_block_elements) fail("Q3_G64 last dimension is not group-aligned: " + name);
             return values / q3_block_elements * sizeof(Q3Block64);
@@ -540,12 +569,13 @@ private:
 // and layout are MLX, but every directory key and logical shape is HF.
 std::vector<Job> weight_jobs(const Catalog& catalog, unsigned bits,
                              const Catalog* hybrid_q3_catalog = nullptr,
-                             bool requant_q3_experts = false) {
+                             bool requant_q3_experts = false,
+                             const std::optional<LayerPrecisions>& precisions = std::nullopt) {
     std::vector<Job> jobs;
     const auto dense = bits == 4 ? DType::Q4_G64 : DType::FP16;
     const auto& expert_cat = hybrid_q3_catalog ? *hybrid_q3_catalog : catalog;
     const unsigned expert_bits = hybrid_q3_catalog ? 3u : bits;
-    const auto expert = (hybrid_q3_catalog || requant_q3_experts || expert_bits == 3u)
+    const auto default_expert = (hybrid_q3_catalog || requant_q3_experts || expert_bits == 3u)
         ? DType::Q3_G64 : DType::Q4_G128;
     const bool from_expert_cat = hybrid_q3_catalog != nullptr;
     auto quant = [&](std::string name, const std::string& key, Shape dims, DType dtype3 = DType::FP16) {
@@ -608,6 +638,7 @@ std::vector<Job> weight_jobs(const Catalog& catalog, unsigned bits,
             q("self_attn.q_proj", {2 * Q, H});
             q("self_attn.v_proj", {KV, H});
         }
+        const auto expert = precisions ? (*precisions)[l] : default_expert;
         jobs.push_back({out + "mlp.experts.down_proj", {E, H, I}, expert,
                         affine(expert_cat, in + "mlp.switch_mlp.down_proj", {E, H, I}, expert_bits),
                         {}, 0, false, 0, from_expert_cat});
@@ -699,7 +730,7 @@ struct Manifest {
     std::vector<TensorDirectoryEntry> entries;
 };
 
-Manifest layout(std::vector<Job>& jobs, const ModelConfig& cfg, bool interleave_gate_up) {
+Manifest layout(std::vector<Job>& jobs, const ModelConfig& cfg, bool interleave_gate_up, bool fwht_moe_down) {
     constexpr U64 vm_alignment = 16 * 1024;
     static_assert(vm_alignment % q4m5_tensor_alignment == 0);
     const auto bits = cfg.bits;
@@ -708,7 +739,8 @@ Manifest layout(std::vector<Job>& jobs, const ModelConfig& cfg, bool interleave_
     const auto count = std::count_if(jobs.begin(), jobs.end(), [](const Job& job) { return !job.engram; });
     std::uint32_t flags = 0;
     if (cfg.norm_topk_prob) flags |= q4m5_flag_norm_topk_prob;
-    if (interleave_gate_up) flags |= kFlagInterleavedGateUp;
+    if (interleave_gate_up) flags |= q4m5_flag_interleaved_gate_up;
+    if (fwht_moe_down) flags |= q4m5_flag_fwht_moe_down;
     Manifest out{{q4m5_magic, q4m5_version, sizeof(Q4M5Header), static_cast<std::uint32_t>(count),
         sizeof(TensorDirectoryEntry), sizeof(Q4M5Header), align_tensor(sizeof(Q4M5Header) + count * sizeof(TensorDirectoryEntry)),
         0, flags, {}}, {}};
@@ -835,13 +867,14 @@ void pack_q4_g128_rows(SourceView src, U64 first_row, U64 count, U64 k, char* ds
     }
 }
 
+template<class PackRows>
 void pack_experts(SourceView src, SourceView other, const Job& job, const OutputFile& out,
-                  bool interleave_gate_up) {
+                  bool interleave_gate_up, PackRows pack_rows) {
     const auto experts = job.shape[0], rows = job.shape[1], k = job.shape[2];
     const auto rows_per_source = other.weight ? rows / 2 : rows;
-    const auto stride = q4_g128_row_bytes(k), expert_bytes = rows * stride;
+    const auto expert_bytes = job.bytes() / experts, stride = expert_bytes / rows;
     // Use contiguous ranges and bounded scratch buffers. Every worker writes disjoint offsets.
-    constexpr U64 batch = 4;
+    const U64 batch = job.dtype == DType::Q4_G128 ? 4 : 8;
     const auto threads = std::min<U64>(experts, std::clamp(std::thread::hardware_concurrency(), 1u, 12u));
     std::vector<std::exception_ptr> errors(threads);
     {
@@ -855,21 +888,16 @@ void pack_experts(SourceView src, SourceView other, const Job& job, const Output
                     for (auto e = begin; e < end;) {
                         const auto n = std::min(batch, end - e);
                         if (!other.weight) {
-                            pack_q4_g128_rows(src, e * rows, n * rows, k, buffer.data());
-                        } else if (interleave_gate_up) {
-                            // Pack [E, I, 2, H]: interleaved (gate[j], up[j]) row pairs per expert.
-                            for (U64 i = 0; i < n; ++i) {
-                                auto* dst = buffer.data() + i * expert_bytes;
-                                const auto input_row = (e + i) * rows_per_source;
-                                pack_q4_g128_rows(src, input_row, rows_per_source, k, dst, 2 * stride);
-                                pack_q4_g128_rows(other, input_row, rows_per_source, k, dst + stride, 2 * stride);
-                            }
+                            pack_rows(src, e * rows, n * rows, k, buffer.data(), stride);
                         } else {
+                            // [E, I, 2, H] row pairs or [E, 2, I, H] contiguous slices.
+                            const auto step = interleave_gate_up ? 2 * stride : stride;
+                            const auto up_offset = interleave_gate_up ? stride : rows_per_source * stride;
                             for (U64 i = 0; i < n; ++i) {
                                 auto* dst = buffer.data() + i * expert_bytes;
                                 const auto input_row = (e + i) * rows_per_source;
-                                pack_q4_g128_rows(src, input_row, rows_per_source, k, dst);
-                                pack_q4_g128_rows(other, input_row, rows_per_source, k, dst + rows_per_source * stride);
+                                pack_rows(src, input_row, rows_per_source, k, dst, step);
+                                pack_rows(other, input_row, rows_per_source, k, dst + up_offset, step);
                             }
                         }
                         out.write(job.offset + e * expert_bytes, buffer.data(), n * expert_bytes);
@@ -925,31 +953,42 @@ void pack_q3_pairs(std::uint32_t* dst, uint8x16_t even, uint8x16_t odd) {
     std::memcpy(dst, &packed, 12);
 }
 
-Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src, bool mse) {
+struct RequantizedGroup {
+    Half scale, bias;
+    uint8x16_t table;
+};
+
+template<unsigned MaxCode>
+RequantizedGroup requantize_q4_group(const PackedGroup4& g, const char* packed, bool mse) {
 #pragma clang fp contract(off)
-    const PackedGroup4 g(src.packed, src.scale, src.bias);
+    static_assert(MaxCode == 3 || MaxCode == 7);
     if (!std::isfinite(g.scale) || !std::isfinite(g.bias)) fail("nonfinite Q4 expert affine group");
     const auto [min_w, max_w] = g.range();
-    const float raw_scale = (max_w - min_w) / 7.0f;
+    const float raw_scale = (max_w - min_w) / float(MaxCode);
     if (!std::isfinite(min_w) || !std::isfinite(max_w) || !std::isfinite(raw_scale))
-        fail("nonfinite Q4->Q3 expert range");
+        fail("nonfinite Q4 expert range");
+    const auto encode = [&](float s, float b) {
+        s = to_finite_half(s, "expert scale");
+        b = to_finite_half(b, "expert bias");
+        return std::tuple{s, b, s == 0 ? vdupq_n_u8(0) : g.code_table(s, b, MaxCode)};
+    };
     auto params = std::pair{raw_scale, min_w};
     if (mse && max_w > min_w) {
-        params = packing::clipped_q3(src.packed, g.scale, g.bias, min_w, max_w, [&](float s, float b) {
-            s = to_finite_half(s, "Q3 scale");
-            b = to_finite_half(b, "Q3 bias");
-            return std::tuple{s, b, s == 0 ? vdupq_n_u8(0) : g.code_table(s, b, 7)};
-        });
+        if constexpr (MaxCode == 3)
+            params = packing::clipped_q2(packed, g.scale, g.bias, min_w, max_w, encode);
+        else
+            params = packing::clipped_q3(packed, g.scale, g.bias, min_w, max_w, encode);
     }
-    const Half scale_h = to_finite_half(params.first, "Q3 scale");
-    const Half bias_h = to_finite_half(params.second, "Q3 bias");
-    const float scale_f = static_cast<float>(scale_h);
-    const float bias_f = static_cast<float>(bias_h);
+    const auto [s, b, table] = encode(params.first, params.second);
+    return {static_cast<Half>(s), static_cast<Half>(b), table};
+}
+
+Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src, bool mse) {
+    const PackedGroup4 g(src.packed, src.scale, src.bias);
+    const auto [s, b, table] = requantize_q4_group<7>(g, src.packed, mse);
     Q3Block64 block{};
-    block.scale_fp16 = std::bit_cast<std::uint16_t>(scale_h);
-    block.bias_fp16 = std::bit_cast<std::uint16_t>(bias_h);
-    if (scale_f == 0.0f) return block;
-    const auto table = g.code_table(scale_f, bias_f, 7);
+    block.scale_fp16 = std::bit_cast<std::uint16_t>(s);
+    block.bias_fp16 = std::bit_cast<std::uint16_t>(b);
     pack_q3_pairs(block.packed.data(), vqtbl1q_u8(table, g.lo0), vqtbl1q_u8(table, g.hi0));
     pack_q3_pairs(block.packed.data() + 3, vqtbl1q_u8(table, g.lo1), vqtbl1q_u8(table, g.hi1));
     return block;
@@ -957,59 +996,18 @@ Q3Block64 requantize_q4_to_q3_block(const Affine4Cursor& src, bool mse) {
 
 void pack_q3_experts(SourceView src, SourceView other, const Job& job, const OutputFile& out,
                      bool interleave_gate_up, bool requant_from_q4, bool mse) {
-    const auto experts = job.shape[0], rows = job.shape[1], k = job.shape[2];
-    const auto rows_per_source = other.weight ? rows / 2 : rows;
-    const auto blocks_per_row = k / q3_block_elements;
-    const auto blocks_per_slice = rows_per_source * blocks_per_row;
-    const auto blocks_per_expert = rows * blocks_per_row;
-    const auto expert_bytes = blocks_per_expert * sizeof(Q3Block64);
-    constexpr U64 batch = 8;
-    const auto threads = std::min<U64>(experts, std::clamp(std::thread::hardware_concurrency(), 1u, 12u));
-    std::vector<std::exception_ptr> errors(threads);
     auto run_typed = [&](auto make_cursor, auto encode_fn) {
-        std::vector<std::jthread> workers;
-        workers.reserve(threads);
-        for (U64 t = 0; t < threads; ++t) {
-            workers.emplace_back([&, t] {
-                try {
-                    const auto begin = experts * t / threads, end = experts * (t + 1) / threads;
-                    std::vector<Q3Block64> buffer(std::min(batch, end - begin) * blocks_per_expert);
-                    for (auto e = begin; e < end;) {
-                        const auto n = std::min(batch, end - e);
-                        auto* dst = buffer.data();
-                        if (!other.weight) {
-                            auto cur = make_cursor(src, e * blocks_per_expert);
-                            for (U64 b = 0; b < n * blocks_per_expert; ++b, cur.advance())
-                                *dst++ = encode_fn(cur);
-                        } else if (interleave_gate_up) {
-                            for (U64 i = 0; i < n; ++i) {
-                                auto gate = make_cursor(src, (e + i) * blocks_per_slice);
-                                auto up = make_cursor(other, (e + i) * blocks_per_slice);
-                                for (U64 r = 0; r < rows_per_source; ++r) {
-                                    for (U64 b = 0; b < blocks_per_row; ++b, gate.advance())
-                                        *dst++ = encode_fn(gate);
-                                    for (U64 b = 0; b < blocks_per_row; ++b, up.advance())
-                                        *dst++ = encode_fn(up);
-                                }
-                            }
-                        } else {
-                            for (U64 i = 0; i < n; ++i) {
-                                auto gate = make_cursor(src, (e + i) * blocks_per_slice);
-                                auto up = make_cursor(other, (e + i) * blocks_per_slice);
-                                for (U64 b = 0; b < blocks_per_slice; ++b, gate.advance())
-                                    *dst++ = encode_fn(gate);
-                                for (U64 b = 0; b < blocks_per_slice; ++b, up.advance())
-                                    *dst++ = encode_fn(up);
-                            }
-                        }
-                        out.write(job.offset + e * expert_bytes, buffer.data(), n * expert_bytes);
-                        e += n;
+        pack_experts(src, other, job, out, interleave_gate_up,
+            [&](SourceView input, U64 first, U64 count, U64 k, char* dst, U64 stride) {
+                const auto groups = k / q3_block_elements;
+                auto cur = make_cursor(input, first * groups);
+                for (U64 r = 0; r < count; ++r) {
+                    for (U64 g = 0; g < groups; ++g, cur.advance()) {
+                        const auto block = encode_fn(cur);
+                        std::memcpy(dst + r * stride + g * sizeof(block), &block, sizeof(block));
                     }
-                } catch (...) {
-                    errors[t] = std::current_exception();
                 }
             });
-        }
     };
     if (requant_from_q4) {
         run_typed([](SourceView s, U64 first) { return Affine4Cursor(s, first); },
@@ -1017,21 +1015,150 @@ void pack_q3_experts(SourceView src, SourceView other, const Job& job, const Out
     } else {
         run_typed([](SourceView s, U64 first) { return AffineCursor(s, first); }, encode_q3_block);
     }
-    for (const auto& error : errors) if (error) std::rethrow_exception(error);
 }
+
+void pack_q2_experts(SourceView src, SourceView other, const Job& job, const OutputFile& out,
+                     bool interleave_gate_up, bool mse) {
+    pack_experts(src, other, job, out, interleave_gate_up,
+        [mse](SourceView input, U64 first, U64 count, U64 k, char* dst, U64 stride) {
+            const auto groups = k / q2_g64_elements;
+            Affine4Cursor cur(input, first * groups);
+            for (U64 r = 0; r < count; ++r) {
+                auto* row = dst + r * stride;
+                for (U64 i = 0; i < groups; ++i, cur.advance()) {
+                    const PackedGroup4 g(cur.packed, cur.scale, cur.bias);
+                    const auto [s, b, table] = requantize_q4_group<3>(g, cur.packed, mse);
+                    std::uint8_t codes[64];
+                    const uint8x16x2_t a{vqtbl1q_u8(table, g.lo0), vqtbl1q_u8(table, g.hi0)};
+                    const uint8x16x2_t c{vqtbl1q_u8(table, g.lo1), vqtbl1q_u8(table, g.hi1)};
+                    vst2q_u8(codes, a);
+                    vst2q_u8(codes + 32, c);
+                    packing::pack_q2_group(row + i * 16, codes);
+                    store_pair(row + k / 4 + i * 4, s, b);
+                }
+            }
+        });
+}
+
+template<unsigned Bits>
+void decode_down_row(SourceView src, U64 r, float* row) {
+#pragma clang fp contract(off)
+    static_assert(Bits == 3 || Bits == 4);
+    constexpr unsigned groups = 512 / 64;
+    for (unsigned g = 0; g < groups; ++g) {
+        const auto index = r * groups + g;
+        const float s = bf16(src.scale + index * 2), b = bf16(src.bias + index * 2);
+        const auto* packed = src.weight + index * (8 * Bits);
+        // Eight codes occupy exactly Bits bytes, including across MLX word boundaries.
+        for (unsigned i = 0; i < 8; ++i) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, packed + i * Bits, Bits);
+            for (unsigned j = 0; j < 8; ++j) {
+                const auto code = (word >> (Bits * j)) & ((1u << Bits) - 1);
+                *row++ = code * s + b;
+            }
+        }
+    }
+}
+
+template<unsigned Bits>
+void encode_down_row(const float* row, char* dst, bool mse) {
+#pragma clang fp contract(off)
+    static_assert(Bits >= 2 && Bits <= 4);
+    constexpr unsigned group = Bits == 4 ? q4_g128_elements : q3_block_elements;
+    constexpr unsigned max_code = (1u << Bits) - 1;
+    for (unsigned g = 0; g < 512 / group; ++g, row += group) {
+        const auto [lo, hi] = std::minmax_element(row, row + group);
+        const float range = *hi - *lo;
+        if (!std::isfinite(range)) fail("nonfinite FWHT expert range");
+        std::uint8_t codes[group];
+        const auto encode = [&](float s, float b) {
+            s = to_finite_half(s, "FWHT scale");
+            b = to_finite_half(b, "FWHT bias");
+            for (unsigned i = 0; i < group; ++i)
+                codes[i] = s == 0 ? 0 : static_cast<std::uint8_t>(
+                    std::clamp(std::round((row[i] - b) / s), 0.f, float(max_code)));
+            return std::pair{s, b};
+        };
+        auto params = std::pair{range / float(max_code), *lo};
+        if (mse && range > 0) {
+            // Rotation destroys the Q4 histogram: score all FP32 weights directly.
+            params = packing::clipped_range<max_code>(*lo, *hi, [&](float scale, float bias) {
+#pragma clang fp contract(off)
+                const auto [s, b] = encode(scale, bias);
+                double error = 0;
+                for (unsigned i = 0; i < group; ++i) {
+                    const double diff = double(row[i]) - double(codes[i] * s + b);
+                    error += diff * diff;
+                }
+                return error;
+            });
+        }
+        const auto [s, b] = encode(params.first, params.second);
+        if constexpr (Bits == 3) {
+            Q3Block64 block{};
+            block.scale_fp16 = std::bit_cast<std::uint16_t>(static_cast<Half>(s));
+            block.bias_fp16 = std::bit_cast<std::uint16_t>(static_cast<Half>(b));
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto pairs = vld2q_u8(codes + i * 32);
+                pack_q3_pairs(block.packed.data() + 3 * i, pairs.val[0], pairs.val[1]);
+            }
+            std::memcpy(dst + g * sizeof(block), &block, sizeof(block));
+        } else {
+            auto* packed = dst + g * (group * Bits / 8);
+            if constexpr (Bits == 2) packing::pack_q2_group(packed, codes);
+            else for (unsigned i = 0; i < group; i += 2)
+                packed[i / 2] = static_cast<char>(codes[i] | (codes[i + 1] << 4));
+            store_pair(dst + 512 * Bits / 8 + g * 4, s, b);
+        }
+    }
+}
+
+void pack_fwht_down(SourceView src, const Job& job, const OutputFile& out, unsigned source_bits, bool mse) {
+    if (job.shape.size() != 3 || job.shape.back() != 512 || job.second.weight)
+        fail("--fwht-moe-down requires routed down_proj rows of width 512: " + job.name);
+    const auto decode = source_bits == 4 ? decode_down_row<4> : decode_down_row<3>;
+    const auto encode = job.dtype == DType::Q2_G64 ? encode_down_row<2> :
+                        job.dtype == DType::Q3_G64 ? encode_down_row<3> : encode_down_row<4>;
+    pack_experts(src, {}, job, out, false,
+        [=](SourceView input, U64 first, U64 count, U64, char* dst, U64 stride) {
+            float row[512];
+            for (U64 r = 0; r < count; ++r) {
+                decode(input, first + r, row);
+                packing::fwht_512_normalized_inplace(row);
+                for (float x : row) if (!std::isfinite(x)) fail("nonfinite FWHT expert weight");
+                encode(row, dst + r * stride, mse);
+            }
+        });
+}
+
+struct ExpertOptions {
+    unsigned source_bits;
+    bool interleave_gate_up, mse, fwht_moe_down;
+};
 
 class Writer {
 public:
-    void emit(SourceView src, const Job& job, const OutputFile& out, SourceView other = {},
-              bool interleave_gate_up = false, bool requant_q3_experts = false, bool mse = false) {
+    explicit Writer(ExpertOptions options) : experts_(options) {}
+
+    void emit(SourceView src, const Job& job, const OutputFile& out, SourceView other = {}) {
         auto offset = job.offset;
         const auto values = product(job.shape);
+        const auto [source_bits, interleave_gate_up, mse, fwht_moe_down] = experts_;
+        if (fwht_moe_down && job.name.ends_with(".mlp.experts.down_proj")) {
+            pack_fwht_down(src, job, out, source_bits, mse);
+            return;
+        }
         if (job.dtype == DType::Q4_G128) {
-            pack_experts(src, other, job, out, interleave_gate_up);
+            pack_experts(src, other, job, out, interleave_gate_up, pack_q4_g128_rows);
+            return;
+        }
+        if (job.dtype == DType::Q2_G64) {
+            pack_q2_experts(src, other, job, out, interleave_gate_up, mse);
             return;
         }
         if (job.dtype == DType::Q3_G64 && job.shape.size() == 3) {
-            pack_q3_experts(src, other, job, out, interleave_gate_up, requant_q3_experts, mse);
+            pack_q3_experts(src, other, job, out, interleave_gate_up, source_bits == 4, mse);
             return;
         }
         if (job.dtype == DType::Q4_G64) {
@@ -1075,6 +1202,7 @@ public:
     }
 
 private:
+    ExpertOptions experts_;
     static constexpr std::size_t chunk_blocks = 32768;
     std::vector<Q3Block64> q3_ = std::vector<Q3Block64>(chunk_blocks);
     std::vector<Half> half_ = std::vector<Half>(chunk_blocks * q3_block_elements);
@@ -1156,6 +1284,8 @@ struct ConvertOptions {
     std::optional<bool> interleave_override;
     std::optional<bool> norm_topk_override;
     std::optional<fs::path> hybrid_q3_experts_dir;
+    std::optional<fs::path> layer_precision_map;
+    bool fwht_moe_down = false;
     bool requant_q3_experts = false;
     bool mse = false;
     bool skip_engram = false;
@@ -1163,18 +1293,23 @@ struct ConvertOptions {
 
 void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::path>& engram_path,
              const ConvertOptions& opts) {
-    if (opts.mse && !opts.requant_q3_experts) fail("--mse requires --requant-q3-experts");
+    if (opts.layer_precision_map && (opts.hybrid_q3_experts_dir || opts.requant_q3_experts))
+        fail("cannot combine --layer-precision-map with --hybrid-q3-experts or --requant-q3-experts");
+    if (opts.requant_q3_experts && opts.hybrid_q3_experts_dir)
+        fail("cannot combine --requant-q3-experts with --hybrid-q3-experts");
+    if (opts.mse && !opts.requant_q3_experts && !opts.layer_precision_map && !opts.fwht_moe_down)
+        fail("--mse/--clip-q3 requires --requant-q3-experts, --layer-precision-map or --fwht-moe-down");
+    std::optional<LayerPrecisions> precisions;
+    if (opts.layer_precision_map) precisions = read_layer_precisions(*opts.layer_precision_map);
     auto cfg = read_config(dir / "config.json");
+    if (precisions && cfg.bits != 4) fail("--layer-precision-map requires a 4-bit primary MLX directory");
+    if (opts.requant_q3_experts && cfg.bits != 4)
+        fail("--requant-q3-experts requires a 4-bit primary MLX directory");
     if (opts.norm_topk_override) cfg.norm_topk_prob = *opts.norm_topk_override;
     const bool interleave_gate_up = opts.interleave_override.value_or(cfg.bits == 4);
     const Catalog catalog(dir);
     for (const auto& shard : catalog.paths)
         if (fs::exists(shard.string() + ".aria2")) fail("shard download still has an aria2 resume file: " + shard.string());
-
-    if (opts.requant_q3_experts && opts.hybrid_q3_experts_dir)
-        fail("cannot combine --requant-q3-experts with --hybrid-q3-experts");
-    if (opts.requant_q3_experts && cfg.bits != 4)
-        fail("--requant-q3-experts requires a 4-bit primary MLX directory");
 
     std::optional<Catalog> expert_catalog;
     if (opts.hybrid_q3_experts_dir) {
@@ -1186,10 +1321,11 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
             if (fs::exists(shard.string() + ".aria2")) fail("shard download still has an aria2 resume file: " + shard.string());
     }
 
-    auto jobs = weight_jobs(catalog, cfg.bits, expert_catalog ? &*expert_catalog : nullptr, opts.requant_q3_experts);
+    auto jobs = weight_jobs(catalog, cfg.bits, expert_catalog ? &*expert_catalog : nullptr,
+                            opts.requant_q3_experts, precisions);
     std::optional<EngramHeader> engram_head;
     if (!opts.skip_engram) engram_head = add_engram_jobs(catalog, jobs, cfg);
-    const auto manifest = layout(jobs, cfg, interleave_gate_up);
+    const auto manifest = layout(jobs, cfg, interleave_gate_up, opts.fwht_moe_down);
 
     OutputFile weights(q4m5);
     std::optional<OutputFile> rows;
@@ -1197,7 +1333,7 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
     weights.write(0, &manifest.header, sizeof(manifest.header));
     weights.write(manifest.header.directory_offset, manifest.entries.data(), manifest.entries.size() * sizeof(TensorDirectoryEntry));
     if (rows) rows->write(0, &*engram_head, sizeof(*engram_head));
-    Writer writer;
+    Writer writer({expert_catalog ? 3u : cfg.bits, interleave_gate_up, opts.mse, opts.fwht_moe_down});
     using Clock = std::chrono::steady_clock;
     std::chrono::duration<double> expert_time{};
     auto next = jobs.begin();
@@ -1214,11 +1350,12 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
             if (next->second.weight) {
                 // Gate and up planes can live in different shards.
                 const MappedSource second(next->second, cat, shard, file);
-                writer.emit(first.view, *next, weights, second.view, interleave_gate_up, opts.requant_q3_experts, opts.mse);
+                writer.emit(first.view, *next, weights, second.view);
             } else {
-                writer.emit(first.view, *next, next->engram ? *rows : weights, {}, interleave_gate_up, opts.requant_q3_experts, opts.mse);
+                writer.emit(first.view, *next, next->engram ? *rows : weights);
             }
-            if (next->dtype == DType::Q4_G128 || (next->dtype == DType::Q3_G64 && next->shape.size() == 3))
+            if (next->dtype == DType::Q4_G128 || next->dtype == DType::Q2_G64 ||
+                (next->dtype == DType::Q3_G64 && next->shape.size() == 3))
                 expert_time += Clock::now() - start;
         }
     }
@@ -1226,12 +1363,15 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
     if (rows) rows->finish(engram_head->file_bytes);
     weights.keep();
     if (rows) rows->keep();
-    if (expert_catalog || opts.requant_q3_experts) std::cerr << "Hybrid Q3_G64 expert packing: " << expert_time.count() << " s\n";
+    if (precisions) std::cerr << "Per-layer expert packing: " << expert_time.count() << " s\n";
+    else if (expert_catalog || opts.requant_q3_experts) std::cerr << "Hybrid Q3_G64 expert packing: " << expert_time.count() << " s\n";
     else if (cfg.bits == 4) std::cerr << "Q4_G128 expert packing: " << expert_time.count() << " s\n";
     std::cerr << "Wrote " << manifest.entries.size() << " tensors (" << manifest.header.file_bytes
               << " bytes, norm_topk_prob=" << (cfg.norm_topk_prob ? "true" : "false")
               << ", interleave_gate_up=" << (interleave_gate_up ? "true" : "false")
-              << ((expert_catalog || opts.requant_q3_experts) ? ", experts=Q3_G64" : "") << ") to " << q4m5;
+              << (opts.fwht_moe_down ? ", fwht_moe_down=true" : "")
+              << (precisions ? ", experts=per-layer" : (expert_catalog || opts.requant_q3_experts) ? ", experts=Q3_G64" : "")
+              << ") to " << q4m5;
     if (engram_head) std::cerr << " and " << engram_head->file_bytes << " bytes to " << *engram_path;
     std::cerr << '\n';
 }
@@ -1239,8 +1379,11 @@ void convert(const fs::path& dir, const fs::path& q4m5, const std::optional<fs::
 void print_usage() {
     std::cerr << "Usage: pack_mlx_qwen4 [--interleave-gate-up | --no-interleave-gate-up] "
                  "[--norm-topk-prob | --no-norm-topk-prob] "
-                 "[--hybrid-q3-experts <3bit_mlx_dir> | --requant-q3-experts [--mse]] [--skip-engram] "
-                 "<mlx_dir> <out.q4m5> [<out.engram>]\n";
+                 "[--hybrid-q3-experts <3bit_mlx_dir> | --requant-q3-experts | --layer-precision-map <json_path>] "
+                 "[--fwht-moe-down] [--mse | --clip-q3] [--skip-engram] <mlx_dir> <out.q4m5> [<out.engram>]\n"
+                 "  --layer-precision-map: 4-bit MLX input; set each routed layer 0..39 to q2, q3 or q4.\n"
+                 "  --fwht-moe-down: rotate routed down_proj rows before quantization.\n"
+                 "  --mse (alias --clip-q3): clip Q4-to-Q2/Q3 groups and rotated down_proj groups.\n";
 }
 } // namespace
 
@@ -1274,7 +1417,20 @@ int main(int argc, char** argv) {
             opts.skip_engram = true;
             continue;
         }
-        if (!end_of_options && arg == "--mse") {
+        if (!end_of_options && arg == "--layer-precision-map") {
+            if (i + 1 >= argc || std::string_view(argv[i + 1]).starts_with("--")) {
+                std::cerr << "Missing JSON path for --layer-precision-map\n";
+                print_usage();
+                return 2;
+            }
+            opts.layer_precision_map = fs::path(argv[++i]);
+            continue;
+        }
+        if (!end_of_options && arg == "--fwht-moe-down") {
+            opts.fwht_moe_down = true;
+            continue;
+        }
+        if (!end_of_options && (arg == "--mse" || arg == "--clip-q3")) {
             opts.mse = true;
             continue;
         }

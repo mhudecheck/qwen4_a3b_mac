@@ -1598,6 +1598,7 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
     }
     for (std::uint32_t l = 0; l < num_hidden_layers; ++l) {
         const auto prefix = std::string(hf_keys::layer_prefix) + std::to_string(l) + ".mlp.experts.";
+        // Precision may vary between layers, but each routed pair shares one decoder format.
         if (types.at(prefix + "gate_up_proj") != types.at(prefix + "down_proj"))
             throw std::runtime_error("routed gate/up and down projections must use the same encoding: " + prefix);
     }
@@ -1731,7 +1732,7 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
             return it == skipped_hc_up.end() ? nullptr : file.address(it->second->offset);
         };
         p.model_cache.resolve(p.weights, lookup, file.address(file.lookup(*embed).offset),
-                              p.streamer.get(), 0, host_hc_up);
+                              p.streamer.get(), 0, host_hc_up, file.fwht_moe_down());
         if (pack_delta) p.model_cache.pack_delta_verifier_weights(p.weights);
         if (!p.options.ane_ple_model.empty()) {
             if (p.options.ane_min_rows == 0) throw std::invalid_argument("ane_min_rows must be positive");
@@ -1748,7 +1749,7 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
 
         if (has_mtp) {
             if (!p.model_cache.all_q4)
-                throw std::runtime_error("MTP requires a Q4_G64 dense (Q4_G128 or Q3_G64 expert) base checkpoint");
+                throw std::runtime_error("MTP requires a Q4_G64 dense (Q4_G128/Q3_G64/Q2_G64 expert) base checkpoint");
             p.mtp_checkpoint = std::move(mtp_checkpoint);
             const auto& mf = *p.mtp_checkpoint;
             std::map<std::string_view, BufferSlice> mtp_slices;
@@ -1778,13 +1779,13 @@ void Qwen4Engine::load_checkpoint(const CheckpointFiles& files) {
                 return it == mtp_skipped_hc_up.end() ? nullptr : mf.address(it->second->offset);
             };
             p.mtp_cache.resolve(p.mtp_weights, p.model_cache.pipes, mtp_lookup,
-                                mf.normalize_topk(), mf.interleaved_gate_up(), mtp_host_hc_up);
+                                mf.normalize_topk(), mf.interleaved_gate_up(), mtp_host_hc_up, mf.fwht_moe_down());
             for (const auto& [_, entry] : mtp_skipped_hc_up) mf.advise(entry->offset, entry->byte_size, MADV_DONTNEED);
         }
 
         if (has_dflash2) {
             if (!p.model_cache.all_q4)
-                throw std::runtime_error("DFlash2 requires a Q4_G64 dense (Q4_G128 or Q3_G64 expert) base checkpoint");
+                throw std::runtime_error("DFlash2 requires a Q4_G64 dense (Q4_G128/Q3_G64/Q2_G64 expert) base checkpoint");
             p.dflash2_checkpoint = std::move(dflash2_checkpoint);
             const auto& df = *p.dflash2_checkpoint;
             // Map ONLY the GPU weight prefix onto Metal (0 MB GPU RAM for the 254 MB CPU codebooks!).
@@ -2952,6 +2953,7 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
             const auto& grp_gu = w.q3 ? pipes.get_mpp<moe_prefill_q3_gu>() : pipes.get_mpp<moe_prefill_q4_gu>();
             launch(rt, grp_gu, moe_gu, {ceil_div(I, 32u), E}, tg128, groups,
                    {moe_grp_in, moe_grp_offsets, w.gate_up.slice, moe_grp_inter});
+            if (w.fwht_moe_down) encode_moe_fwht(rt, pipes, moe, moe_grp_inter, true);
             stage(Stage::moe_gate);
             // Stage 4a: Grouped 1x-weight-read Down projection via M5 MPP Neural Accelerators.
             const auto& grp_dn = w.q3 ? pipes.get_mpp<moe_prefill_q3_dn>() : pipes.get_mpp<moe_prefill_q4_dn>();
@@ -2961,7 +2963,9 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
             moe.reserved = moe_flag_fuse_hc_inject;
             launch(rt, pipes.get<moe_prefill_scatter>(), moe, {ceil_div(H, 256u), t}, tg256, groups,
                    {moe_grp_down, moe_grp_slot_pair, probs, shared_d, shared_coeff, streams, inject, dummy});
-        } else if (w.q4 || (w.q3 && !split_shared)) {
+        } else if (w.q4 || w.q2 || (w.q3 && (!split_shared || w.fwht_moe_down || interleaved_gate_up))) {
+            // v2 addresses rows independently via group.z (gate/up) and group.y (down).
+            // Unlike speculative dedup it has no eight-row limit, including for Q2.
             if (!moe_inter.buffer.id) {
                 moe_inter = work.elements<Half>(t * (TopK + 1) * std::max(I, SI));
                 moe_shared = work.elements(t);
@@ -2975,19 +2979,12 @@ DecodeResult Qwen4Engine::Impl::forward(std::span<const TokenId> input, bool wan
             }
             auto moe_gu = moe;
             if (interleaved_gate_up) moe_gu.reserved |= moe_flag_interleaved_gate_up;
-            if (w.q3) {
-                moe_gate_up_q3_v2(rt, pipes, moe_gu, mixed, dummy, ids, probs, routed, moe_inter, moe_shared);
-                stage(Stage::moe_gate);
-                if (!split_shared) moe.reserved = moe_flag_fuse_hc_inject;
-                moe_down_q3_v2(rt, pipes, moe, moe_inter, ids, probs, moe_shared, routed,
-                               split_shared ? block : streams, inject, dummy);
-            } else {
-                moe_gate_up_q4_v2(rt, pipes, moe_gu, mixed, dummy, ids, probs, routed, moe_inter, moe_shared);
-                stage(Stage::moe_gate);
-                if (!split_shared) moe.reserved = moe_flag_fuse_hc_inject;
-                moe_down_q4_v2(rt, pipes, moe, moe_inter, ids, probs, moe_shared, routed,
-                               split_shared ? block : streams, inject, dummy);
-            }
+            w.gate_up_v2()(rt, pipes, moe_gu, mixed, dummy, ids, probs, routed, moe_inter, moe_shared);
+            if (w.fwht_moe_down) encode_moe_fwht(rt, pipes, moe, moe_inter);
+            stage(Stage::moe_gate);
+            if (!split_shared) moe.reserved = moe_flag_fuse_hc_inject;
+            w.down_v2()(rt, pipes, moe, moe_inter, ids, probs, moe_shared, routed,
+                        split_shared ? block : streams, inject, dummy, true);
         } else {
             if (profile) profile->combined_moe = true;
             const auto& fused = w.gate_up.type == DType::Q3_G64 ? pipes.get<moe_q3>() : pipes.get<moe_decode>();
@@ -3219,11 +3216,11 @@ SpeculativeStepResult Qwen4Engine::Impl::decode_speculative_internal(
     if (spec.mode == SpeculativeMode::mtp && !mtp_cache.loaded)
         throw std::logic_error("MTP unavailable: load an MTP checkpoint via CheckpointFiles::mtp_q4m5");
     if (spec.mode == SpeculativeMode::mtp && !model_cache.all_q4)
-        throw std::logic_error("MTP speculative decode requires a Q4_G64 dense (Q4_G128 or Q3_G64 expert) base checkpoint");
+        throw std::logic_error("MTP speculative decode requires a Q4_G64 dense (Q4_G128/Q3_G64/Q2_G64 expert) base checkpoint");
     if (spec.mode == SpeculativeMode::dflash2 && !dflash2_cache.loaded)
         throw std::logic_error("DFlash2 unavailable: load a DFlash2 checkpoint via CheckpointFiles::dflash2_q4m5 or --dflash2");
     if (spec.mode == SpeculativeMode::dflash2 && !model_cache.all_q4)
-        throw std::logic_error("DFlash2 speculative decode requires a Q4_G64 dense (Q4_G128 or Q3_G64 expert) base checkpoint");
+        throw std::logic_error("DFlash2 speculative decode requires a Q4_G64 dense (Q4_G128/Q3_G64/Q2_G64 expert) base checkpoint");
 
     const auto step_start = Clock::now();
     if (spec.prompt_lookup_width > 128) throw std::invalid_argument("prompt lookup width exceeds 128");

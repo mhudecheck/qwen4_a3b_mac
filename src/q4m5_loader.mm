@@ -208,12 +208,13 @@ const format::TensorDirectoryEntry& Q4M5File::lookup(const WeightSpec& w) const 
     if (!std::ranges::equal(w.shape, std::span(e.shape).first(e.rank)))
         throw std::runtime_error("tensor has wrong shape: " + w.name);
     const bool supported = w.expert ? (e.dtype == DType::Q4_G128 || e.dtype == DType::Q3_G64 ||
-            e.dtype == DType::Q4_BLOCK32 || e.dtype == DType::INT4_TILE ||
-            (e.dtype == DType::Q2_G64 && w.name.starts_with(hf_keys::mtp_layer_prefix))) :
+            e.dtype == DType::Q2_G64 || e.dtype == DType::Q4_BLOCK32 || e.dtype == DType::INT4_TILE) :
         (e.dtype == DType::FP16 || e.dtype == DType::BF16 || e.dtype == DType::FP32 ||
          (w.shape.size() == 2 && (e.dtype == DType::Q3_G64 || e.dtype == DType::Q4_G64 || e.dtype == DType::Q4_BLOCK32)));
     if (!supported)
         throw std::runtime_error("tensor has unsupported dtype: " + w.name);
+    if (w.expert && fwht_moe_down() && (e.dtype == DType::Q4_BLOCK32 || e.dtype == DType::INT4_TILE))
+        throw std::runtime_error("FWHT requires Q2_G64, Q3_G64 or Q4_G128 routed experts: " + w.name);
     return e;
 }
 

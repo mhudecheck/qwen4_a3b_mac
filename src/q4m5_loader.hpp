@@ -35,6 +35,7 @@ public:
     explicit Q4M5File(const std::filesystem::path& path);
     bool normalize_topk() const { return (header_.flags & format::q4m5_flag_norm_topk_prob) != 0; }
     bool interleaved_gate_up() const { return (header_.flags & format::q4m5_flag_interleaved_gate_up) != 0; }
+    bool fwht_moe_down() const { return (header_.flags & format::q4m5_flag_fwht_moe_down) != 0; }
     const format::TensorDirectoryEntry& lookup(const WeightSpec& w) const;
     DType storage_dtype(const WeightSpec& w) const;
     std::byte* address(std::uint64_t offset) const { return mapping_.addr + offset; }
