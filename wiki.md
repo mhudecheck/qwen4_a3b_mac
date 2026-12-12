@@ -4,9 +4,9 @@ Technical review for December 11, 2026. The production comparison used `36f0864`
 
 ## Release assessment
 
-**The updated native worker is live on Pi.** The [release at `c18dada`](docs/reference/release-c18dada.csv) passed **31/36**, including **9/12 held out**, with all 36 answers identical to production. It delivered **178.47 wall tok/s**, 191.41 GPU tok/s and 141.63 passing tok/s. All three fixed prompts passed after deployment. Across two [paired comparisons](#december-11-paired-decode-trials), greedy scoring, caching and the narrow expert path together increased throughput **0.69%**. The earlier DeltaNet peak remains faster than this standalone release. The new results support a modest improvement within a session.
+**The updated native worker is live on Pi.** The [release at `c18dada`](docs/reference/release-c18dada.csv) passed **31/36**, including **9/12 held out**, with all 36 answers identical to production. It delivered **178.47 wall tok/s**, 191.41 GPU tok/s and 141.63 passing tok/s. All three fixed prompts passed after deployment. Across two [paired comparisons](#december-11-paired-decode-trials), greedy scoring, caching and the narrow expert path together increased throughput **0.69%**. The [post-trial control](docs/reference/bf16-q3-control.csv) and [repeat](docs/reference/bf16-q3-repeat.csv) reproduced all answers at 157.91 and 164.16 wall tok/s. The earlier DeltaNet peak remains faster than these standalone release runs. The new results support a modest improvement within a session.
 
-**Pi keeps the original Kitani weights.** The opt-in [single-block stop](#throughput-review-and-next-experiments) passed **32/36** with the original prompts. The default stayed at **31/36**. Both passed **9/12** held out. Two instrumented runs reached **178.93 and 176.11 wall tok/s** with identical replies. [Host time and memory comparison](#accounting-for-time-outside-the-gpu) · [BF16 conversion](#direct-bf16-weights-and-a-protected-precision-floor) · [Q2 kernels and causal drafting](#paired-q2-and-causal-drafting)
+**Pi keeps the original Kitani weights.** [The 40-layer BF16 conversion and refit](#full-bf16-expert-conversion-and-draft-refit) scored 28/36 at 180.08 wall tok/s, below the release score. The opt-in [single-block stop](#throughput-review-and-next-experiments) passed **32/36** with the original prompts. The default stayed at **31/36**. Both passed **9/12** held out. Two instrumented runs reached **178.93 and 176.11 wall tok/s** with identical replies. [Host time and memory comparison](#accounting-for-time-outside-the-gpu) · [BF16 conversion](#direct-bf16-weights-and-a-protected-precision-floor) · [Q2 kernels and causal drafting](#paired-q2-and-causal-drafting)
 
 The [restored worker at `36f0864`](docs/reference/precision-production.csv) ran at **145.75 wall tok/s**, **157.39 GPU tok/s** and **115.66 passing tok/s**. All 36 replies matched the release, with **31/36 passing and 9/12 held out**. The mixed and direct Q3/Q4 trials scored 24, 27 and 29 out of 36. The subsequent one-layer BF16 conversion scored 23. [Full review of the mixed precision work](#real-checkpoint-trials-and-release-decision) · [Same-weight speed comparison](#same-weight-speed-check)
 
@@ -33,6 +33,29 @@ In the selector-cache trace at `ef61979`, the target alone used 38.95 seconds ac
 A second measure matters for coding. The reference suite spent 9.86 seconds generating 1,737 tokens in five failed answers. Even if those five answers had passed at the same length and speed, useful throughput would rise only to 180.12 tok/s. Getting 300 useful tokens per second at the current passing-token share would require about 378 raw tok/s. The stated decode target remains 300 raw tok/s.
 
 The earlier 578.77 tok/s result verified code already in the prompt. It measures an editing workload where most text can be copied. [Prompt copy](docs/BENCHMARKS.md#verifying-code-copied-from-the-prompt)
+
+## Full BF16 expert conversion and draft refit
+
+**Keep the original Q3 model for Pi.** The [full BF16-derived target with its refitted draft](docs/reference/bf16-q3-refit.csv) ran at **180.08 wall tok/s** with **28/36 passing and 7/12 held out**. The regular release passed 31/36 and 9/12. All 36 reply hashes changed. Two tests improved and five regressed. No answer hit the token limit. Only one failed reply contained more than two fence lines, so a single-block stop cannot account for most of the difference.
+
+| Original prompts | Python | JavaScript | SQLite | Held out | Output tokens | Wall tok/s | Passing tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [Updated engine, original Q3](docs/reference/release-c18dada.csv) | 11/12 | 12/12 | 8/12 | 9/12 | 8,415 | 178.47 | 141.63 |
+| [All BF16-derived Q3 layers + refit](docs/reference/bf16-q3-refit.csv) | 9/12 | 12/12 | 7/12 | 7/12 | 6,836 | 180.08 | 140.70 |
+| [Restored Q3](docs/reference/bf16-q3-control.csv) | 11/12 | 12/12 | 8/12 | 9/12 | 8,415 | 157.91 | 125.31 |
+| [Restored Q3, repeat](docs/reference/bf16-q3-repeat.csv) | 11/12 | 12/12 | 8/12 | 9/12 | 8,415 | 164.16 | 130.27 |
+
+On the original weights, measured GPU execution took 43.96 s before packing and 50.08 s and 48.14 s after restoration. The corresponding outside-GPU intervals were 3.19 s, 3.21 s and 3.12 s. In this comparison most of the drift came from GPU execution. A cause such as clock throttling or DRAM contention would require additional counters. [Full timings and changed verdicts](docs/BENCHMARKS.md#target-specific-draft-and-coding-evaluation)
+
+The candidate emitted 18.8% fewer tokens. Its shorter decode time does not establish a kernel speedup. Both runs used 17,823,072,256 bytes of Metal allocations at load. The [verified refit](docs/reference/bf16-q3-refit.json) used 8,680 causal training rows. On 699 separate validation windows KL fell from 0.908 to 0.813 while mean emitted tokens fell from 3.422 to 3.376. This fit improved distribution matching while shortening accepted prefixes. It did not close the accuracy gap.
+
+The new [packing workflow](tools/precision/README.md) converts all 40 routed layers directly from BF16 to the existing Q3_G64 format. It keeps the original dense and shared weights, directory, padding and runtime kernels. Both checkpoints are exactly 15,719,596,032 bytes. The regular Metal engine and the separately instrumented draft collector were byte-identical before and after adding the calibration tools. The full pack ran on [the integration branch](https://github.com/mhudecheck/qwen4_a3b_mac/commit/4b09a65). The [Q3-only implementation](https://github.com/mhudecheck/qwen4_a3b_mac/commit/07fd44c) is available on main.
+
+The previous single-layer comparison used the old draft. This trial requires a [new fit tied to the entire target](tools/draft_distill/README.md#refit-before-benchmarking-a-changed-target). The full SHA-256 matters because the language head stays unchanged. The collection, fit and live benchmark checks also bind the tape manifest, selected epoch, packed draft and screen. The fitting and validation prompts are distinct from the 36 coding tasks.
+
+The collector observed 3,684,160 routed assignments in a single pass through 64 training prefixes. For the 468 of 10,240 layer-expert combinations with no observations, the fitter used the corresponding pooled layer statistics. It weighted each channel by its squared input activations, without cross-channel Hessian terms. [Independent samples across all 80 tensors](docs/reference/bf16-q3-reconstruction.csv) showed 33.38% less weighted gate/up error and 47.36% less weighted down error. All 80 improved on this calibration measure. [Tensor digests](docs/reference/bf16-q3-manifest.csv) · [Method and timing](docs/BENCHMARKS.md#direct-bf16-conversion-of-all-routed-experts)
+
+**Expert traffic.** [Matching row pairs by expert overlap](docs/BENCHMARKS.md#adaptive-q3-expert-pairing) reduced logical expert visits by 7.25% across 60 recorded route plans. Only one case ran faster. The median GPU cost grew 2.57% including planning. Physical DRAM traffic was not measured. The release keeps adjacent pairs. The Q2 gate/up and paired down kernels stay on the experimental branch pending a BF16-derived Q2 model that preserves at least 31 coding passes.
 
 ## December 11 paired decode trials
 

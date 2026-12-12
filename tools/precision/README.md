@@ -33,6 +33,8 @@ python3.12 -B tools/precision/audit_q3.py --base "$base" --target "$target" \
     --source "$work/bf16" --hessian "$work/diag" > "$work/reconstruction.csv"
 ```
 
+On this Mac the Python 3.12 installer lacked a default CA bundle. Setting `SSL_CERT_FILE=/etc/ssl/cert.pem` used the system trust bundle for the downloads.
+
 The downloader checks HTTP ranges and the pinned tensor shapes and publishes a layer only after receiving all its bytes. You can run the fetch loop in another process and pass `--wait-seconds 600` to the packer. It processes complete shards as they arrive. Each conversion logs the source and both output hashes. Before publishing, it reads back all packed expert bytes, compares the full directory and checks all other bytes, including padding. An incomplete or invalid run leaves no published checkpoint.
 
 The independent audit samples four row pairs in each of the 80 tensors for **each expert** with seed 20261211. It reconstructs FP32 values directly from the Q3 bytes and checks them against BF16 in source row order. It reports MSE, mean row cosine and the raw sum of calibration-weighted squared differences. Combine the weighted sums before calculating percentage changes. This measures reconstruction on calibration statistics. It cannot predict the executable coding score.

@@ -1858,3 +1858,44 @@ python3 -B tools/coding_suite/host_profile.py docs/reference/exact-{control,tria
 [The specialized interleaved Q2 verifier](https://github.com/mhudecheck/qwen4_a3b_mac/commit/6c32d19) keeps layout, routing and FP32 reduction order. The [five routing patterns](reference/q2-gate-patterns.csv) shift an eight-expert set by 0, 1, 2, 4 or 8 per row. Three warmups and nine shuffled measurements of eight dispatches per configuration covered all widths 2–8. All 35 cases were byte-exact and faster, with a median paired GPU reduction of 22.32%.
 
 Run `QWEN4_Q2_PAIR_BENCH=1 build/qwen4_m5 verify --seed 0` on `perf/sota-integration` for the [independent Metal 4 comparison](reference/q2-gate-down.csv) on the paired down fixture. At M=8 gate/up fell from 179.91 to 139.52 µs. Q2 down took 66.20 µs with input sums, compared with 144.68 µs for the unpaired path and 79.45 µs for paired Q3 down. These are separate kernel timings. Q3 gate/up, FWHT, dense layers, the draft and host costs are outside this comparison. The Q2 target remains unqualified.
+
+## Adaptive Q3 expert pairing
+
+The [adaptive experiment](https://github.com/mhudecheck/qwen4_a3b_mac/commit/2a82110) used the existing input-sum dispatch to choose verifier row pairs with maximum expert overlap. Each row retained its original order of FP32 accumulation. The [60 cases](reference/adaptive-pairs.csv) use routing plans from layers 0, 9 and 21, widths 4–8 and synthetic activations and weights. Timing includes planning, input sums and down projection. Five warmup batches precede thirteen timed batches of six calls per arm in alternating order.
+
+All 60 outputs matched exactly. Total logical expert visits fell from 2,484 to 2,304 (−7.25%). At width eight, average visits fell from 54.42 to 49.92. These counts do not measure physical DRAM traffic. Median GPU time **rose 2.57%**, with only one faster case. The extra routing work outweighed any observed benefit. Production keeps adjacent pairs. The opt-in branch passed 101/101 native checks at seed 0. [GitHub build](https://github.com/mhudecheck/qwen4_a3b_mac/actions/runs/48919493376)
+
+## Direct BF16 conversion of all routed experts
+
+The [uniform packer](../tools/precision/README.md) preserves the production Q3_G64 ABI. The [source and packed tensor hashes](reference/bf16-q3-manifest.csv) identify all 40 pairs of tensors and CPU conversion times. The source is Kitani revision `850b985a8b6cdad6f2637dcffaa2f8d1dd6e8ce9`. The run used the Q3 path in [the integration worktree](https://github.com/mhudecheck/qwen4_a3b_mac/commit/4b09a65) and eight CPU workers. The Q3-only port in [main](https://github.com/mhudecheck/qwen4_a3b_mac/commit/07fd44c) leaves the regular executable byte-identical. The 127.889 s total for the 40 layer conversions includes reading and hashing those inputs. Download waits, unchanged file ranges, final verification and training are additional.
+
+Both checkpoints have 15,719,596,032 bytes. Readback checked all 80 output digests, the identical directory, all other weights and all padding. The new target SHA-256 is `53df01fb4349c5d42a5b240df8de3931fc0c61f7ad960ecbcf67a23f9b936df2`. The collector used 64 training prefixes, 11,513 positions and 92,104 expert assignments per layer. Of the 10,240 expert and layer combinations, 468 were never routed. Their groups used the layer pool.
+
+| [Independent BF16 reconstruction sample](reference/bf16-q3-reconstruction.csv) | Rows | Change in MSE | Change in activation-weighted squared error | Old cosine | New cosine |
+|---|---:|---:|---:|---:|---:|
+| Gate and up | 81,920 | −20.73% | −33.38% | 0.98057 | 0.98429 |
+| Down | 81,920 | −17.94% | −47.36% | 0.98126 | 0.98434 |
+
+The independent decoder sampled four pairs of rows per expert per tensor, across every layer. The change in weighted error is the ratio of summed losses minus one. It improved in all 80 sampled tensors. The weights on the errors come from the same activation statistics as the fit. The coding suite is a separate evaluation.
+
+### Target-specific draft and coding evaluation
+
+The new target supplied all teacher states for 64 training and 16 validation prompts. The run used one epoch at teacher temperature 1.0. All 10,990 causal teacher winners matched replay, including 8,680 training rows. The fitted projection and codebooks and the folded last-layer bias update fit in the original draft. The screen was rebound to the new draft hash. [Capture, fit and live worker receipts](reference/bf16-q3-refit.json) record SHA-256 identities. No task from the coding suite was used for fitting.
+
+| Same 699 validation windows | Conditional KL | Accepted | Proposals | Mean emitted per window |
+|---|---:|---:|---:|---:|
+| Original draft, offline teacher replay | 0.907790 | 1,693 | 2,430 | 3.4220 |
+| Refitted draft, epoch 1 | 0.812844 | 1,661 | 2,362 | 3.3763 |
+
+Only the refitted pair entered the live coding test on this changed target. The regular engine loaded 17,823,072,256 Metal bytes in each configuration. The two weights and the two drafts changed together. The comparison can establish the net outcome, but cannot attribute an individual changed answer to either component.
+
+| 36 fresh tasks | Pass | Held out | Tokens | Wall s | GPU s | Wall tok/s | Passing tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [Original Q3, before packing](reference/release-c18dada.csv) | 31 | 9 | 8,415 | 47.15 | 43.96 | 178.47 | 141.63 |
+| [All BF16-derived experts and refitted draft](reference/bf16-q3-refit.csv) | 28 | 7 | 6,836 | 37.96 | 35.38 | 180.08 | 140.70 |
+| [Original Q3, restored](reference/bf16-q3-control.csv) | 31 | 9 | 8,415 | 53.29 | 50.08 | 157.91 | 125.31 |
+| [Original Q3, repeat](reference/bf16-q3-repeat.csv) | 31 | 9 | 8,415 | 51.26 | 48.14 | 164.16 | 130.27 |
+
+All three original-weight runs had identical answers, lengths, stop reasons and verdicts. GPU execution varied by 6.12 seconds. Time outside measured GPU work was 3.19, 3.21 and 3.12 seconds. No thermal or performance warning was recorded by `pmset -g therm` between the two restored runs. This cannot rule out different power or clock states. No GPU frequency or memory-controller counter was recorded. These separate sessions do not establish a speedup for the changed model.
+
+The candidate changed every answer. It gained `exact_steps` and `first_or_change`. It lost `merge_streams`, `independent_sum`, `depth_totals`, `price_drops` and `ancestor_depth`. The two held-out losses were `depth_totals` and `ancestor_depth`. No response reached the length limit. The lower task score excludes this candidate from production even though the file size and kernel selection stayed the same.

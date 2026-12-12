@@ -1,0 +1,31 @@
+{
+  "collection": {
+    "inputs": {
+      "draft": "2e4717c0528164881dbe6432de3fec584d28d4250f191893602f26fca765e2b2",
+      "screen": "0eb89f67e9e70efe8b42807db009b00882f2d035055fe4a0686026d7514dae69",
+      "target": "53df01fb4349c5d42a5b240df8de3931fc0c61f7ad960ecbcf67a23f9b936df2"
+    },
+    "tapes": "19673f72129954ea9923b9d0e021494b762a3faf0e3bc0bdd7fe65bb0c7a41f9",
+    "version": 1
+  },
+  "live_check": {
+    "fitted": {
+      "draft": "c709b24493379a4cac71f7231429d44bbf936dbcdcebe2ee6ecc9a1fc877c74e",
+      "screen": "9cc8a6b77108cef517d155e10888f4c05a56a99772ec97eeb4c246470267927b"
+    },
+    "live": true,
+    "target": "53df01fb4349c5d42a5b240df8de3931fc0c61f7ad960ecbcf67a23f9b936df2"
+  },
+  "refit": {
+    "capture": "513615de02b0ddefe337f9c4fa27c450d42a21988a7ea1fc779a70d3c401e1a9",
+    "epoch": 1,
+    "fitted": {
+      "draft": "c709b24493379a4cac71f7231429d44bbf936dbcdcebe2ee6ecc9a1fc877c74e",
+      "screen": "9cc8a6b77108cef517d155e10888f4c05a56a99772ec97eeb4c246470267927b"
+    },
+    "offsets": "cccfe83a7e0a29baf81b233e440ebabb222ac8efbe202e0655d22334e3452c04",
+    "target": "53df01fb4349c5d42a5b240df8de3931fc0c61f7ad960ecbcf67a23f9b936df2",
+    "temperature": 1.0,
+    "version": 1
+  }
+}

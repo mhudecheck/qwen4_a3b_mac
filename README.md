@@ -46,12 +46,15 @@ Measured on an M5 Pro with 24 GiB unified memory using the Pi coding profile, Q4
 | [Reverse order, control](docs/reference/reverse-control.csv) | 179.72 | 142.62 | 174.65 | 31/36 |
 | [Reverse order, trial](docs/reference/reverse-trial.csv) | 180.51 | 143.25 | 175.01 | 31/36 |
 | [Native release at `c18dada`](docs/reference/release-c18dada.csv) | 178.47 | 141.63 | 174.90 | 31/36 |
+| [All 40 routed layers from BF16, Q3 with refitted draft](docs/reference/bf16-q3-refit.csv) | 180.08 | 140.70 | 175.29 | 28/36 |
+| [Original Q3, restored](docs/reference/bf16-q3-control.csv) | 157.91 | 125.31 | 154.96 | 31/36 |
+| [Original Q3, repeat](docs/reference/bf16-q3-repeat.csv) | 164.16 | 130.27 | 166.24 | 31/36 |
 
 The [two paired rounds](docs/BENCHMARKS.md#paired-decode-trials) averaged 178.67 → 179.91 wall tok/s **(+0.69%)**. Both preserved all 36 replies. Greedy draft scoring now stops at the confidence cutoff, codebook rows use four-way caching, and the Q3 expert gate/up kernel specializes for two to five verifier rows. Rollback queueing and matrix mixing stay experimental.
 
 The [host timing runs](wiki.md#accounting-for-time-outside-the-gpu) measured 178.93 and 176.11 wall tok/s with all 36 production replies unchanged. An optional `"stop_after_code_block": true` request passed **32/36** including **9/12** held out with the original prompts. This separate response policy stops at the first complete closing fence. It has no directly comparable native decode rate. [Trials and instructions](tools/coding_suite/README.md#single-block-experiments)
 
-Pi keeps the production native engine and original Kitani weights. The [mixed precision trials](docs/BENCHMARKS.md#mixed-expert-precision-on-real-weights) fell short on coding accuracy. The restored worker matched all 36 prior replies, including nine held-out passes. [Review and repeated measurements](wiki.md#real-checkpoint-trials-and-release-decision)
+Pi keeps the production native engine and original Kitani weights. [Direct BF16 packing](tools/precision/README.md) and [target-bound refitting](tools/draft_distill/README.md#refit-before-benchmarking-a-changed-target) preserved checkpoint size and reduced sampled reconstruction error, but the [full model trial](wiki.md#full-bf16-expert-conversion-and-draft-refit) lost three coding checks overall. The [mixed precision trials](docs/BENCHMARKS.md#mixed-expert-precision-on-real-weights) fell short on coding accuracy. The restored worker matched all 36 prior replies, including nine held-out passes. [Review and repeated measurements](wiki.md#real-checkpoint-trials-and-release-decision)
 
 The [joint selector fit](docs/BENCHMARKS.md#joint-dflash2-selector-and-final-layer-fit) reproduced all 36 replies but needed 18 extra verification cycles. The 0.20% wall difference was inconclusive. Pi keeps the regular draft. [Selective fast math and an FP32 QSA matrix trial](docs/BENCHMARKS.md#selective-fast-math-and-fp32-matrix-projections) both lost coding checks and remain experimental.
 
